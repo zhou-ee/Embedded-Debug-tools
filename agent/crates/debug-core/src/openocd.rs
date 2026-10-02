@@ -729,12 +729,13 @@ impl DebugBackend for OpenOcdBackend {
         Ok((out, watch_out))
     }
 
-    /// 流式路由能力：F1 预提交窗口（自由节拍）默认启用，EDT_SCOPE_TCL_FREE=0
-    /// 可禁用回退逐帧同步；连续失败 2 次本会话熔断。
+    /// 流式路由能力：F1 预提交窗口已实现，**默认禁用**（EDT_SCOPE_TCL_FREE=1
+    /// 启用）——真机 A/B 显示 Tcl 自由节拍在无节流时产出 150kHz 的无效率，
+    /// 需加节流后再默认启用；连续失败 2 次本会话熔断回退逐帧同步。
     fn uses_sampling_pipeline(&self) -> bool {
         std::env::var("EDT_SCOPE_TCL_FREE")
-            .map(|v| v != "0")
-            .unwrap_or(true)
+            .map(|v| v == "1")
+            .unwrap_or(false)
             && self.tcl_stream_fail_streak < 2
     }
 
