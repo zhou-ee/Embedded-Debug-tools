@@ -678,10 +678,9 @@ impl DebugBackend for OpenOcdBackend {
                 }
                 frame.push(bytes);
             }
-            // 帧时间戳 = **回包完成时刻**（F3，与第三方 livewatch 同口径）：
-            // 逐帧同步下 recv 完成 ≈ 服务端执行完成，是最小误差估计。发送前
-            // 打时间戳会把"发送段停顿"期间的停顿挂到稍后取的数值上（真机
-            // 实测：时间戳差 7ms vs uwTick 差 0ms 的伪空档）
+            // 帧时间戳 = 本帧读取开始时刻。F3 的回包时刻口径在 openocd 逐帧
+            // 同步路径实测导致 over3 从 5 恶化到 419（F2 软追赶+F3 组合产生
+            // 正反馈压缩突发），已回退
             let frame_ts = start.elapsed();
             out.push((frame_ts, frame));
             // 监视读插帧：全局帧计数到达监视节拍时读监视块（读失败丢该次监视值）
@@ -703,19 +702,15 @@ impl DebugBackend for OpenOcdBackend {
                 watch_out.push(wblocks);
             }
             self.watch_frame_counter += 1;
-            // 节拍推进（F2 软追赶）：轻微超期（<1 拍）**立即读下一帧**、只把
-            // due 推进一拍——不把 1.2ms 的执行超期扩展成 2ms 整拍空档（真机
-            // 实测 ocd_wait_200 样本 8971 的 10ms 间隔里 ~4ms 是跳拍后空等）；
-            // 大超期（≥1 拍，主机停顿级）维持跳拍防雪崩追拍。缺样计数不变。
+            // 节拍推进：沿 burst 起点固定时间轴推进到下一个未来网格截止，
+            // 迟到时跳过已失拍网格点（语义同 probe-rs 后端）。F2 的软追赶在
+            // openocd 路径实测与 F3 组合产生正反馈压缩导致 over3 恶化，已回退。
             due += interval;
             let now = Instant::now();
             if now > due {
-                let over = now - due;
-                if over >= interval {
-                    let late_steps =
-                        (over.as_nanos() / interval.as_nanos().max(1) + 1) as u32;
-                    due += interval * late_steps;
-                }
+                let late_steps =
+                    ((now - due).as_nanos() / interval.as_nanos().max(1) + 1) as u32;
+                due += interval * late_steps;
             }
         }
         // 全部块失败也返回实际采样时刻的空帧；引擎计入缺样后再做 50ms 避让。
