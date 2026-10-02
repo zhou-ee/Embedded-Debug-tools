@@ -3,8 +3,8 @@
 use probe_rs::{CoreInterface, MemoryInterface, Permissions, Session};
 use std::time::{Duration, Instant};
 
-use crate::cmsisdap_pipeline::{BurstPlan, CmsisDapPipeline};
-use crate::{BackendError, BurstFrames, DebugBackend, WatchFrames};
+use crate::cmsisdap_pipeline::CmsisDapPipeline;
+use crate::{BackendError, BurstFrames, DebugBackend, ScopeStreamPlan, ScopeStreamPump, WatchFrames};
 
 /// `session.core()` 连续失败到该次数才升级为"连接丢失"。
 /// 单次失败按瞬时错误处理（该方法每次都会重新 attach 访问端口，失败未必是断线）。
@@ -119,11 +119,12 @@ impl ProbeRsBackend {
     }
 
     fn core(&mut self) -> Result<probe_rs::Core<'_>, BackendError> {
-        // **咽喉点**：probe-rs 的任何总线访问前释放流水线端点（nusb busy 位
-        // 按端点地址记账，流水线持有期间 probe-rs 的瞬态 read_bulk 会 Busy）。
-        // 释放即 drop 句柄（挂起的空 IN 缓冲被取消），下次突发重新获取。
+        // **咽喉点**：probe-rs 的任何总线访问前必须完整停流——常驻发送线程
+        // 持有 OUT 端点、IN 池处于武装态，仅释放句柄会让 sender 继续向已
+        // 取消的管道提交、并让下一次 pump 踩空引用（真机实证）。停流 =
+        // join 发送线程 + 排空 + 释放（幂等；引擎在后续 sample_scope 重启流）。
         if let Some(p) = self.pipeline.as_mut() {
-            p.release_endpoints();
+            p.stop_stream();
         }
         let session = self.session.as_mut().ok_or(BackendError::NotConnected)?;
         // `session.core()` **每次调用都会重新 attach 访问端口**，克隆探针在较高 SWD
@@ -327,14 +328,65 @@ impl DebugBackend for ProbeRsBackend {
         true
     }
 
-    /// 流水线路由能力（供引擎的独立监视门控）：默认关闭（真机 A/B 结论
-    /// 见 docs/reviews/2026-10-02-usb-pipeline.md），EDT_SCOPE_PIPELINE=1
-    /// 启用；连续失败禁用后回落 false，独立监视采样恢复
+    /// 流水线路由（连续流式采样）：默认启用，EDT_SCOPE_PIPELINE=0 可禁用；
+    /// 连续失败 2 次后本会话回落同步路径（uses_sampling_pipeline 同步变 false）
     fn uses_sampling_pipeline(&self) -> bool {
         std::env::var("EDT_SCOPE_PIPELINE")
-            .map(|v| v == "1")
-            .unwrap_or(false)
+            .map(|v| v != "0")
+            .unwrap_or(true)
             && self.pipeline_fail_streak < 2
+    }
+
+    fn scope_stream_start(&mut self, plan: &ScopeStreamPlan) -> Result<(), BackendError> {
+        if self.pipeline_fail_streak >= 2 {
+            return Err(BackendError::Transfer("流水线已禁用（连续失败）".into()));
+        }
+        match self.stream_start(
+            &plan.blocks,
+            &plan.watch_blocks,
+            plan.watch_every,
+            plan.interval,
+        ) {
+            Ok(()) => {
+                self.pipeline_fail_streak = 0;
+                Ok(())
+            }
+            Err(e) => {
+                self.pipeline_fail_streak += 1;
+                if self.pipeline_fail_streak >= 2 {
+                    eprintln!("[pipeline] 连续失败已禁用，回退同步路径: {e}");
+                    self.pipeline = None;
+                } else {
+                    eprintln!("[pipeline] 启动失败: {e}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn scope_stream_pump(&mut self, max_wait: Duration) -> Result<ScopeStreamPump, BackendError> {
+        let Some(p) = self.pipeline.as_mut() else {
+            return Err(BackendError::Transfer("流水线未初始化".into()));
+        };
+        let out = p.pump(max_wait)?;
+        Ok(ScopeStreamPump {
+            frames: out.frames,
+            watch: out.watch,
+            submitted: out.submitted,
+            backpressure: out.backpressure,
+            skipped: out.skipped,
+            degraded: out.degraded,
+        })
+    }
+
+    fn scope_stream_stop(&mut self) {
+        if let Some(p) = self.pipeline.as_mut() {
+            p.stop_stream();
+        }
+    }
+
+    fn scope_stream_active(&self) -> bool {
+        self.pipeline.as_ref().is_some_and(|p| p.stream_active())
     }
 
     /// 监视读插帧版本：帧 push 后若到达监视帧序（全局帧计数对 watch_every 取模），
@@ -348,36 +400,6 @@ impl DebugBackend for ProbeRsBackend {
         count: usize,
         interval: Duration,
     ) -> Result<(BurstFrames, WatchFrames), BackendError> {
-        // 流水线路径（CMSIS-DAP v2）：提交与完成消费解耦，接收线程迟到期间
-        // 仍按节拍提交真实读取。**默认关闭**——真机 A/B（2026-10-02，详见
-        // docs/reviews/2026-10-02-usb-pipeline.md）：Flash Pro 固件对 DAP 命令
-        // 串行处理，每帧 3 条命令的 USB 往返开销超过其停顿覆盖收益
-        // （1kHz over3=274/218/251 vs 同步基线 30/23/26）。机制保留，置
-        // EDT_SCOPE_PIPELINE=1 可启用做后续固件验证。失败自动回退下方
-        // 同步路径；连续 2 次失败本会话禁用。
-        let pipeline_wanted = std::env::var("EDT_SCOPE_PIPELINE")
-            .map(|v| v == "1")
-            .unwrap_or(false);
-        if pipeline_wanted && self.pipeline_fail_streak < 2 && self.probe_serial.is_some() {
-            {
-                match self.pipeline_burst(blocks, watch_blocks, watch_every, count, interval) {
-                    Ok(pair) => {
-                        self.pipeline_fail_streak = 0;
-                        return Ok(pair);
-                    }
-                    Err(e) => {
-                        self.pipeline_fail_streak += 1;
-                        if self.pipeline_fail_streak >= 2 {
-                            eprintln!("[pipeline] 连续失败已禁用，回退同步路径: {e}");
-                            self.pipeline = None;
-                        } else {
-                            eprintln!("[pipeline] 失败，本突发回退同步路径: {e}");
-                        }
-                        // 继续走同步路径（不 return）
-                    }
-                }
-            }
-        }
         let (out, watch_out, watch_frame_counter) = {
         // 计数器先拷贝为局部：core 借用 self 期间不能触碰 self 字段
         let mut watch_frame_counter = self.watch_frame_counter;
@@ -647,17 +669,27 @@ impl ProbeRsBackend {
         Ok(())
     }
 
-    /// 流水线突发：惰性打开第二句柄 → 构建自包含帧 → 网格提交/接收。
-    /// watch_every 沿用全局帧计数（跨突发连续），节拍位置与同步路径一致。
-    fn pipeline_burst(
+    /// 惰性打开流水线（枚举 USB + DAP 状态探测，一次性 ~ms 级）。
+    fn ensure_pipeline(&mut self) -> Result<(), BackendError> {
+        if self.pipeline.is_none() {
+            let serial = self.probe_serial.clone().unwrap_or_default();
+            let pipeline = CmsisDapPipeline::attach(&serial)
+                .map_err(|e| BackendError::Transfer(format!("流水线初始化失败: {e}")))?;
+            eprintln!("[pipeline] 就绪：depth={}", pipeline.depth());
+            self.pipeline = Some(pipeline);
+        }
+        Ok(())
+    }
+
+    /// scope_stream_start 实现：校验（缓存）→ 构建帧 → 启动常驻发送线程。
+    fn stream_start(
         &mut self,
         blocks: &[(u64, usize)],
         watch_blocks: &[(u64, usize)],
-        watch_every: usize,
-        count: usize,
+        watch_every: u64,
         interval: std::time::Duration,
-    ) -> Result<(BurstFrames, WatchFrames), BackendError> {
-        // 1. 合法性预检（配置不变时跳过——core() 重附 ~1.7ms 是边界开销主项）
+    ) -> Result<(), BackendError> {
+        // 合法性预检（配置不变时跳过——core() 重附 ~1.7ms 是边界开销主项）
         let block_set: Vec<(u64, usize)> = blocks.to_vec();
         if self.validated_blocks.as_deref() != Some(block_set.as_slice()) {
             {
@@ -666,42 +698,29 @@ impl ProbeRsBackend {
             }
             self.validated_blocks = Some(block_set);
         }
-        // 2. 惰性打开（open 会枚举 USB + DAP 初始化，一次性 ~ms 级）
-        if self.pipeline.is_none() {
-            let serial = self.probe_serial.clone().unwrap_or_default();
-            let pipeline = CmsisDapPipeline::attach(&serial)
-                .map_err(|e| BackendError::Transfer(format!("流水线初始化失败: {e}")))?;
-            eprintln!("[pipeline] 就绪：depth={}", pipeline.depth());
-            self.pipeline = Some(pipeline);
+        if watch_every > 0 && !watch_blocks.is_empty() {
+            let core = self.core()?;
+            Self::check_scope_blocks(&core, watch_blocks)?;
         }
-        // 3. 构建帧计划
-        let watch_counter = self.watch_frame_counter;
+        self.ensure_pipeline()?;
         let pipeline = self.pipeline.as_mut().unwrap();
-        let scope_frame = pipeline
+        let frame = pipeline
             .build_frame_ex(blocks, false)
             .ok_or_else(|| BackendError::Transfer("示波帧超出 DAP 包大小限制".into()))?;
-        let watch: Vec<(usize, crate::cmsisdap_pipeline::FrameSpec)> = if watch_every > 0
-            && !watch_blocks.is_empty()
-        {
-            let wf = pipeline
-                .build_frame_ex(watch_blocks, false)
-                .ok_or_else(|| BackendError::Transfer("监视帧超出 DAP 包大小限制".into()))?;
-            (0..count)
-                .filter(|i| (watch_counter + *i as u64 + 1).is_multiple_of(watch_every as u64))
-                .map(|i| (i, wf.clone()))
-                .collect()
+        let watch_frame = if watch_every > 0 && !watch_blocks.is_empty() {
+            Some(
+                pipeline
+                    .build_frame_ex(watch_blocks, false)
+                    .ok_or_else(|| BackendError::Transfer("监视帧超出 DAP 包大小限制".into()))?,
+            )
         } else {
-            Vec::new()
+            None
         };
-        let plan = BurstPlan {
-            scope: vec![scope_frame; count],
-            watch,
-            prefix: Some(crate::cmsisdap_pipeline::compose_prefix(pipeline.csw)),
+        pipeline.start_stream(crate::cmsisdap_pipeline::StreamPlan {
+            frame,
+            watch_every,
+            watch_frame,
             interval,
-        };
-        // 4. 执行
-        let result = pipeline.run_burst(plan)?;
-        self.watch_frame_counter += count as u64;
-        Ok((result.frames, result.watch_out))
+        })
     }
 }

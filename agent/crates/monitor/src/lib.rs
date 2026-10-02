@@ -231,6 +231,8 @@ pub const WATCH_INTERVAL: Duration = Duration::from_millis(200); // 5 Hz (默认
 const STATE_POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// 示波激活期的状态轮询间隔：降频减少 DAP 争抢（见主循环注释）
 const SCOPE_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(600);
+/// 流式采样期的状态轮询间隔：每次轮询都伴随停流/重启窗口，进一步降频
+const STREAMING_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const SCOPE_BATCH_INTERVAL: Duration = Duration::from_millis(33);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 /// 栈读取门槛（对照原版 sp > 0x10000000）
@@ -302,6 +304,13 @@ struct Engine {
     scope_fail_streak: u32,
     /// 命中停住后挂起的断点地址（防重复上报）
     held_break_addr: Option<u64>,
+    /// 连续流式采样状态（probe-rs 流水线路由）
+    stream_started: bool,
+    stream_dirty: bool,
+    stream_t0: f64,
+    stream_start_instant: Option<Instant>,
+    stream_watch: Vec<MemTarget>,
+    next_pump: Instant,
     /// 步进用临时断点（停住后清除）
     temp_bps: Vec<u64>,
     /// 非致命错误限流（同文本 1 秒内只上报一条）
@@ -352,6 +361,12 @@ impl Engine {
             perf_frames_degraded: 0,
             perf_burst_wall_us: 0,
             held_break_addr: None,
+            stream_started: false,
+            stream_dirty: false,
+            stream_t0: 0.0,
+            stream_start_instant: None,
+            stream_watch: Vec::new(),
+            next_pump: now,
             temp_bps: Vec::new(),
             // 空文本与任何错误都不同，首条错误必然放行
             last_error_text: String::new(),
@@ -390,6 +405,9 @@ impl Engine {
                 }
             };
 
+            let stream_running = self.stream_started
+                && !self.scope_targets.is_empty()
+                && self.backend.as_ref().is_some_and(|b| b.scope_stream_active());
             if self.backend.is_some() {
                 let scope_active = !self.scope_targets.is_empty();
 
@@ -408,15 +426,14 @@ impl Engine {
                 // 流水线路由且本迭代示波即将突发时也跳过：让突发先建立插帧
                 // 接管——真机实证（2026-10-02）probe-rs 读与流水线首帧命令
                 // 紧邻时 AP 会 FAULT，插帧接管后独立采样不再与流水线交错
-                let pipeline_imminent = scope_active
-                    && now >= self.next_scope
+                let stream_covers_watch = scope_active
                     && self
                         .backend
                         .as_ref()
                         .is_some_and(|b| b.uses_sampling_pipeline());
                 if !self.watch_targets.is_empty()
                     && !self.watch_interleave_active
-                    && !pipeline_imminent
+                    && !stream_covers_watch
                     && now >= self.next_watch
                     && cooled_down
                 {
@@ -429,14 +446,17 @@ impl Engine {
                     self.sample_watch();
                 }
 
-                // 2. 状态轮询：示波激活时降频到 600ms——DHCSR/PPB 访问与采样
-                //    争抢同一 DAP，真机实测 150ms 轮询场景空档 125 个/30s vs
-                //    关闭 19 个（2026-10-02 复测）。halt 边沿：RPC Halt/Resume
-                //    命令后立即 poll 兜底，调试会话另有 set_poll_suppression
-                //    完全挂起；代价是观察点命中检测延迟至多 600ms
+                // 2. 状态轮询：DHCSR/PPB 访问与采样争抢同一 DAP（150ms 轮询
+                //    空档 125 个/30s vs 关闭 19 个，真机复测）。分级降频：
+                //    示波同步突发 600ms；流式采样 5s——每次轮询都要停流/重启
+                //    （~4ms 窗口，真机实测 100 个 3-5ms 空档/60s 即源于此），
+                //    5s 把该空档频次降 8 倍。halt 边沿：RPC Halt/Resume 后立即
+                //    poll 兜底，调试会话另有 set_poll_suppression 完全挂起
                 let now = Instant::now();
                 if now >= self.next_state_poll {
-                    self.next_state_poll = now + if scope_active {
+                    self.next_state_poll = now + if stream_running {
+                        STREAMING_POLL_INTERVAL
+                    } else if scope_active {
                         SCOPE_ACTIVE_POLL_INTERVAL
                     } else {
                         STATE_POLL_INTERVAL
@@ -446,10 +466,20 @@ impl Engine {
                     }
                 }
 
-                // 3. 示波采样：无漂移节拍突发连读
+                // 3. 示波采样：流式路径每循环泵式消费（~2ms）；同步路径按
+                //    next_scope 突发连读
                 let now = Instant::now();
-                if scope_active && now >= self.next_scope {
+                let stream_running = scope_active
+                    && self.stream_started
+                    && self
+                        .backend
+                        .as_ref()
+                        .is_some_and(|b| b.scope_stream_active());
+                if scope_active && (stream_running || now >= self.next_scope) {
                     self.sample_scope();
+                }
+                if stream_running {
+                    self.next_pump = now + Duration::from_millis(2);
                 }
 
                 // 4. 批量推送（33ms）——仅在示波激活或缓冲区存在未推送样本时调度，杜绝空转打断监视节拍
@@ -460,7 +490,8 @@ impl Engine {
                     self.flush_scope();
                 }
 
-                track(self.next_scope, scope_active, &mut next_due);
+                track(self.next_scope, scope_active && !stream_running, &mut next_due);
+                track(self.next_pump, stream_running, &mut next_due);
                 track(self.next_scope_flush, scope_flush_active, &mut next_due);
                 track(self.next_state_poll, true, &mut next_due);
                 // 插帧激活时 next_watch 不再推进（监视读在突发内完成），
@@ -491,7 +522,7 @@ impl Engine {
                         let remain = (due - now).min(cap);
                         if remain > Duration::from_micros(2500) {
                             std::thread::sleep(remain - Duration::from_micros(1800));
-                        } else if active_sampling || commands_pending {
+                        } else if active_sampling || commands_pending || stream_running {
                             // 忙等到**截断后的截止**（now + remain），不是原始 due——
                             // 旧实现 remain 被截到 2ms 却忙等到 due，命令积压时
                             // 一次空转可达整个等待窗（100ms）
@@ -517,6 +548,11 @@ impl Engine {
 
     /// 显式断开、换连接和退出共用清理路径，只清理本会话拥有的资源。
     fn disconnect_backend(&mut self) {
+        // 停流式采样（幂等；probe-rs detach 前必须释放共享端点）
+        if let Some(b) = self.backend.as_mut() {
+            b.scope_stream_stop();
+        }
+        self.stream_started = false;
         self.clear_owned_watchpoints();
         let leftover_bps: Vec<u64> = self
             .applied_bps
@@ -591,6 +627,7 @@ impl Engine {
                 });
             }
             Command::UpdateWatchTargets(targets) => {
+                self.stream_dirty = true;
                 let was_empty = self.watch_targets.is_empty();
                 self.watch_targets = targets;
                 if was_empty && !self.watch_targets.is_empty() {
@@ -598,6 +635,7 @@ impl Engine {
                 }
             }
             Command::UpdateScopeTargets(targets) => {
+                self.stream_dirty = true;
                 if self.scope_targets != targets {
                     self.scope_targets = targets;
                     self.scope_buffer.clear();
@@ -606,6 +644,7 @@ impl Engine {
                 }
             }
             Command::SetScopeFreq(freq) => {
+                self.stream_dirty = true;
                 // 对齐 SetWatchFreq：非有限值回落引擎默认，防库直调注入 NaN
                 let clamped = if freq.is_finite() {
                     freq.clamp(1.0, 5000.0)
@@ -619,6 +658,7 @@ impl Engine {
                 }
             }
             Command::SetWatchFreq(freq) => {
+                self.stream_dirty = true;
                 // clamp 对 NaN 返回 NaN → Duration::from_secs_f64 panic（库直调可达，
                 // 引擎线程死亡且上层静默）；非有限值一律回落默认频率
                 let clamped = if freq.is_finite() {
@@ -1586,8 +1626,129 @@ impl Engine {
         self.scope_blocks = bandwidth::merge_blocks(&pairs, self.scope_freq);
     }
 
+    /// 连续流式采样：配置脏 → 重启流；每循环泵式消费就绪帧，
+    /// 按节拍提交时刻入缓冲；监视帧就地转 WatchData。
+    fn sample_scope_stream(&mut self) {
+        // 配置脏 / 未启动 / 流被 chokepoint 暂停（poll/RPC 的 core() 调用）
+        // → 无缝重启（不产生错误事件）
+        let stream_paused = !self
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.scope_stream_active());
+        if self.stream_dirty || !self.stream_started || stream_paused {
+            self.backend.as_mut().unwrap().scope_stream_stop();
+            let blocks: Vec<(u64, usize)> = self
+                .scope_blocks
+                .iter()
+                .map(|b| (b.start, b.size as usize))
+                .collect();
+            let halted = self.last_state.unwrap_or(false);
+            let watch: Vec<MemTarget> = self
+                .watch_targets
+                .iter()
+                .filter(|t| halted || t.auto_refresh)
+                .cloned()
+                .collect();
+            let watch_blocks: Vec<(u64, usize)> =
+                watch.iter().map(|t| (t.addr, t.size as usize)).collect();
+            let watch_every =
+                (self.scope_freq / self.watch_freq).round().max(1.0) as u64;
+            let plan = debug_core::ScopeStreamPlan {
+                blocks,
+                watch_blocks,
+                watch_every,
+                interval: Duration::from_secs_f64(1.0 / self.scope_freq.max(1.0)),
+            };
+            match self.backend.as_mut().unwrap().scope_stream_start(&plan) {
+                Ok(()) => {
+                    self.stream_started = true;
+                    self.stream_dirty = false;
+                    self.stream_t0 = self.epoch.elapsed().as_secs_f64();
+                    self.stream_start_instant = Some(Instant::now());
+                    self.stream_watch = watch;
+                    self.perf_bursts += 1; // 流（重）启动计一次
+                }
+                Err(e) => {
+                    // 失败计分在 backend 内部；本迭代回落同步路径
+                    self.on_backend_error(e);
+                    return;
+                }
+            }
+        }
+        // 泵式消费
+        let pump = match self.backend.as_mut().unwrap().scope_stream_pump(
+            Duration::from_millis(2),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                // 致命错误：pump 内部已停流；回落同步路径（streak 累计禁用）
+                self.stream_started = false;
+                self.on_backend_error(e);
+                return;
+            }
+        };
+        let start_instant = self.stream_start_instant.unwrap_or_else(Instant::now);
+        let blocks: Vec<(u64, usize)> = self
+            .scope_blocks
+            .iter()
+            .map(|b| (b.start, b.size as usize))
+            .collect();
+        for (offset, data) in &pump.frames {
+            self.perf_frames += 1;
+            let t = self.stream_t0 + offset.as_secs_f64();
+            // 预热丢弃窗：帧实际时刻 < discard_until → 丢弃
+            if let Some(until) = self.scope_discard_until {
+                if start_instant + *offset < until {
+                    continue;
+                }
+            }
+            // 按块切分拼接数据
+            let mut off = 0usize;
+            let block_data: Vec<(u64, Vec<u8>)> = blocks
+                .iter()
+                .map(|(addr, size)| {
+                    let end = (off + size).min(data.len());
+                    let slice = data[off..end].to_vec();
+                    off += size;
+                    (*addr, slice)
+                })
+                .collect();
+            let mut values = HashMap::with_capacity(self.scope_targets.len());
+            for target in &self.scope_targets {
+                let bytes = extract_from_blocks(&block_data, target.addr, target.size as usize)
+                    .unwrap_or_default();
+                values.insert(format!("0x{:08x}", target.addr), bytes);
+            }
+            self.scope_buffer.push(ScopeSample { t, values });
+        }
+        // 监视帧 → WatchData（只推最新一帧）
+        if let Some((w_offset, w_data)) = pump.watch.last() {
+            let mut off = 0usize;
+            let mut values = HashMap::new();
+            for target in &self.stream_watch {
+                let end = (off + target.size as usize).min(w_data.len());
+                if end > off {
+                    values.insert(target.id.clone(), w_data[off..end].to_vec());
+                }
+                off += target.size as usize;
+            }
+            if !values.is_empty() {
+                let halted = self.last_state.unwrap_or(false);
+                self.emit(Event::WatchData { values, halted });
+            }
+            let _ = w_offset;
+        }
+        self.perf_burst_wall_us += 0; // 流式无突发墙钟概念，占位保持字段
+        let _ = &pump.submitted; // submitted/backpressure/skipped 由 scope_perf 直接读原子计数
+    }
+
     fn sample_scope(&mut self) {
         if self.scope_targets.is_empty() {
+            return;
+        }
+        // ===== 连续流式路径（probe-rs + CMSIS-DAP v2）=====
+        if self.backend.as_ref().is_some_and(|b| b.uses_sampling_pipeline()) {
+            self.sample_scope_stream();
             return;
         }
         let interval = Duration::from_secs_f64(1.0 / self.scope_freq.max(1.0));

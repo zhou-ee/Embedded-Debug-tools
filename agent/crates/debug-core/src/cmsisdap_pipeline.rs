@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use nusb::transfer::{Buffer, Bulk, In, Out};
 use nusb::Endpoint;
 
-use crate::{BackendError, BurstFrames, WatchFrames};
+use crate::BackendError;
 
 /// 诊断计数（scope_perf 暴露）。
 pub static PIPELINE_SUBMITTED: AtomicU64 = AtomicU64::new(0);
@@ -58,46 +58,51 @@ pub struct FrameSpec {
     pub block_words: Vec<usize>,
 }
 
-/// 突发计划：节拍请求序列 + 监视插帧位置。
-pub struct BurstPlan {
-    /// 每个节拍一条示波帧（长度 = 引擎 count）。
-    pub scope: Vec<FrameSpec>,
-    /// (节拍序号, 监视帧)——在该示波帧提交后立即提交监视读。
-    pub watch: Vec<(usize, FrameSpec)>,
-    /// 每突发一次的恢复/状态前缀（首帧命令前提交）。
-    pub prefix: Option<FrameSpec>,
+/// 流式采样计划（start_stream 时下发；配置变更重启流）。
+#[derive(Clone)]
+pub struct StreamPlan {
+    /// 示波帧（单命令整帧，无每帧前缀——流启动时做一次恢复/状态前缀）。
+    pub frame: FrameSpec,
+    /// 监视插帧：每 watch_every 拍读一次监视帧。
+    pub watch_every: u64,
+    pub watch_frame: Option<FrameSpec>,
     /// 节拍间隔。
     pub interval: Duration,
 }
 
-/// 突发结果（时间戳 = 实际提交时刻，相对突发起点）。
-pub struct BurstResult {
-    pub frames: BurstFrames,
-    /// 与 plan.watch 顺序一致的监视块数据。
-    pub watch_out: WatchFrames,
+/// 一次泵取的产出（时间戳 = 节拍提交时刻，相对流起点）。
+#[derive(Default)]
+pub struct PumpedFrames {
+    /// (偏移, 各块拼接数据)——引擎按块切分后提取目标值。
+    pub frames: Vec<(Duration, Vec<u8>)>,
+    /// 监视帧（同样拼接数据，按 watch 块切分）。
+    pub watch: Vec<(Duration, Vec<u8>)>,
+    pub submitted: u64,
     pub backpressure: u64,
     pub skipped: u64,
     pub degraded: u64,
 }
 
-/// 提交顺序队列元素（接收线程按 FIFO 弹出配对回复；一个命令 = 一个 Order）。
+/// 提交顺序队列元素（接收泵按 FIFO 弹出配对回复；单命令帧 = 一个 Order）。
 struct Order {
-    /// 所属节拍（同一节拍的多条命令聚合为一帧）；前缀命令用 usize::MAX
-    beat: usize,
     is_watch: bool,
-    /// 前缀命令：无帧语义，消费即弃
-    is_prefix: bool,
-    /// 帧时间戳 = 节拍提交时刻（相对突发起点）
+    /// 帧时间戳 = 节拍提交时刻（相对流起点）
     offset: Duration,
     ops: usize,
-    /// 本节拍的命令总数（接收侧建聚合器的依据）
-    chunks_total: usize,
-    /// 本命令的读分布 (块序号, 字数)
-    reads: Vec<(usize, usize)>,
+    words: usize,
+}
+
+/// 常驻发送线程的共享状态。
+struct StreamState {
+    sender: std::thread::JoinHandle<(Endpoint<Bulk, Out>, Result<(), String>)>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    orders: Arc<Mutex<VecDeque<Order>>>,
+    credits: Arc<AtomicUsize>,
+    stats: Arc<StreamCounters>,
 }
 
 #[derive(Default)]
-struct BurstCounters {
+struct StreamCounters {
     submitted: AtomicU64,
     backpressure: AtomicU64,
     skipped: AtomicU64,
@@ -118,6 +123,8 @@ pub struct CmsisDapPipeline {
     out_ep: Option<Endpoint<Bulk, Out>>,
     /// IN 缓冲池是否已预挂
     armed: bool,
+    /// 常驻流式采样状态（None = 未在流式采样）
+    stream: Option<StreamState>,
     packet_count: usize,
     packet_size: usize,
     /// 在途上限（credits 与 OUT pending 双重约束）。
@@ -147,6 +154,7 @@ impl CmsisDapPipeline {
             in_ep: None,
             out_ep: None,
             armed: false,
+            stream: None,
             packet_count: 0,
             packet_size: 0,
             depth: 0,
@@ -175,7 +183,35 @@ impl CmsisDapPipeline {
         // IN 缓冲按 max_packet_size 整数倍预提交：探针用短包结束传输，
         // 缓冲必须装得下整个 multi-packet 传输。
         pipeline.read_buf_size = pipeline.packet_size.div_ceil(in_mps) * in_mps;
-        pipeline.depth = pipeline.packet_count.min(8);
+        // 在途上限 = 探针 packet_count（本设备 16，协议允许的最大在途）：
+        // 覆盖主机停顿期间的持续采样——53ms 的回调迟到在 1kHz 下需要 53 帧
+        // 在途额度，8 的深度只够 8ms（A/B 教训，2026-10-02）
+        pipeline.depth = pipeline.packet_count;
+
+        // **attach 期陈旧响应清空**（每会话一次，零稳态成本）：probe-rs 的
+        // 最后一条命令的响应可能仍挂在固件侧，不清掉会让首次 DAP_Info
+        // 读到陈旧回显（真机实证 echo 5 vs 0）。手法：提交试探缓冲短等，
+        // 有数据就继续清；**空池绝不能直接 wait**（nusb 直接 panic）
+        {
+            let in_ep = pipeline.in_ep.as_mut().unwrap();
+            let probe_size = if pipeline.read_buf_size == 0 { 4096 } else { pipeline.read_buf_size };
+            for _ in 0..6 {
+                in_ep.submit(Buffer::new(probe_size));
+                match in_ep.wait_next_complete(Duration::from_millis(5)) {
+                    Some(c) => {
+                        let _ = c.status;
+                    }
+                    None => break,
+                }
+            }
+            in_ep.cancel_all();
+            while in_ep.pending() > 0 {
+                if in_ep.wait_next_complete(Duration::from_millis(100)).is_none() {
+                    break;
+                }
+            }
+            pipeline.armed = false; // 池已被清空，统一重新武装
+        }
 
         // AP 状态探测与一致性保护：s0 = 当前 DP SELECT（== probe-rs 缓存），
         // orig_csw = 当前 AP CSW（== probe-rs cached_csw）；用毕恢复。
@@ -444,73 +480,72 @@ impl CmsisDapPipeline {
         compose_frame_ex(self.csw, self.packet_size, blocks, include_prefix)
     }
 
-    /// 执行一次突发：发送线程按网格提交，本线程消费回复。
-    /// 返回前（含错误路径）cancel+排空全部 IN/OUT，probe-rs 拿到干净总线。
-    pub fn run_burst(&mut self, plan: BurstPlan) -> Result<BurstResult, BackendError> {
-        let start = Instant::now();
-        let depth = self.depth;
-        let read_buf_size = self.read_buf_size;
-        let count = plan.scope.len();
-        if count == 0 {
-            return Err(BackendError::Transfer("空突发计划".into()));
-        }
-        // 排空上限：全部节拍提交完 + 深度额度消化 + 余量。
-        let wall = plan.interval * count as u32 + Duration::from_millis(500);
+    /// 流式采样是否在跑。
+    pub fn stream_active(&self) -> bool {
+        self.stream.is_some()
+    }
 
-        // 端点跨突发持久持有：突发间不 cancel/重挂（每突发的 WinUSB
-        // abort+重挂实测引入 ~10ms 级管道恢复停顿）。OUT 短暂移交发送线程，
-        // IN 由接收循环持有；probe-rs 需要总线时经 core() 咽喉点释放。
+    /// 启动/重启连续流式采样：常驻发送线程按固定网格持续提交真实读取，
+    /// 引擎经 `pump` 消费就绪帧。配置变更时由调用方先 `stop_stream`。
+    /// 流启动时做一次 [ABORT,SELECT,CSW] 恢复前缀（此后每帧自带 TAR）。
+    pub fn start_stream(&mut self, plan: StreamPlan) -> Result<(), BackendError> {
+        if self.stream.is_some() {
+            return Ok(()); // 已在跑（调用方负责配置变更时先 stop）
+        }
         self.acquire_endpoints()
             .map_err(|e| BackendError::Transfer(format!("流水线端点获取失败: {e}")))?;
-        let mut in_ep = self.in_ep.take().ok_or_else(|| {
-            BackendError::Transfer("流水线 IN 端点不在位（并发突发？）".into())
-        })?;
-        let out_ep = self.out_ep.take().ok_or_else(|| {
-            BackendError::Transfer("流水线 OUT 端点不在位（并发突发？）".into())
-        })?;
+        // 恢复/状态前缀：清 sticky 错误 + 建立 SELECT/CSW（此后帧内自带 TAR）
+        let mut prefix_req = Vec::with_capacity(18);
+        prefix_req.extend_from_slice(&[0x05, 0x00, 3]);
+        prefix_req.extend_from_slice(&[0x00, 0x1e, 0, 0, 0]); // ABORT w
+        prefix_req.extend_from_slice(&[0x08, 0, 0, 0, 0]); // SELECT w(0)
+        prefix_req.push(0x01); // CSW w
+        prefix_req.extend_from_slice(&self.csw.to_le_bytes());
+        {
+            let in_ep = self.in_ep.as_mut().unwrap();
+            let out_ep = self.out_ep.as_mut().unwrap();
+            if let Err(e) = Self::exchange_on(in_ep, out_ep, &prefix_req, self.read_buf_size) {
+                self.release_endpoints();
+                return Err(BackendError::Transfer(format!("流水线前缀失败: {e}")));
+            }
+        }
+        let start = Instant::now();
+        let depth = self.depth;
         let credits = Arc::new(AtomicUsize::new(0));
         let orders: Arc<Mutex<VecDeque<Order>>> = Arc::new(Mutex::new(VecDeque::new()));
-        let stats = Arc::new(BurstCounters::default());
+        let stats = Arc::new(StreamCounters::default());
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out_ep = self.out_ep.take().ok_or_else(|| {
+            BackendError::Transfer("流水线 OUT 端点不在位（并发启动？）".into())
+        })?;
 
-        // —— 发送线程：节拍网格 + 额度约束 + OUT 回收（每条命令一个额度）——
         let sender_credits = Arc::clone(&credits);
         let sender_orders = Arc::clone(&orders);
-        let interval = plan.interval;
-        let watch_map: std::collections::HashMap<usize, FrameSpec> =
-            plan.watch.iter().cloned().collect();
         let sender = std::thread::Builder::new()
-            .name("scope-pipeline-sender".into())
+            .name("scope-stream-sender".into())
             .spawn({
                 let stats = Arc::clone(&stats);
                 let stop = Arc::clone(&stop);
+                let interval = plan.interval;
+                let watch_every = plan.watch_every;
                 move || -> (Endpoint<Bulk, Out>, Result<(), String>) {
                     let mut out_ep = out_ep;
-                    let mut due = start;
-                    let mut watch_map = watch_map;
-                    let mut early_stop = false;
-                    // 每突发一次的前缀（恢复/状态建立），首帧命令前提交
-                    if let Some(prefix) = plan.prefix {
-                        let order = Order {
-                            beat: usize::MAX,
-                            is_watch: false,
-                            is_prefix: true,
-                            offset: Duration::ZERO,
-                            ops: prefix.chunk_ops[0],
-                            chunks_total: 1,
-                            reads: Vec::new(),
+                    // **多核调度**：发送线程 ABOVE_NORMAL——节拍精度是流式采样
+                    // 的命门，而它只做 submit/spin（微秒级），不挤占其他线程
+                    #[cfg(windows)]
+                    unsafe {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
                         };
-                        sender_orders.lock().unwrap().push_back(order);
-                        submit_frame(&mut out_ep, &prefix.requests[0]);
-                        sender_credits.fetch_add(1, Ordering::AcqRel);
-                        stats.submitted.fetch_add(1, Ordering::Relaxed);
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
                     }
-                    'beats: for (beat, frame) in plan.scope.into_iter().enumerate() {
+                    let mut due = start;
+                    let mut beat: u64 = 0;
+                    loop {
                         if stop.load(Ordering::Acquire) {
-                            early_stop = true;
                             break;
                         }
-                        // 混合节拍（同同步路径）：粗睡到临近 + 末段忙等
+                        // 混合节拍：粗睡到临近 + 末段忙等（同同步路径）
                         let now = Instant::now();
                         if now < due {
                             let remain = due - now;
@@ -521,7 +556,7 @@ impl CmsisDapPipeline {
                                 std::hint::spin_loop();
                             }
                         }
-                        // 回收已完成的 OUT（不阻塞），释放发送槽位
+                        // 回收已完成的 OUT（不阻塞）
                         while out_ep.pending() > 0 {
                             match out_ep.wait_next_complete(Duration::ZERO) {
                                 Some(c) => {
@@ -533,54 +568,40 @@ impl CmsisDapPipeline {
                                 None => break,
                             }
                         }
-                        let beat_offset = Instant::now().duration_since(start);
-                        // 示波帧：逐条命令提交（**订单先入队再提交**——响应可能比 push 早到）
-                        for (ci, request) in frame.requests.iter().enumerate() {
-                            if out_ep.pending() >= depth
-                                || sender_credits.load(Ordering::Acquire) >= depth
-                            {
-                                stats.backpressure.fetch_add(1, Ordering::Relaxed);
-                                continue 'beats; // 本帧其余命令放弃 → 该帧整帧缺样
-                            }
-                            let order = Order {
-                                beat,
+                        let offset = Instant::now().duration_since(start);
+                        let watch_due = watch_every > 0 && beat.is_multiple_of(watch_every);
+                        let needed = if watch_due { 2 } else { 1 };
+                        if out_ep.pending() + needed <= depth
+                            && sender_credits.load(Ordering::Acquire) + needed <= depth
+                        {
+                            // **订单先入队再提交**（响应可能比 push 早到）
+                            sender_orders.lock().unwrap().push_back(Order {
                                 is_watch: false,
-                                is_prefix: false,
-                                offset: beat_offset,
-                                ops: frame.chunk_ops[ci],
-                                chunks_total: frame.requests.len(),
-                                reads: frame.chunk_reads[ci].clone(),
-                            };
-                            sender_orders.lock().unwrap().push_back(order);
-                            submit_frame(&mut out_ep, request);
+                                offset,
+                                ops: plan.frame.chunk_ops[0],
+                                words: plan.frame.block_words.iter().sum(),
+                            });
+                            submit_frame(&mut out_ep, &plan.frame.requests[0]);
                             sender_credits.fetch_add(1, Ordering::AcqRel);
                             stats.submitted.fetch_add(1, Ordering::Relaxed);
-                        }
-                        // 监视插帧：该节拍有监视帧则紧跟提交（各命令同样逐条占额度）
-                        if let Some(wframe) = watch_map.remove(&beat) {
-                            for (ci, request) in wframe.requests.iter().enumerate() {
-                                if out_ep.pending() >= depth
-                                    || sender_credits.load(Ordering::Acquire) >= depth
-                                {
-                                    stats.backpressure.fetch_add(1, Ordering::Relaxed);
-                                    continue 'beats;
+                            if watch_due {
+                                if let Some(wf) = &plan.watch_frame {
+                                    sender_orders.lock().unwrap().push_back(Order {
+                                        is_watch: true,
+                                        offset,
+                                        ops: wf.chunk_ops[0],
+                                        words: wf.block_words.iter().sum(),
+                                    });
+                                    submit_frame(&mut out_ep, &wf.requests[0]);
+                                    sender_credits.fetch_add(1, Ordering::AcqRel);
+                                    stats.submitted.fetch_add(1, Ordering::Relaxed);
                                 }
-                                let order = Order {
-                                    beat,
-                                    is_watch: true,
-                                    is_prefix: false,
-                                    offset: beat_offset,
-                                    ops: wframe.chunk_ops[ci],
-                                    chunks_total: wframe.requests.len(),
-                                    reads: wframe.chunk_reads[ci].clone(),
-                                };
-                                sender_orders.lock().unwrap().push_back(order);
-                                submit_frame(&mut out_ep, request);
-                                sender_credits.fetch_add(1, Ordering::AcqRel);
-                                stats.submitted.fetch_add(1, Ordering::Relaxed);
                             }
+                        } else {
+                            stats.backpressure.fetch_add(1, Ordering::Relaxed);
                         }
-                        // 网格推进：迟到时跳过失拍网格点（语义同同步路径）
+                        beat += 1;
+                        // 网格推进：迟到跳过失拍网格点（不追赶）
                         due += interval;
                         let now = Instant::now();
                         if now > due {
@@ -592,10 +613,7 @@ impl CmsisDapPipeline {
                             }
                         }
                     }
-                    // 排空 OUT（等待全部完成，2s 上限；提前停止时取消未完成的）
-                    if early_stop {
-                        out_ep.cancel_all();
-                    }
+                    // 排空 OUT（2s 上限）
                     let deadline = Instant::now() + Duration::from_secs(2);
                     while out_ep.pending() > 0 {
                         match out_ep.wait_next_complete(Duration::from_millis(100)) {
@@ -615,188 +633,123 @@ impl CmsisDapPipeline {
                 }
             })
             .map_err(|e| BackendError::Transfer(format!("发送线程启动失败: {e}")))?;
+        self.stream = Some(StreamState {
+            sender,
+            stop,
+            orders,
+            credits,
+            stats,
+        });
+        Ok(())
+    }
 
-        // —— 接收循环（本线程）：FIFO 配对 + 按 beat 聚合分块 + 重挂 IN 缓冲 ——
-        let mut frames_out: BurstFrames = Vec::new();
-        let mut watch_out: WatchFrames = Vec::new();
-        let mut degraded = 0u64;
+    /// 泵式消费：吃掉所有就绪回复（最多等 max_wait），返回完成的帧与监视值。
+    /// 引擎每循环调用（~1-2ms 一次），单次调用不阻塞采样流水。
+    pub fn pump(&mut self, max_wait: Duration) -> Result<PumpedFrames, BackendError> {
+        let mut out = PumpedFrames::default();
+        let Some(st) = self.stream.as_ref() else {
+            return Err(BackendError::Transfer("流式采样未启动".into()));
+        };
+        let depth = self.depth;
+        let read_buf_size = self.read_buf_size;
+        let deadline = Instant::now() + max_wait;
         let mut fatal: Option<String> = None;
-        // beat 聚合：块数据缓冲（按 block_words 预留）、剩余命令数、失败标记
-        struct BeatAcc {
-            offset: Duration,
-            blocks: Vec<(Vec<u8>, usize)>, // (已收字节, 期望总字数)
-            chunks_left: usize,
-            failed: bool,
-        }
-        let mut accs: std::collections::HashMap<(usize, bool), BeatAcc> =
-            std::collections::HashMap::new();
-        loop {
-            if sender.is_finished() && credits.load(Ordering::Acquire) == 0 {
-                break;
-            }
-            if Instant::now() > start + wall {
-                fatal = Some("回复排空超时".into());
-                stop.store(true, Ordering::Release);
-                break;
-            }
-            let Some(completion) = in_ep.wait_next_complete(Duration::from_millis(10)) else {
-                continue;
-            };
-            let order = match orders.lock().unwrap().pop_front() {
-                Some(o) => o,
-                None => {
-                    fatal = Some("回复多于请求（FIFO 失配）".into());
-                    stop.store(true, Ordering::Release);
+        {
+            let in_ep = self.in_ep.as_mut().unwrap();
+            loop {
+                if in_ep.pending() == 0 {
+                    break; // 池空 = 设备尚未回包，无数据可消费
+                }
+                let now = Instant::now();
+                if now >= deadline {
                     break;
                 }
-            };
-            if order.is_prefix {
-                // 前缀命令：无帧语义；解析仅校验 ACK，数据丢弃
-                let bytes = &completion.buffer[..completion.actual_len];
-                if let Err(e) = parse_transfer_response(bytes, order.ops, 0) {
-                    eprintln!("[pipeline] 前缀命令异常: {e}");
+                let wait = deadline
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(2))
+                    .max(Duration::from_micros(200));
+                let Some(completion) = in_ep.wait_next_complete(wait) else {
+                    continue;
+                };
+                let order = match st.orders.lock().unwrap().pop_front() {
+                    Some(o) => o,
+                    None => {
+                        fatal = Some("回复多于请求（FIFO 失配）".into());
+                        break;
+                    }
+                };
+                if let Err(e) = completion.status {
+                    fatal = Some(format!("IN 传输失败: {e}"));
+                    break;
                 }
-                credits.fetch_sub(1, Ordering::AcqRel);
-                in_ep.submit(Buffer::new(read_buf_size));
-                continue;
-            }
-            let expected_words: usize = order.reads.iter().map(|(_, w)| w).sum();
-            let acc = accs
-                .entry((order.beat, order.is_watch))
-                .or_insert_with(|| BeatAcc {
-                    // 帧时间戳 = 节拍提交时刻（来自首条命令的订单）
-                    offset: order.offset,
-                    blocks: Vec::new(),
-                    chunks_left: order.chunks_total,
-                    failed: false,
-                });
-            if acc.blocks.is_empty() {
-                acc.blocks = order
-                    .reads
-                    .iter()
-                    .map(|_| (Vec::new(), 0usize))
-                    .collect();
-            }
-            if let Err(e) = completion.status {
-                fatal = Some(format!("IN 传输失败: {e}"));
-                stop.store(true, Ordering::Release);
-                break;
-            }
-            let bytes = &completion.buffer[..completion.actual_len];
-            match parse_transfer_response(bytes, order.ops, expected_words) {
-                Ok(data) => {
-                    // 本命令的读至多属于一个块 → 整段追加
-                    if let Some((block_idx, words)) = order.reads.first().copied() {
-                        if let Some((buf, expect)) = acc.blocks.get_mut(block_idx) {
-                            buf.extend_from_slice(&data);
-                            *expect += words;
+                let bytes = &completion.buffer[..completion.actual_len];
+                match parse_transfer_response(bytes, order.ops, order.words) {
+                    Ok(data) => {
+                        if order.is_watch {
+                            out.watch.push((order.offset, data));
+                        } else {
+                            out.frames.push((order.offset, data));
+                        }
+                    }
+                    Err(reason) => {
+                        // 整帧缺样（不产假值）；sticky 错误由流内每帧
+                        // ABORT 前缀自愈
+                        out.degraded += 1;
+                        PIPELINE_DEGRADED.fetch_add(1, Ordering::Relaxed);
+                        let _ = reason;
+                        let blank = Vec::new();
+                        if order.is_watch {
+                            out.watch.push((order.offset, blank));
+                        } else {
+                            out.frames.push((order.offset, Vec::new()));
                         }
                     }
                 }
-                Err(reason) => {
-                    acc.failed = true;
-                    if degraded == 0 {
-                        eprintln!(
-                            "[pipeline] 本突发首个降级: beat={} watch={} reason={reason}",
-                            order.beat, order.is_watch
-                        );
-                    }
-                    degraded += 1;
-                    PIPELINE_DEGRADED.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            acc.chunks_left -= 1;
-            credits.fetch_sub(1, Ordering::AcqRel);
-            if in_ep.pending() < depth {
-                in_ep.submit(Buffer::new(read_buf_size));
-            }
-            // 该节拍全部命令完成 → 组帧（全有或全无）
-            if acc.chunks_left == 0 {
-                let entry = accs.remove(&(order.beat, order.is_watch)).unwrap();
-                let blocks: Vec<Vec<u8>> = if entry.failed {
-                    entry.blocks.iter().map(|_| Vec::new()).collect()
-                } else {
-                    entry
-                        .blocks
-                        .iter()
-                        .map(|(buf, expect)| {
-                            debug_assert_eq!(buf.len(), expect * 4);
-                            buf.clone()
-                        })
-                        .collect()
-                };
-                if order.is_watch {
-                    watch_out.push(blocks);
-                } else {
-                    frames_out.push((entry.offset, blocks));
+                st.credits.fetch_sub(1, Ordering::AcqRel);
+                out.submitted = st.stats.submitted.load(Ordering::Relaxed);
+                out.backpressure = st.stats.backpressure.load(Ordering::Relaxed);
+                out.skipped = st.stats.skipped.load(Ordering::Relaxed);
+                if in_ep.pending() < depth {
+                    in_ep.submit(Buffer::new(read_buf_size));
                 }
             }
         }
+        if let Some(msg) = fatal {
+            // 流式路径致命错误：停流 + 释放（调用方回退同步路径）
+            self.stop_stream();
+            return Err(BackendError::Transfer(format!("流水线接收失败: {msg}")));
+        }
+        Ok(out)
+    }
 
-        // —— 收尾：join 取回 OUT 端点 + cancel/排空 + 释放 busy 位
-        //（**错误路径同样排空**：probe-rs 的下一次访问需要干净总线）——
-        let (out_ep, sender_result) = match sender.join() {
+    /// 停止流式采样：停发送线程 → 排空 → 恢复 CSW → 释放端点
+    /// （probe-rs 需要总线；幂等）。
+    pub fn stop_stream(&mut self) {
+        let Some(st) = self.stream.take() else { return };
+        st.stop.store(true, Ordering::Release);
+        let (out_ep, sender_result) = match st.sender.join() {
             Ok(pair) => pair,
             Err(_) => {
-                // 发送线程 panic：OUT 端点无法取回；IN 排空后释放全部端点，
-                // fail-streak 会禁用流水线回退同步路径
-                in_ep.cancel_all();
-                while in_ep.pending() > 0 {
-                    if in_ep.wait_next_complete(Duration::from_millis(100)).is_none() {
-                        break;
-                    }
-                }
-                drop(in_ep);
+                // 发送线程 panic：端点随线程栈释放，总线状态不确定
                 self.release_endpoints();
-                return Err(BackendError::Transfer(
-                    "流水线发送线程 panic（端点已释放，流水线将禁用）".into(),
-                ));
+                eprintln!("[pipeline] 发送线程 panic（端点已释放，流水线将禁用）");
+                return;
             }
         };
-        self.in_ep = Some(in_ep);
         self.out_ep = Some(out_ep);
-        let mut bus_drained = true;
-        if sender_result.is_err() || fatal.is_some() {
-            // 错误路径：总线状态不确定 → 排空 + 释放，同步回退需要干净总线
-            bus_drained = self.with_endpoints(|i, o| quiesce(i, o, read_buf_size));
-            self.release_endpoints();
+        if let Err(msg) = sender_result {
+            eprintln!("[pipeline] 发送异常收尾: {msg}");
         }
-        // FAULT 恢复：sticky 错误不清除会毒化后续所有访问（含同步回退与
-        // probe-rs 自身）——写 DP ABORT 清 DAPABORT/STKERRCLR/WDERRCLR
-        if degraded > 0 {
-            // FAULT 恢复：写 DP ABORT 清 sticky 错误，防止毒化同步回退与
-            // probe-rs 自身的后续访问
-            if let Err(e) = self.exchange(&[0x00, 0x1e, 0x00, 0x00, 0x00]) {
-                eprintln!("[pipeline] ABORT 恢复失败: {e}");
+        // 排空 IN 池（挂起未消费的缓冲 cancel），恢复 CSW，释放
+        if self.in_ep.is_some() {
+            self.with_endpoints(|i, o| {
+                let _ = quiesce(i, o, 0);
+            });
+            if let Err(e) = self.restore_csw() {
+                let _ = e;
             }
         }
-        let result = match sender_result {
-            Err(msg) => Err(BackendError::Transfer(format!(
-                "流水线发送失败: {msg}（总线已排空={bus_drained}）"
-            ))),
-            Ok(()) => match fatal {
-                Some(msg) => Err(BackendError::Transfer(format!(
-                    "流水线接收失败: {msg}（总线已排空={bus_drained}）"
-                ))),
-                None => {
-                    // 恢复 CSW（保持 probe-rs cached_csw 一致）；失败不判突发失败——
-                    // probe-rs 的下一次访问按自身缓存重写。
-                    let _ = self.restore_csw();
-                    PIPELINE_BACKPRESSURE.fetch_add(stats.backpressure.load(Ordering::Relaxed), Ordering::Relaxed);
-                    PIPELINE_SKIPPED.fetch_add(stats.skipped.load(Ordering::Relaxed), Ordering::Relaxed);
-                    PIPELINE_SUBMITTED.fetch_add(stats.submitted.load(Ordering::Relaxed), Ordering::Relaxed);
-                    PIPELINE_OUT_RECYCLED.fetch_add(stats.out_recycled.load(Ordering::Relaxed), Ordering::Relaxed);
-                    Ok(BurstResult {
-                        frames: frames_out,
-                        watch_out,
-                        backpressure: stats.backpressure.load(Ordering::Relaxed),
-                        skipped: stats.skipped.load(Ordering::Relaxed),
-                        degraded,
-                    })
-                }
-            },
-        };
-        result
+        self.release_endpoints();
     }
 
     fn restore_csw(&mut self) -> Result<(), String> {

@@ -26,6 +26,32 @@ pub mod types;
 pub use types::*;
 
 /// 调试后端统一接口。实现者：`ProbeRsBackend`、`OpenOcdBackend`（后续阶段加入）。
+/// 流式采样计划（probe-rs 流水线路由专用；其他后端走同步突发）。
+#[derive(Debug, Clone)]
+pub struct ScopeStreamPlan {
+    /// 示波读块（合并后，4 对齐）
+    pub blocks: Vec<(u64, usize)>,
+    /// 监视读块（未合并，逐目标）
+    pub watch_blocks: Vec<(u64, usize)>,
+    /// 每 watch_every 拍插一次监视读
+    pub watch_every: u64,
+    /// 节拍间隔（1/scope_freq）
+    pub interval: Duration,
+}
+
+/// 一次泵取的产出：拼接数据按 blocks/watch_blocks 顺序切分提取。
+#[derive(Debug, Default)]
+pub struct ScopeStreamPump {
+    /// (帧时间戳偏移, 各块拼接数据)
+    pub frames: Vec<(Duration, Vec<u8>)>,
+    /// (偏移, 监视块拼接数据)
+    pub watch: Vec<(Duration, Vec<u8>)>,
+    pub submitted: u64,
+    pub backpressure: u64,
+    pub skipped: u64,
+    pub degraded: u64,
+}
+
 pub trait DebugBackend: Send {
     fn connect(&mut self) -> Result<(), BackendError>;
     fn disconnect(&mut self);
@@ -84,6 +110,25 @@ pub trait DebugBackend: Send {
     /// 突发即将执行的本迭代跳过独立监视采样（probe-rs 读与流水线首帧命令
     /// 紧邻会让 AP FAULT，真机实证）。非流水线路由（sim/openocd）恒 false。
     fn uses_sampling_pipeline(&self) -> bool {
+        false
+    }
+
+    /// 启动连续流式采样（常驻发送线程按固定网格持续提交真实读取）。
+    /// 配置变更由调用方先 `scope_stream_stop` 再重新 start。
+    fn scope_stream_start(&mut self, _plan: &ScopeStreamPlan) -> Result<(), BackendError> {
+        Err(BackendError::Transfer("本后端不支持流式采样".into()))
+    }
+
+    /// 泵式消费就绪帧（最多等 max_wait；引擎每循环调用，单次 ≤2ms）。
+    fn scope_stream_pump(&mut self, _max_wait: Duration) -> Result<ScopeStreamPump, BackendError> {
+        Err(BackendError::Transfer("本后端不支持流式采样".into()))
+    }
+
+    /// 停止流式采样并释放端点（probe-rs 需要总线时由引擎/咽喉点调用；幂等）。
+    fn scope_stream_stop(&mut self) {}
+
+    /// 流式采样是否在跑。
+    fn scope_stream_active(&self) -> bool {
         false
     }
 

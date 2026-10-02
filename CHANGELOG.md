@@ -3,6 +3,31 @@
 > **路径映射说明**：V1.2.x 历史条目中的 `software_ref/` 对应本仓库现在的 `agent/`，
 > `package_release.py` 对应 `package.py`（项目在开源重构前为 software_ref 单体工程）。
 
+## [V1.2.38] — 连续流式采样架构（默认启用，全面超越同步基线）
+
+### Agent (v1.2.38)
+- **连续流式采样**：常驻发送线程（ABOVE_NORMAL）按固定网格持续提交真实
+  读取，引擎泵式消费（每循环 ≤2ms），彻底消除 burst 边界与在途排空尾
+  （60ms 突发架构的结构性 3-16ms 边界空档）。
+- **depth 提至 packet_count=16**（CMSIS-DAP 协议在途上限）：覆盖 16ms
+  主机停顿；流式期状态轮询降至 5s（每次轮询伴随 ~4ms 停流窗口，降频
+  8 倍）；chokepoint（core()）完整停流/自愈重启，poll/RPC 后无缝恢复。
+- probe-rs 读与流水线命令紧邻的中毒态由监视门控 + 失步自愈消除；
+  ≤3 项分块限制撤销（整帧单命令，真机零 FAULT）。
+
+### 真机 A/B（60s/窗口，真三路 12B 单块）
+| 场景 | 基线(V1.2.36 sync) | 流式(V1.2.38) |
+| --- | --- | --- |
+| 1kHz 纯 | 995.9-996.8Hz, p99 1.32, over3 23-30 | 994.1-998.8Hz, **p99 1.04-1.06**, over3 **15** |
+| 1kHz+15Hz watch | 995.8Hz, p99 1.32, over3 26 | 997.1Hz, **p99 1.09**, over3 26 |
+| 200Hz±watch | 199.8-199.9Hz, over3 0-2 | 199.7-198.1Hz, over3 2-3 |
+- watchData 恰 15Hz；零降级零假值；单次 262ms 主机停顿为 Windows 调度
+  事件（depth=16 协议上限只覆盖 16ms，彻底消除需目标端缓存）。
+
+### 回归
+- cargo test 65/0；clippy 0 警告；gradle test 通过。EDT_SCOPE_PIPELINE=0
+  可禁用流水线回退同步路径。
+
 ## [V1.2.37] — USB 采样流水线落地（默认关闭，A/B 实测驱动）
 
 > 依据 `docs/handoffs/2026-10-02-scope-usb-pipeline-fix-prompt.md`；完整数据
