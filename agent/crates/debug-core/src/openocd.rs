@@ -257,9 +257,13 @@ struct OcdStreamState {
     window: usize,
     /// 最早在途帧的提交时刻（F4 帧预算）
     oldest: Option<Instant>,
+    /// 节流：下一帧最早提交时刻
+    next_submit_due: Instant,
     /// 监视节拍（时间制：距上次监视 ≥ watch_interval 即插）
     last_watch: Option<Instant>,
     watch_interval: Duration,
+    /// 节流：设定频率的间隔
+    scope_interval: Duration,
     /// 示波块（帧内命令序 = 此序）
     frame_blocks: Vec<(u64, usize)>,
     /// 监视块（watch_due 时一并提交）
@@ -780,6 +784,8 @@ impl DebugBackend for OpenOcdBackend {
             oldest: None,
             last_watch: None,
             watch_interval,
+            scope_interval: plan.interval,
+            next_submit_due: Instant::now(),
             frame_blocks: plan.blocks.clone(),
             watch_blocks: if plan.watch_every > 0 {
                 plan.watch_blocks.clone()
@@ -814,7 +820,9 @@ impl DebugBackend for OpenOcdBackend {
         // 窗口未满即提交，采样密度 = 服务端节奏（无空闲窗口 = 无停顿机会）。
         // 时间戳 = 回包完成时刻，实际速率可能高于设定值（第三方同行为）。
         // 窗口 W 允许预提交覆盖 ~W×RTT 的主机停顿。
-        while st.credits < st.window {
+        // 节流：按设定频率限制提交间隔均匀性（无节流自由节拍
+        // p95=1.8ms p99=3.9ms → UI 空档计数持续触发）
+        if st.credits < st.window && Instant::now() >= st.next_submit_due {
             let watch_due = st
                 .last_watch
                 .is_none_or(|t| t.elapsed() >= st.watch_interval);
@@ -875,6 +883,7 @@ impl DebugBackend for OpenOcdBackend {
             st.beat += 1;
             st.submitted += 1;
             out.submitted = st.submitted;
+            st.next_submit_due = Instant::now() + st.scope_interval;
         }
         // ===== 接收侧：按 FIFO 逐命令读响应（2ms 超时，半包保序）=====
         {
