@@ -819,7 +819,7 @@ impl DebugBackend for OpenOcdBackend {
         // 窗口未满即提交，采样密度 = 服务端节奏（无空闲窗口 = 无停顿机会）。
         // 时间戳 = 回包完成时刻，实际速率可能高于设定值（第三方同行为）。
         // 窗口 W 允许预提交覆盖 ~W×RTT 的主机停顿。
-        if st.credits < st.window {
+        while st.credits < st.window {
             let watch_due = st
                 .last_watch
                 .is_none_or(|t| t.elapsed() >= st.watch_interval);

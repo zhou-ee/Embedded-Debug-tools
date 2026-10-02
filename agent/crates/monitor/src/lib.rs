@@ -488,7 +488,7 @@ impl Engine {
                     self.sample_scope();
                 }
                 if stream_running {
-                    self.next_pump = now + Duration::from_millis(2);
+                    self.next_pump = now + Duration::from_millis(2); // 泵节拍：预提交窗口 16 帧覆盖间隙
                 }
 
                 // 4. 批量推送（33ms）——仅在示波激活或缓冲区存在未推送样本时调度，杜绝空转打断监视节拍
