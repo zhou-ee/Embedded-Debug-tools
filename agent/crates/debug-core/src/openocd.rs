@@ -28,6 +28,9 @@ pub struct OpenOcdBackend {
     last_degrade_log: Option<Instant>,
     /// 示波全局帧计数（跨突发持续，监视插帧节拍用）
     watch_frame_counter: u64,
+    /// 同步路径全局连续网格的下一截止时刻（跨突发持久化，None = 下一突发
+    /// 从当前时刻起锚）——突发边界不再是时间轴断点
+    scope_grid_due: Option<Instant>,
     /// F1 有界 Tcl 预提交窗口状态（None = 未在流式采样）
     tcl_stream: Option<OcdStreamState>,
     /// 流式连续失败计数（≥2 本会话熔断回退逐帧同步）
@@ -56,6 +59,7 @@ impl OpenOcdBackend {
             child: None,
             stream: None,
             watch_frame_counter: 0,
+            scope_grid_due: None,
             last_degrade_log: None,
             #[cfg(windows)]
             job: None,
@@ -597,9 +601,11 @@ impl DebugBackend for OpenOcdBackend {
         let mut watch_out: Vec<Vec<Vec<u8>>> = Vec::new();
         let mut total_blocks = 0usize;
         let mut degraded = 0usize;
-        // 帧节拍：读耗时超过间隔时，截止时刻重锚到"当前 + 间隔"，不追赶旧截止
-        // （与 probe-rs 后端一致——旧实现超期后连续快速读取，批内间隔忽快忽慢）
-        let mut due = start;
+        // 帧节拍：全局连续网格——截止时刻跨突发持久化，上一突发末帧的读耗时
+        // 与引擎批间开销由本突发首帧的网格等待吸收，突发边界不再是时间轴断点。
+        // 长暂停（halt/退避）后 due 落在过去超过一拍时，首帧立即执行并重锚到
+        // 下一未来网格点（自愈，无追赶连读）。
+        let mut due = self.scope_grid_due.take().unwrap_or(start);
         for _i in 0..count {
             // 混合节拍（同引擎外层循环）：粗睡到临近 + 末段忙等——
             // Windows thread::sleep 粒度 ~1-2ms，纯 sleep 无法覆盖亚毫秒间隔
@@ -706,17 +712,22 @@ impl DebugBackend for OpenOcdBackend {
                 watch_out.push(wblocks);
             }
             self.watch_frame_counter += 1;
-            // 节拍推进：沿 burst 起点固定时间轴推进到下一个未来网格截止，
-            // 迟到时跳过已失拍网格点（语义同 probe-rs 后端）。F2 的软追赶在
-            // openocd 路径实测与 F3 组合产生正反馈压缩导致 over3 恶化，已回退。
+            // 节拍推进：沿全局网格推进到下一截止，迟到时跳过已失拍网格点
+            // （跳步数设上限防长暂停后 Duration 溢出/巨跳——自愈路径由
+            // 首帧立即执行兜底）。
             due += interval;
             let now = Instant::now();
             if now > due {
-                let late_steps =
-                    ((now - due).as_nanos() / interval.as_nanos().max(1) + 1) as u32;
+                let late_steps = (((now - due).as_nanos()
+                    / interval.as_nanos().max(1))
+                    + 1)
+                    .min(1000) as u32;
                 due += interval * late_steps;
             }
         }
+        // 网格截止持久化到下一突发；传输级错误提前 return 的路径不持久化，
+        // 连接重建后自然重锚定
+        self.scope_grid_due = Some(due);
         // 全部块失败也返回实际采样时刻的空帧；引擎计入缺样后再做 50ms 避让。
         if degraded > 0 {
             let now = Instant::now();

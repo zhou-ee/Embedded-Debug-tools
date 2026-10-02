@@ -20,13 +20,13 @@ def start_openocd():
     os.makedirs(cfg_dir, exist_ok=True)
     cfg = os.path.join(cfg_dir, "swd.cfg")
     with open(cfg, "w") as f:
-        f.write("adapter driver cmsis-dap\nadapter speed 4000\ntarget create %s "
-                "-chain-position %s.cpu\n%s configure -rtos auto\n%s\n"
-                % (TARGET, TARGET, TARGET, "init"))
+        f.write("adapter driver cmsis-dap\nadapter speed 4000\n"
+                "source [find target/stm32g4x.cfg]\n")
     # gdb/telnet 端口禁用：gdb_port 0 / tcl_port 16666
     args = [OPENOCD, "-c", "gdb_port 0", "-c", "tcl_port 16666",
             "-c", "telnet_port 0", "-f", cfg]
-    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(args, stdout=open(cfg_dir + "/openocd.log", "w"),
+                            stderr=subprocess.STDOUT)
     time.sleep(2.5)
     return proc
 
