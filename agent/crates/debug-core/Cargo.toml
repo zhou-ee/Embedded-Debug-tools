@@ -10,6 +10,9 @@ thiserror.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
 probe-rs = "0.31"
+# 与 probe-rs 0.31 依赖同版本（Cargo.lock 锁 0.2.x）：采样流水线的
+# 第二 WinUSB 句柄 + 预提交 IN 缓冲池直接用 nusb blocking endpoint API
+nusb = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.2.36"
+version = "1.2.37"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -26,3 +26,8 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# 采样流水线共享 probe-rs 的 WinUSB 句柄（探针驱动独占打开，第二句柄被拒；
+# 补丁内容与移除方式见 vendor/probe-rs/PATCH.md）
+[patch.crates-io]
+probe-rs = { path = "vendor/probe-rs" }

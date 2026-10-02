@@ -404,9 +404,19 @@ impl Engine {
                     None => true,
                 };
                 // 插帧激活时监视读已在示波突发帧间完成，独立采样跳过（避免同
-                // 一总线双份监视读）；突发失败/后端不支持时回落独立采样
+                // 一总线双份监视读）；突发失败/后端不支持时回落独立采样。
+                // 流水线路由且本迭代示波即将突发时也跳过：让突发先建立插帧
+                // 接管——真机实证（2026-10-02）probe-rs 读与流水线首帧命令
+                // 紧邻时 AP 会 FAULT，插帧接管后独立采样不再与流水线交错
+                let pipeline_imminent = scope_active
+                    && now >= self.next_scope
+                    && self
+                        .backend
+                        .as_ref()
+                        .is_some_and(|b| b.uses_sampling_pipeline());
                 if !self.watch_targets.is_empty()
                     && !self.watch_interleave_active
+                    && !pipeline_imminent
                     && now >= self.next_watch
                     && cooled_down
                 {
@@ -752,6 +762,11 @@ impl Engine {
                     "probeRead32Retries": debug_core::probers_backend::SCOPE_READ32_RETRIES.load(std::sync::atomic::Ordering::Relaxed),
                     "probeBlocksDegraded": debug_core::probers_backend::SCOPE_BLOCKS_DEGRADED.load(std::sync::atomic::Ordering::Relaxed),
                     "probeCoreAcquireUs": debug_core::probers_backend::CORE_ACQUIRE_US.load(std::sync::atomic::Ordering::Relaxed),
+                    "pipelineSubmitted": debug_core::cmsisdap_pipeline::PIPELINE_SUBMITTED.load(std::sync::atomic::Ordering::Relaxed),
+                    "pipelineBackpressure": debug_core::cmsisdap_pipeline::PIPELINE_BACKPRESSURE.load(std::sync::atomic::Ordering::Relaxed),
+                    "pipelineSkipped": debug_core::cmsisdap_pipeline::PIPELINE_SKIPPED.load(std::sync::atomic::Ordering::Relaxed),
+                    "pipelineDegraded": debug_core::cmsisdap_pipeline::PIPELINE_DEGRADED.load(std::sync::atomic::Ordering::Relaxed),
+                    "pipelineOutRecycled": debug_core::cmsisdap_pipeline::PIPELINE_OUT_RECYCLED.load(std::sync::atomic::Ordering::Relaxed),
                 });
                 let _ = reply.send(Ok(v));
             }

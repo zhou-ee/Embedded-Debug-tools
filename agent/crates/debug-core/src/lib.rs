@@ -13,6 +13,7 @@ pub type BurstFrames = Vec<(Duration, Vec<Vec<u8>>)>;
 /// 监视插帧数据：帧序 → 各监视块字节（块序与 watch_blocks 一致）
 pub type WatchFrames = Vec<Vec<Vec<u8>>>;
 
+pub mod cmsisdap_pipeline;
 pub mod flash;
 pub mod openocd;
 #[cfg(windows)]
@@ -78,6 +79,13 @@ pub trait DebugBackend: Send {
     }
 
     fn read_core_register(&mut self, name: &str) -> Result<u64, BackendError>;
+
+    /// 示波采样是否走流水线路由（probe-rs + CMSIS-DAP v2）：engine 据此在
+    /// 突发即将执行的本迭代跳过独立监视采样（probe-rs 读与流水线首帧命令
+    /// 紧邻会让 AP FAULT，真机实证）。非流水线路由（sim/openocd）恒 false。
+    fn uses_sampling_pipeline(&self) -> bool {
+        false
+    }
 
     /// 是否真正实现了监视读插帧（engine 据此决定跳过独立监视采样）。
     /// 默认 false：默认 scope_burst_watch 只是委托 scope_burst 并丢弃监视数据，

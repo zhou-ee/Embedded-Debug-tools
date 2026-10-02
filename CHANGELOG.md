@@ -3,6 +3,42 @@
 > **路径映射说明**：V1.2.x 历史条目中的 `software_ref/` 对应本仓库现在的 `agent/`，
 > `package_release.py` 对应 `package.py`（项目在开源重构前为 software_ref 单体工程）。
 
+## [V1.2.37] — USB 采样流水线落地（默认关闭，A/B 实测驱动）
+
+> 依据 `docs/handoffs/2026-10-02-scope-usb-pipeline-fix-prompt.md`；完整数据
+> 见 `docs/reviews/2026-10-02-usb-pipeline.md`。
+
+### Agent (v1.2.37)
+- **CMSIS-DAP v2 采样流水线**（`debug-core/src/cmsisdap_pipeline.rs`）：
+  预提交 IN 缓冲池 + 有界额度（credits/OUT pending 双 ≤8）+ 独立节拍发送
+  线程 + FIFO 回复配对；自包含帧（SELECT/CSW/TAR/DRW），时间戳=节拍提交
+  时刻；ACK/count/长度逐帧校验，不符整帧缺样；突发结束恢复 CSW、失步
+  自愈（回显错位 → 重开端点清陈旧 + 重试）；**每条命令 ≤3 项**（真机实证
+  probe-rs 会话状态下 ≥4 项从第 4 项起 FAULT）。
+- **vendor 补丁 probe-rs 0.31.0**（`agent/vendor/probe-rs`，约 40 行，见
+  `PATCH.md`）：V2 接口句柄按序列号登记共享。Flash Pro 驱动独占打开，
+  第二句柄 CreateFileW 返回 ACCESS_DENIED（dual_open 实证）——这是唯一
+  可行的流水线通道。`[patch.crates-io]` 生效，随仓库可复现。
+- **默认关闭**：环境变量 `EDT_SCOPE_PIPELINE=1` 启用。真机同条件 A/B
+  （60s/窗口）：Flash Pro 固件对 DAP 命令串行处理，每帧 3 条命令的往返
+  开销超过停顿覆盖收益——1kHz over3 空档 274/218/251 vs 同步基线
+  30/23/26（200Hz 持平）。数据与根因见验收报告。
+- 引擎：流水线路由时突发 imminent 本迭代跳过独立监视采样（probe-rs 读
+  与流水线首帧命令紧邻会让 AP FAULT，真机实证）；块校验结果缓存跳过
+  每突发 core() 重附（~1.7ms 边界开销主项）；scope_perf 暴露流水线计数。
+
+### 保留（未受影响）
+- 数值保真/缺样显示/Watch 插帧/帧预算/固定时间网格/共享会话保护全部保留；
+  生产默认同步路径即 V1.2.36 行为（实测 1kHz 996Hz、>3 周期空档 14-30/60s）。
+
+### 诊断工具
+- `examples/dual_open.rs`（双句柄 Access Denied 实证）、
+  `examples/recover_probe.rs`（raw 探针恢复序列：Info/Disconnect/Connect/
+  行复位/nRESET 脉冲/DPIDR）、`scripts/test_pipeline_compare.py`（A/B 矩阵）。
+
+### 回归
+- cargo test 65/0；clippy 0 警告；gradle test 通过。
+
 ## [V1.2.36] — 复测报告修复：帧预算、网格重锚定、诚实失败数据、引擎空转
 
 > 依据 `docs/reviews/2026-10-02-scope-retest.md`（外部真机复测，基线 c1f1b7a）。
