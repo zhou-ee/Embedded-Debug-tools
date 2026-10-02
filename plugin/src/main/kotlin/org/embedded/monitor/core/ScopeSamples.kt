@@ -4,8 +4,9 @@ import java.util.ArrayDeque
 
 /** 原始采样存储及有效连续段；不猜测、插值或重构目标数值。 */
 object ScopeSamples {
+    // 1µs 容差：排除浮点/纳秒换算在 3×周期边界附近的假空档分类（F7）
     fun isLongGap(previousNanos: Long, currentNanos: Long, periodNanos: Long): Boolean =
-        currentNanos - previousNanos > periodNanos.coerceAtLeast(1) * 3
+        currentNanos - previousNanos > periodNanos.coerceAtLeast(1) * 3 + 1_000
 
     /** 返回是否缺少该目标的完整字节；保留缺失点和实际时间。 */
     fun append(

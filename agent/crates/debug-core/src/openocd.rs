@@ -1,13 +1,16 @@
 //! OpenOCD 后端：子进程管理 + Tcl RPC（端口 6666，Ctrl+Z 帧协议）。
 //! 移植原版 core/backend.py 的 OpenOCDClient / OpenOCDBackend。
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::{BackendError, BurstFrames, DebugBackend, WatchFrames};
+use crate::{
+    BackendError, BurstFrames, DebugBackend, ScopeStreamPlan, ScopeStreamPump, WatchFrames,
+};
 
 const TCL_PORT: u16 = 6666;
 const FRAME: u8 = 0x1a; // Ctrl+Z
@@ -25,6 +28,10 @@ pub struct OpenOcdBackend {
     last_degrade_log: Option<Instant>,
     /// 示波全局帧计数（跨突发持续，监视插帧节拍用）
     watch_frame_counter: u64,
+    /// F1 有界 Tcl 预提交窗口状态（None = 未在流式采样）
+    tcl_stream: Option<OcdStreamState>,
+    /// 流式连续失败计数（≥2 本会话熔断回退逐帧同步）
+    tcl_stream_fail_streak: u32,
     /// Windows 专属：kill-on-close Job Object，agent 崩溃时内核自动收割 openocd
     #[cfg(windows)]
     job: Option<crate::openocd_job::Job>,
@@ -38,6 +45,8 @@ impl OpenOcdBackend {
         speed_hz: u32,
     ) -> Self {
         Self {
+            tcl_stream: None,
+            tcl_stream_fail_streak: 0,
             openocd_path,
             cfg_file,
             scripts_dir,
@@ -216,6 +225,47 @@ impl OpenOcdBackend {
         }
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
+}
+
+/// F1 有界 Tcl 预提交窗口：一帧 = 一批 `read_memory` 命令（按块顺序一次
+/// 写入 socket 并 flush），响应按命令序 FIFO 返回。credits = 已提交未
+/// 完成帧数 ≤ W。**自由节拍**（第三方 livewatch 同款）：窗口未满即提交，
+/// 采样密度 = 服务端节奏；时间戳 = 回包完成时刻（F3 同口径）。
+struct OcdOrder {
+    is_watch: bool,
+    /// 本命令期望的字数
+    words: usize,
+    /// 本命令是帧内最后一条（响应读完即帧完成）
+    frame_end: bool,
+}
+
+struct OcdStreamState {
+    orders: VecDeque<OcdOrder>,
+    /// 在途帧数（已提交未完成）
+    credits: usize,
+    /// 帧组装缓冲（帧内各命令响应数据按序拼接）
+    frame_acc: Vec<u8>,
+    /// 监视帧组装缓冲
+    watch_acc: Vec<u8>,
+    /// 半包缓冲（字节级读取，超时不丢已读字节）
+    partial: Vec<u8>,
+    /// 自由节拍计数
+    beat: u64,
+    /// 流起点（时间戳锚点）
+    start: Instant,
+    /// 窗口深度 W
+    window: usize,
+    /// 最早在途帧的提交时刻（F4 帧预算）
+    oldest: Option<Instant>,
+    /// 监视节拍（时间制：距上次监视 ≥ watch_interval 即插）
+    last_watch: Option<Instant>,
+    watch_interval: Duration,
+    /// 示波块（帧内命令序 = 此序）
+    frame_blocks: Vec<(u64, usize)>,
+    /// 监视块（watch_due 时一并提交）
+    watch_blocks: Vec<(u64, usize)>,
+    submitted: u64,
+    degraded: u64,
 }
 
 /// OpenOCD 失败时错误文本就是本帧响应（帧同步完好）。halt/resume/reset 族此前
@@ -560,10 +610,6 @@ impl DebugBackend for OpenOcdBackend {
                     std::hint::spin_loop();
                 }
             }
-            // 帧时间戳 = 本帧读取开始时刻（样本窗口起点）。旧实现取全部块读完
-            // 后的时刻，回包等待与调度延迟被混进时间戳（真机实测：Agent 时间戳
-            // 间隔与 MCU tick 间隔严重错位 56ms/6ms）
-            let frame_ts = start.elapsed();
             // 帧耗时预算 = 一个采样周期：恢复重试一旦越界立即降级（同 probe-rs 后端）
             let frame_deadline = Instant::now() + interval;
             let mut frame = Vec::with_capacity(blocks.len());
@@ -632,6 +678,11 @@ impl DebugBackend for OpenOcdBackend {
                 }
                 frame.push(bytes);
             }
+            // 帧时间戳 = **回包完成时刻**（F3，与第三方 livewatch 同口径）：
+            // 逐帧同步下 recv 完成 ≈ 服务端执行完成，是最小误差估计。发送前
+            // 打时间戳会把"发送段停顿"期间的停顿挂到稍后取的数值上（真机
+            // 实测：时间戳差 7ms vs uwTick 差 0ms 的伪空档）
+            let frame_ts = start.elapsed();
             out.push((frame_ts, frame));
             // 监视读插帧：全局帧计数到达监视节拍时读监视块（读失败丢该次监视值）
             if watch_every > 0 && (self.watch_frame_counter + 1).is_multiple_of(watch_every as u64) {
@@ -652,14 +703,19 @@ impl DebugBackend for OpenOcdBackend {
                 watch_out.push(wblocks);
             }
             self.watch_frame_counter += 1;
-            // 节拍推进：沿 burst 起点固定时间轴推进到下一个未来网格截止，
-            // 迟到时跳过已失拍网格点（语义同 probe-rs 后端，见彼处注释）
+            // 节拍推进（F2 软追赶）：轻微超期（<1 拍）**立即读下一帧**、只把
+            // due 推进一拍——不把 1.2ms 的执行超期扩展成 2ms 整拍空档（真机
+            // 实测 ocd_wait_200 样本 8971 的 10ms 间隔里 ~4ms 是跳拍后空等）；
+            // 大超期（≥1 拍，主机停顿级）维持跳拍防雪崩追拍。缺样计数不变。
             due += interval;
             let now = Instant::now();
             if now > due {
-                let late_steps =
-                    ((now - due).as_nanos() / interval.as_nanos().max(1) + 1) as u32;
-                due += interval * late_steps;
+                let over = now - due;
+                if over >= interval {
+                    let late_steps =
+                        (over.as_nanos() / interval.as_nanos().max(1) + 1) as u32;
+                    due += interval * late_steps;
+                }
             }
         }
         // 全部块失败也返回实际采样时刻的空帧；引擎计入缺样后再做 50ms 避让。
@@ -672,10 +728,330 @@ impl DebugBackend for OpenOcdBackend {
         }
         Ok((out, watch_out))
     }
+
+    /// 流式路由能力：F1 预提交窗口（自由节拍）默认启用，EDT_SCOPE_TCL_FREE=0
+    /// 可禁用回退逐帧同步；连续失败 2 次本会话熔断。
+    fn uses_sampling_pipeline(&self) -> bool {
+        std::env::var("EDT_SCOPE_TCL_FREE")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+            && self.tcl_stream_fail_streak < 2
+    }
+
+    fn scope_stream_start(&mut self, plan: &ScopeStreamPlan) -> Result<(), BackendError> {
+        if self.tcl_stream_fail_streak >= 2 {
+            return Err(BackendError::Transfer("Tcl 流式已禁用（连续失败）".into()));
+        }
+        if self.stream.is_none() {
+            return Err(BackendError::ConnectionLost("Tcl 未连接".into()));
+        }
+        for (addr, len) in &plan.blocks {
+            if !addr.is_multiple_of(4) || !len.is_multiple_of(4) || *len == 0 {
+                return Err(BackendError::Transfer(
+                    "Tcl 流式仅支持 4 对齐块（非对齐走逐帧同步）".into(),
+                ));
+            }
+        }
+        let window = std::env::var("EDT_SCOPE_TCL_WINDOW")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|w| w.clamp(1, 64))
+            .unwrap_or(16);
+        let watch_interval = plan.interval.mul_f64(plan.watch_every as f64);
+        // 陈旧响应清空（attach 重试/前一会话可能遗留）：逐字节试探读
+        {
+            let stream = self.stream.as_mut().unwrap();
+            let _ = stream.get_ref().set_read_timeout(Some(Duration::from_millis(5)));
+            for _ in 0..4 {
+                let mut byte = [0u8; 1];
+                match stream.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => continue, // 有陈旧数据 → 继续清
+                    Err(_) => break,
+                }
+            }
+            let _ = stream.get_ref().set_read_timeout(Some(Duration::from_millis(2500)));
+        }
+        self.tcl_stream = Some(OcdStreamState {
+            orders: VecDeque::new(),
+            credits: 0,
+            frame_acc: Vec::new(),
+            watch_acc: Vec::new(),
+            partial: Vec::new(),
+            beat: 0,
+            start: Instant::now(),
+            window,
+            oldest: None,
+            last_watch: None,
+            watch_interval,
+            frame_blocks: plan.blocks.clone(),
+            watch_blocks: if plan.watch_every > 0 {
+                plan.watch_blocks.clone()
+            } else {
+                Vec::new()
+            },
+            submitted: 0,
+            degraded: 0,
+        });
+        Ok(())
+    }
+
+    fn scope_stream_pump(&mut self, max_wait: Duration) -> Result<ScopeStreamPump, BackendError> {
+        let mut out = ScopeStreamPump::default();
+        // F4 帧预算：最早在途帧超过 250ms 未完成 → 连接级清退（慢响应/失步）
+        if let Some(st) = self.tcl_stream.as_ref() {
+            if let Some(oldest) = st.oldest {
+                if st.credits > 0 && oldest.elapsed() > Duration::from_millis(250) {
+                    self.tcl_stream = None;
+                    self.tcl_stream_fail_streak += 1;
+                    return Err(BackendError::ConnectionLost(
+                        "Tcl 流式帧预算超时（连接将重建）".into(),
+                    ));
+                }
+            }
+        }
+        let Some(st) = self.tcl_stream.as_mut() else {
+            return Err(BackendError::Transfer("Tcl 流式未启动".into()));
+        };
+        let deadline = Instant::now() + max_wait;
+        // ===== 提交侧：自由节拍，窗口未满即提交（一次 write_all 批量 flush）=====
+        if st.credits < st.window {
+            let watch_due = st
+                .last_watch
+                .is_none_or(|t| t.elapsed() >= st.watch_interval);
+            let mut batch = Vec::new();
+            let mut cmds: Vec<OcdOrder> = Vec::new();
+            for (addr, len) in &st.frame_blocks {
+                let words = len / 4;
+                batch.extend_from_slice(
+                    format!("read_memory 0x{addr:x} 32 {words}").as_bytes(),
+                );
+                batch.push(FRAME);
+                cmds.push(OcdOrder {
+                    is_watch: false,
+                    words,
+                    frame_end: false,
+                });
+            }
+            if watch_due && !st.watch_blocks.is_empty() {
+                for (waddr, wlen) in &st.watch_blocks {
+                    let words = wlen / 4;
+                    batch.extend_from_slice(
+                        format!("read_memory 0x{waddr:x} 32 {words}").as_bytes(),
+                    );
+                    batch.push(FRAME);
+                    cmds.push(OcdOrder {
+                        is_watch: true,
+                        words,
+                        frame_end: false,
+                    });
+                }
+            }
+            if let Some(last) = cmds.last_mut() {
+                last.frame_end = true;
+            }
+            {
+                let stream = self.stream.as_mut().ok_or_else(|| {
+                    BackendError::ConnectionLost("Tcl 连接关闭".into())
+                })?;
+                if let Err(e) = stream.get_mut().write_all(&batch) {
+                    self.stream = None;
+                    self.tcl_stream = None;
+                    self.tcl_stream_fail_streak += 1;
+                    return Err(BackendError::ConnectionLost(format!(
+                        "Tcl 写失败: {e}"
+                    )));
+                }
+            }
+            for c in cmds {
+                st.orders.push_back(c);
+            }
+            st.credits += 1;
+            if st.oldest.is_none() {
+                st.oldest = Some(Instant::now());
+            }
+            if watch_due {
+                st.last_watch = Some(Instant::now());
+            }
+            st.beat += 1;
+            st.submitted += 1;
+            out.submitted = st.submitted;
+            let _ = watch_due;
+        }
+        // ===== 接收侧：按 FIFO 逐命令读响应（2ms 超时，半包保序）=====
+        {
+            let stream = self.stream.as_mut().ok_or_else(|| {
+                BackendError::ConnectionLost("Tcl 连接关闭".into())
+            })?;
+            let _ = stream.get_ref().set_read_timeout(Some(Duration::from_millis(2)));
+        }
+        loop {
+            if st.credits == 0 {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let resp = {
+                let Some(in_ep) = self.stream.as_mut() else {
+                    self.tcl_stream = None;
+                    self.tcl_stream_fail_streak += 1;
+                    return Err(BackendError::ConnectionLost("Tcl 连接关闭".into()));
+                };
+                match Self::stream_read_response_inner(in_ep, Duration::from_millis(2), st) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => break, // 超时无完整响应
+                    Err(e) => {
+                        self.tcl_stream = None;
+                        self.tcl_stream_fail_streak += 1;
+                        return Err(e);
+                    }
+                }
+            };
+            let Some(order) = st.orders.pop_front() else {
+                self.tcl_stream = None;
+                self.tcl_stream_fail_streak += 1;
+                return Err(BackendError::ConnectionLost(
+                    "Tcl 流式 FIFO 失配（连接将重建）".into(),
+                ));
+            };
+            let u32s = parse_u32_tokens(&resp);
+            if u32s.len() != order.words || check_inband_error(&resp).is_err() {
+                // FIFO 失配/带内错误：整体清退重连（响应错配不容忍）
+                self.stream = None;
+                self.tcl_stream = None;
+                self.tcl_stream_fail_streak += 1;
+                return Err(BackendError::ConnectionLost(
+                    "Tcl 流式响应失配（连接将重建）".into(),
+                ));
+            }
+            // scope/watch 数据分开累计（watch 不能混入示波帧）
+            if order.is_watch {
+                for w in u32s {
+                    st.watch_acc.extend_from_slice(&w.to_le_bytes());
+                }
+                if order.frame_end {
+                    // F3：时间戳 = 回包完成时刻（相对流起点）
+                    let offset = Instant::now().duration_since(st.start);
+                    out.watch.push((offset, std::mem::take(&mut st.watch_acc)));
+                }
+            } else {
+                for w in u32s {
+                    st.frame_acc.extend_from_slice(&w.to_le_bytes());
+                }
+                if order.frame_end {
+                    let offset = Instant::now().duration_since(st.start);
+                    out.frames.push((offset, std::mem::take(&mut st.frame_acc)));
+                }
+            }
+            st.credits = st.credits.saturating_sub(1);
+            if st.credits == 0 {
+                st.oldest = None;
+            }
+            out.degraded = st.degraded;
+        }
+        {
+            let stream = self.stream.as_mut().ok_or_else(|| {
+                BackendError::ConnectionLost("Tcl 连接关闭".into())
+            })?;
+            let _ = stream
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_millis(2500)));
+        }
+        Ok(out)
+    }
+
+    fn scope_stream_stop(&mut self) {
+        let Some(mut st) = self.tcl_stream.take() else {
+            return;
+        };
+        // 清退在途帧的响应（短超时逐条丢弃；半包残留 → 断连重建）
+        let mut stream_opt = self.stream.take();
+        let mut clean = false;
+        if let Some(s) = stream_opt.as_mut() {
+            let _ = s.get_ref().set_read_timeout(Some(Duration::from_millis(50)));
+            let mut guard = 0;
+            while st.credits > 0 && guard < st.window * 2 {
+                guard += 1;
+                match Self::stream_read_response_inner(s, Duration::from_millis(50), &mut st) {
+                    Ok(Some(resp)) => {
+                        let u32s = parse_u32_tokens(&resp);
+                        let Some(order) = st.orders.pop_front() else {
+                            break;
+                        };
+                        if u32s.len() != order.words {
+                            // 失配：连接已不可信 → 丢弃连接（引擎走重建）
+                            break;
+                        }
+                        st.credits -= 1;
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            let _ = s.get_ref().set_read_timeout(Some(Duration::from_millis(2500)));
+            clean = st.credits == 0 && st.partial.is_empty();
+        }
+        if clean {
+            // 干净：归还连接
+            self.stream = stream_opt;
+        }
+        // 否则 stream_opt 随作用域丢弃 → 连接关闭，引擎走重建
+        if st.credits > 0 || !st.partial.is_empty() {
+            // 半包/未清完：帧同步不可信 → 断连（引擎走重建）
+            self.stream = None;
+        }
+    }
+
+    fn scope_stream_active(&self) -> bool {
+        self.tcl_stream.is_some()
+    }
 }
 
 
 impl OpenOcdBackend {
+    fn stream_read_response_inner(
+        stream: &mut BufReader<TcpStream>,
+        timeout: Duration,
+        st: &mut OcdStreamState,
+    ) -> Result<Option<String>, BackendError> {
+        let _ = stream.get_ref().set_read_timeout(Some(timeout));
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => {
+                    return Err(BackendError::ConnectionLost("Tcl 连接关闭".into()));
+                }
+                Ok(_) => {
+                    let b = byte[0];
+                    if b == FRAME {
+                        let text = String::from_utf8_lossy(&st.partial).into_owned();
+                        st.partial.clear();
+                        return Ok(Some(text));
+                    }
+                    st.partial.push(b);
+                    if st.partial.len() > 4 * 1024 * 1024 {
+                        return Err(BackendError::ConnectionLost(
+                            "Tcl 流式响应过大".into(),
+                        ));
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => {
+                    return Err(BackendError::ConnectionLost(format!(
+                        "Tcl 读失败（连接将重建）: {e}"
+                    )));
+                }
+            }
+        }
+    }
+
     /// `reg <name>` 响应中提取寄存器值（形如 "pc (/32): 0x08000c40"）。
     fn read_reg_parse(&mut self, name: &str) -> Result<u64, BackendError> {
         let resp = self.tcl(&format!("reg {name}"))?;

@@ -13,4 +13,4 @@ parking_lot.workspace = true
 crossbeam-channel.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Media"] }
+windows-sys = { version = "0.59", features = ["Win32_Media", "Win32_System_Threading"] }

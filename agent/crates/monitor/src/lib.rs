@@ -385,6 +385,15 @@ impl Engine {
         unsafe {
             windows_sys::Win32::Media::timeBeginPeriod(1);
         }
+        // F6：引擎线程（OpenOCD 路径的 Tcl 收发就在本线程）提优先级，
+        // 降低 spin/收包段被抢占的频率（同 cmsisdap 发送线程手法）
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
 
         while !self.shutdown {
             // 预算耗尽（true）＝队列仍有积压：本轮等待上限压到 2ms，命令分批
