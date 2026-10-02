@@ -48,11 +48,11 @@ pub static PIPELINE_OUT_RECYCLED: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug)]
 pub struct FrameSpec {
     /// 按序提交的命令请求：每条 [0x05, dap_index=0, transfer_count, ops...]。
+    /// 当前为单命令（整帧一条 DAP_Transfer）；字段保留以支持未来分块。
     pub requests: Vec<Vec<u8>>,
     /// 每条命令的操作数（响应 count 应等于对应值）。
     pub chunk_ops: Vec<usize>,
-    /// 每条命令的读分布：(块序号, 本命令该块读字数)。一条命令的读至多属于
-    /// 一个块（块间由 ≥4 个写操作分隔，3 项分块不会跨界）。
+    /// 每条命令的读分布：(块序号, 本命令该块读字数)。
     pub chunk_reads: Vec<Vec<(usize, usize)>>,
     /// 各读块总字数（全部命令的读数据按序拼接后按此切分）。
     pub block_words: Vec<usize>,
@@ -834,9 +834,10 @@ pub fn compose_frame_ex(
     blocks: &[(u64, usize)],
     include_prefix: bool,
 ) -> Option<FrameSpec> {
-    /// 单条 DAP_Transfer 的最大转移数（真机实证 >3 项在 probe-rs 会话状态下
-    /// 从第 4 项起 FAULT；probe-rs 自身批次 ≤2 项）
-    const MAX_ITEMS: usize = 3;
+    // 单条 DAP_Transfer 的最大转移数。255 = 实际不设限（帧大小由 packet_size
+    // 校验兜底）——早期的 ≤3 项限制源自"probe-rs 读紧邻流水线首帧"的中毒态，
+    // 该态已被引擎监视门控 + 失步自愈消除；整帧单命令省掉分块的每帧额外往返
+    const MAX_ITEMS: usize = 255;
 
     #[derive(Clone, Copy)]
     enum Op {
@@ -1037,25 +1038,32 @@ mod tests {
     #[test]
     fn compose_frame_layout_matches_dap_transfer_spec() {
         let spec = compose_frame(CSW, 512, &[(0x2000_0094, 12), (0x2000_0240, 4)]).unwrap();
-        // 每块 4 写 + w 读：共 12 项 → ≤3 项机械分块 = 4 条命令（可跨块边界）
-        assert_eq!(spec.chunk_ops, vec![3, 3, 3, 3]);
+        // 单命令整帧：12 项（每块 ABORT/SELECT/CSW/TAR 4 写 + w 读）
+        assert_eq!(spec.chunk_ops, vec![12]);
         assert_eq!(spec.block_words, vec![3, 1]);
-        assert_eq!(spec.chunk_reads, vec![vec![], vec![(0, 2)], vec![(0, 1)], vec![(1, 1)]]);
-        // c0 = [ABORT w(0x1e), SELECT w(0), CSW w(csw)]
-        assert_eq!(&spec.requests[0][..14], &[0x05, 0x00, 0x03, 0x00, 0x1e, 0, 0, 0, 0x08, 0, 0, 0, 0, 0x01]);
-        assert_eq!(&spec.requests[0][14..18], &CSW.to_le_bytes());
-        // c1 = [TAR w(0x20000094), DRW r, DRW r]
-        assert_eq!(&spec.requests[1][..4], &[0x05, 0x00, 0x03, 0x05]);
-        assert_eq!(&spec.requests[1][4..8], &0x2000_0094u32.to_le_bytes());
-        assert_eq!(&spec.requests[1][8..], &[0x0F, 0x0F]);
-        // c2 = [DRW r(b0 尾), ABORT w(b1), SELECT w(b1)] —— 跨块边界
-        assert_eq!(&spec.requests[2], &[0x05, 0x00, 0x03, 0x0F, 0x00, 0x1e, 0, 0, 0, 0x08, 0, 0, 0, 0]);
-        // c3 = [CSW w(b1), TAR w(0x20000240), DRW r]
-        assert_eq!(&spec.requests[3][..4], &[0x05, 0x00, 0x03, 0x01]);
-        assert_eq!(&spec.requests[3][4..8], &CSW.to_le_bytes());
-        assert_eq!(&spec.requests[3][8], &0x05);
-        assert_eq!(&spec.requests[3][9..13], &0x2000_0240u32.to_le_bytes());
-        assert_eq!(spec.requests[3][13], 0x0F);
+        assert_eq!(spec.chunk_reads, vec![vec![(0, 3), (1, 1)]]);
+        let ops = &spec.requests[0][3..];
+        assert_eq!(&spec.requests[0][..3], &[0x05, 0x00, 0x0C]);
+        // 块 0：ABORT w(0x1e)
+        assert_eq!(&ops[0..5], &[0x00, 0x1e, 0, 0, 0]);
+        // 块 0：SELECT w(0)
+        assert_eq!(&ops[5..10], &[0x08, 0, 0, 0, 0]);
+        // 块 0：CSW w
+        assert_eq!(ops[10], 0x01);
+        assert_eq!(&ops[11..15], &CSW.to_le_bytes());
+        // 块 0：TAR w(0x20000094)
+        assert_eq!(ops[15], 0x05);
+        assert_eq!(&ops[16..20], &0x2000_0094u32.to_le_bytes());
+        // 块 0：DRW 读 ×3
+        assert_eq!(&ops[20..23], &[0x0F, 0x0F, 0x0F]);
+        // 块 1：ABORT/SELECT/CSW/TAR(0x20000240)/DRW
+        assert_eq!(&ops[23..28], &[0x00, 0x1e, 0, 0, 0]);
+        assert_eq!(&ops[28..33], &[0x08, 0, 0, 0, 0]);
+        assert_eq!(ops[33], 0x01);
+        assert_eq!(ops[38], 0x05);
+        assert_eq!(&ops[39..43], &0x2000_0240u32.to_le_bytes());
+        assert_eq!(ops[43], 0x0F);
+        assert_eq!(spec.requests[0].len(), 47);
     }
 
     #[test]
