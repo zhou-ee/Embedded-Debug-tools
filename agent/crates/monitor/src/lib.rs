@@ -291,6 +291,12 @@ struct Engine {
     next_scope_flush: Instant,
     /// 示波读块缓存（targets/freq 变化时重建，避免每次采样重算合并）
     scope_blocks: Vec<bandwidth::MemBlock>,
+    /// 示波目标键预计算（"0x%08x"，与 scope_targets 平行）——免去每样本
+    /// format! 的解析/格式化开销；rebuild_scope_blocks 时重建
+    scope_keys: Vec<String>,
+    /// 帧提取累计耗时（µs）——scope_perf 暴露，为"提取移出突发路径"
+    /// 提供测量依据（提取耗时被网格等待吸收则无需重构）
+    perf_extract_us: u64,
     /// 示波分段耗时统计（µs 累计，诊断用；Instant 开销每突发仅数次）
     perf_bursts: u64,
     perf_frames: u64,
@@ -359,6 +365,8 @@ impl Engine {
             scope_seq: 0,
             next_scope_flush: now,
             scope_blocks: Vec::new(),
+            scope_keys: Vec::new(),
+            perf_extract_us: 0,
             scope_discard_until: None,
             poll_suppressed: false,
             watch_interleave_active: false,
@@ -815,6 +823,7 @@ impl Engine {
                     "frames": self.perf_frames,
                     "burstWallUs": self.perf_burst_wall_us,
                     "framesDegraded": self.perf_frames_degraded,
+                    "extractUs": self.perf_extract_us,
                     "probeRead32Retries": debug_core::probers_backend::SCOPE_READ32_RETRIES.load(std::sync::atomic::Ordering::Relaxed),
                     "probeBlocksDegraded": debug_core::probers_backend::SCOPE_BLOCKS_DEGRADED.load(std::sync::atomic::Ordering::Relaxed),
                     "probeCoreAcquireUs": debug_core::probers_backend::CORE_ACQUIRE_US.load(std::sync::atomic::Ordering::Relaxed),
@@ -1640,6 +1649,11 @@ impl Engine {
             .map(|t| (t.addr, t.size as u64))
             .collect();
         self.scope_blocks = bandwidth::merge_blocks(&pairs, self.scope_freq);
+        self.scope_keys = self
+            .scope_targets
+            .iter()
+            .map(|t| format!("0x{:08x}", t.addr))
+            .collect();
     }
 
     /// 连续流式采样：配置脏 → 重启流；每循环泵式消费就绪帧，
@@ -1718,7 +1732,9 @@ impl Engine {
                     continue;
                 }
             }
-            // 按块切分拼接数据
+            // 按块切分拼接数据 + 值提取：耗时计入 perf_extract_us（测量项，
+            // 为提取是否需移出突发返回路径提供数据）
+            let extract_start = Instant::now();
             let mut off = 0usize;
             let block_data: Vec<(u64, Vec<u8>)> = blocks
                 .iter()
@@ -1730,13 +1746,14 @@ impl Engine {
                 })
                 .collect();
             let mut values = HashMap::with_capacity(self.scope_targets.len());
-            for target in &self.scope_targets {
+            for (i, target) in self.scope_targets.iter().enumerate() {
                 let bytes = extract_from_blocks(&block_data, target.addr, target.size as usize)
                     .unwrap_or_default();
-                values.insert(format!("0x{:08x}", target.addr), bytes);
+                values.insert(self.scope_keys[i].clone(), bytes);
             }
             self.scope_seq += 1;
             self.scope_buffer.push(ScopeSample { t, values });
+            self.perf_extract_us += extract_start.elapsed().as_micros() as u64;
         }
         // 监视帧 → WatchData（只推最新一帧）
         if let Some((w_offset, w_data)) = pump.watch.last() {
@@ -1869,19 +1886,22 @@ impl Engine {
                         self.perf_frames_degraded += 1;
                     }
                     let t = t0 + offset.as_secs_f64();
-                    // 帧 = 与 blocks 同序的各块数据 → 配回块地址供 extract 使用
+                    // 帧 = 与 blocks 同序的各块数据 → 配回块地址供 extract 使用。
+                    // 提取耗时计入 perf_extract_us（测量项，同流式路径）
+                    let extract_start = Instant::now();
                     let mut block_data: Vec<(u64, Vec<u8>)> = Vec::with_capacity(frame.len());
                     for ((addr, _size), data) in blocks.iter().zip(frame) {
                         block_data.push((*addr, data));
                     }
                     let mut values = HashMap::with_capacity(self.scope_targets.len());
-                    for target in &self.scope_targets {
+                    for (i, target) in self.scope_targets.iter().enumerate() {
                         let bytes = extract_from_blocks(&block_data, target.addr, target.size as usize)
                             .unwrap_or_default();
-                        values.insert(format!("0x{:08x}", target.addr), bytes);
+                        values.insert(self.scope_keys[i].clone(), bytes);
                     }
                     self.scope_seq += 1;
                     self.scope_buffer.push(ScopeSample { t, values });
+                    self.perf_extract_us += extract_start.elapsed().as_micros() as u64;
                 }
                 // 一批覆盖 count 拍且批内节拍精确：下一批在 burst_span 之后或立即开始
                 if all_failed {

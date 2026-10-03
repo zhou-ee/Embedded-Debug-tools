@@ -154,6 +154,8 @@ try:
         "ui_gap_counter_increment": gaps_ui,
         "degraded_frames": perf1["framesDegraded"] - perf0["framesDegraded"],
         "burst_wall_us": perf1["burstWallUs"] - perf0["burstWallUs"],
+        "extract_us": perf1.get("extractUs", 0) - perf0.get("extractUs", 0),
+        "bursts": perf1["bursts"] - perf0["bursts"],
     }, ensure_ascii=False, indent=1))
 finally:
     try:
