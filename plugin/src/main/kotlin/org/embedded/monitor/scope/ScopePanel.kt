@@ -918,10 +918,12 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         val bufHz = service.scopeBufferRateHz()
         val dropped = service.scopeDroppedCount()
         val gaps = service.scopeGapCount()
+        val lost = service.scopeTransportLostCount()
 
         actualRateLabel.text = String.format(Locale.ROOT, "%.0f Hz", actualHz)
-        if (dropped > 0 || gaps > 0) {
-            droppedLabel.text = String.format(Locale.ROOT, "缺样 %d · 空档 %d", dropped, gaps)
+        if (dropped > 0 || gaps > 0 || lost > 0) {
+            droppedLabel.text = String.format(
+                Locale.ROOT, "缺样 %d · 空档 %d · 丢帧 %d", dropped, gaps, lost)
             droppedLabel.foreground = JBColor.RED
         } else {
             droppedLabel.text = ""
@@ -931,13 +933,14 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         statusLabel.text = when (state) {
             "running" -> String.format(
                 Locale.ROOT,
-                "采样中 | 目标 %.0f Hz | 实际 %.1f Hz%s | 样本 %d | 缺样 %d | 空档 %d | 错误 %d",
+                "采样中 | 目标 %.0f Hz | 实际 %.1f Hz%s | 样本 %d | 缺样 %d | 空档 %d | 丢帧 %d | 错误 %d",
                 (freqSpinner.value as Number).toDouble(),
                 actualHz,
                 bufText,
                 service.scopeSampleCount(),
                 dropped,
                 gaps,
+                lost,
                 service.scopeErrorCount(),
             ) + (service.lastEngineError?.let { " | $it" } ?: "")
             "halted" -> "目标已暂停"

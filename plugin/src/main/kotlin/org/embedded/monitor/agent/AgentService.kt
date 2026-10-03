@@ -333,6 +333,10 @@ class AgentService(private val project: Project) : Disposable {
     private val scopeErrorCounter = AtomicLong(0)
     private val scopeDroppedCounter = AtomicLong(0)
     private val scopeGapCounter = AtomicLong(0)
+    /** 传输丢帧：引擎已产出（seq 编号）但 IPC 未送达的样本数——与引擎缺拍分列 */
+    private val scopeTransportLostCounter = AtomicLong(0)
+    /** 下一批 scopeData 期望的 seq0（-1 = 未知/待重同步） */
+    @Volatile private var lastScopeSeqNext = -1L
     private val scopeResolveLock = Any()
 
     @Volatile var isScopePaused: Boolean = false
@@ -1688,11 +1692,25 @@ class AgentService(private val project: Project) : Disposable {
                         // 在途帧按其真实节拍判定，不按前端当前配置误判
                         val periodNanos = ((ev.intervalUs ?: (1e9 / currentScopeFreqHz.coerceIn(1.0, 5000.0)).toLong())
                             .coerceAtLeast(1)) * 1000
+                        // 传输丢帧检测：seq 跳变量 = 引擎已产出但 IPC 丢失的样本数。
+                        // seq 回退（引擎重启/新会话）只重同步不计数
+                        ev.seq0?.let { seq0 ->
+                            if (lastScopeSeqNext >= 0 && seq0 > lastScopeSeqNext) {
+                                scopeTransportLostCounter.addAndGet(seq0 - lastScopeSeqNext)
+                            }
+                            lastScopeSeqNext = seq0 + ev.samples.size
+                        }
+                        // 键映射一次构建（引擎键格式 "0x%08x" 恒定）：每样本直接用
+                        // 原始 values 查表，免去逐样本 removePrefix/toLongOrNull 的
+                        // 字符串分配与重复十六进制解析（1kHz 时 ~3000 次/秒）
+                        val keyByAddr = HashMap<Long, String>(variables.size * 2)
+                        variables.forEach { keyByAddr[it.address] = String.format("0x%08x", it.address) }
                         for (sample in ev.samples) {
                             val rawT = sample.t
                             val isEpochReset = isNewEngineSession || (lastRawTimeSec >= 0.0 && rawT < lastRawTimeSec)
                             if (isEpochReset) {
                                 isNewEngineSession = false
+                                lastScopeSeqNext = -1L
                                 if (continueScopeHistory) {
                                     val currentMaxNanos = scopeSeries.values.maxOfOrNull { it.lastOrNull()?.timestampNanos ?: 0L } ?: 0L
                                     val currentMaxSec = currentMaxNanos / 1e9
@@ -1719,12 +1737,10 @@ class AgentService(private val project: Project) : Disposable {
                             }
                             lastEmittedTimestampNanos = tNanos
 
-                            val values = sample.values.mapNotNull { (addrHex, bytes) ->
-                                addrHex.removePrefix("0x").toLongOrNull(16)?.let { it to bytes }
-                            }.toMap()
                             for (variable in variables) {
                                 val deque = scopeSeries.getOrPut(variable.address) { java.util.ArrayDeque(4096) }
-                                if (ScopeSamples.append(deque, tNanos, values[variable.address], variable,
+                                val bytes: ByteArray? = keyByAddr[variable.address]?.let { sample.values[it] }
+                                if (ScopeSamples.append(deque, tNanos, bytes, variable,
                                         periodNanos, scopeCapacity)) {
                                     scopeDroppedCounter.incrementAndGet()
                                 }
@@ -2278,6 +2294,8 @@ class AgentService(private val project: Project) : Disposable {
         scopeErrorCounter.set(0)
         scopeDroppedCounter.set(0)
         scopeGapCounter.set(0)
+        scopeTransportLostCounter.set(0)
+        lastScopeSeqNext = -1L
     }
 
     /** 快照：地址 → 序列（画布/CSV 用）。带版本缓存，避免高频重复克隆全量序列引发 GC 与 EDT 卡顿。 */
@@ -2317,6 +2335,9 @@ class AgentService(private val project: Project) : Disposable {
     fun scopeErrorCount(): Long = scopeErrorCounter.get()
     fun scopeDroppedCount(): Long = scopeDroppedCounter.get()
     fun scopeGapCount(): Long = scopeGapCounter.get()
+
+    /** 传输丢帧计数（seq 跳变量）——与引擎缺拍（时间线空档）分列 */
+    fun scopeTransportLostCount(): Long = scopeTransportLostCounter.get()
 
     private fun scopeBufferSpanSecInternal(): Double {
         var minNanos = Long.MAX_VALUE
