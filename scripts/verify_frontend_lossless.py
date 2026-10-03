@@ -101,6 +101,7 @@ try:
     t_end = time.time() + SECS
     samples = []
     interval_us_seen = None
+    seq_events = []  # (seq0, count) 按到达序
     while time.time() < t_end:
         time.sleep(0.05)
         for e in take_events():
@@ -108,8 +109,20 @@ try:
             if d.get("kind") == "scopeData":
                 if d.get("intervalUs"):
                     interval_us_seen = d["intervalUs"]
+                seq_events.append((d.get("seq0", -1), len(d.get("samples", []))))
                 samples.extend(d.get("samples", []))
     perf1 = call("scope_perf").get("result") or {}
+
+    # seq 连续性：seq 跳变 = 传输丢帧（引擎已产出但 IPC 丢失）
+    transport_loss = 0
+    expect = None
+    for seq0, cnt in seq_events:
+        if seq0 < 0:
+            transport_loss = -1  # 引擎未带 seq0（旧二进制）
+            break
+        if expect is not None and seq0 != expect:
+            transport_loss += seq0 - expect
+        expect = seq0 + cnt
 
     engine_frames = perf1["frames"] - perf0["frames"]
     ts = sorted(s["t"] for s in samples if isinstance(s.get("t"), (int, float)))
@@ -132,6 +145,7 @@ try:
         "received_frames": n,
         "transport_or_frontend_loss": engine_frames - n,
         "lossless": engine_frames == n,
+        "seq_transport_loss": transport_loss,
         "interval_us": interval_us_seen,
         "hz": round((n - 1) / span, 1) if span > 0 else 0,
         "p50_ms": round(gm[len(gm) // 2], 3) if gm else 0,

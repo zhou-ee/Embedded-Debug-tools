@@ -125,6 +125,10 @@ pub enum Event {
         /// 本批实际配置的采样间隔（µs）——空档判定用数据自带节拍，
         /// 避免旧在途帧被前端按新配置频率误判
         interval_us: u64,
+        /// 本批首样本序号（样本按产出顺序连续编号）：seq 连续 + 时间线
+        /// 空档 = 引擎缺拍（主机/USB 停顿，样本根本没产生）；seq 跳变 =
+        /// 传输丢帧（引擎已产出但 IPC 丢失）——两类空档可分离计数
+        seq0: u64,
     },
     BreakpointHit {
         pc: u64,
@@ -282,6 +286,8 @@ struct Engine {
     next_state_poll: Instant,
     next_reconnect: Instant,
     scope_buffer: Vec<ScopeSample>,
+    /// 已发出样本的连续序号计数器（下一 push 用 seq）——传输丢帧检测用
+    scope_seq: u64,
     next_scope_flush: Instant,
     /// 示波读块缓存（targets/freq 变化时重建，避免每次采样重算合并）
     scope_blocks: Vec<bandwidth::MemBlock>,
@@ -350,6 +356,7 @@ impl Engine {
             next_state_poll: now,
             next_reconnect: now,
             scope_buffer: Vec::new(),
+            scope_seq: 0,
             next_scope_flush: now,
             scope_blocks: Vec::new(),
             scope_discard_until: None,
@@ -1728,6 +1735,7 @@ impl Engine {
                     .unwrap_or_default();
                 values.insert(format!("0x{:08x}", target.addr), bytes);
             }
+            self.scope_seq += 1;
             self.scope_buffer.push(ScopeSample { t, values });
         }
         // 监视帧 → WatchData（只推最新一帧）
@@ -1872,6 +1880,7 @@ impl Engine {
                             .unwrap_or_default();
                         values.insert(format!("0x{:08x}", target.addr), bytes);
                     }
+                    self.scope_seq += 1;
                     self.scope_buffer.push(ScopeSample { t, values });
                 }
                 // 一批覆盖 count 拍且批内节拍精确：下一批在 burst_span 之后或立即开始
@@ -1912,7 +1921,8 @@ impl Engine {
         }
         let samples = std::mem::take(&mut self.scope_buffer);
         let interval_us = (1e6 / self.scope_freq.max(1.0)) as u64;
-        self.emit(Event::ScopeData { samples, interval_us });
+        let seq0 = self.scope_seq - samples.len() as u64;
+        self.emit(Event::ScopeData { samples, interval_us, seq0 });
     }
 
     fn send_regs_and_stack(&mut self) {
