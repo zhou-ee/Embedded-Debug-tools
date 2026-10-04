@@ -1394,6 +1394,22 @@ class AgentService(private val project: Project) : Disposable {
             )
         }
 
+        // 独立模式（未调试、无已运行 OpenOCD）+ attach-only 设置：若能从 CLion
+        // 运行配置解析出 board config 且配置了 openocd 路径，则自动降级为
+        // **自启模式**（agent 自己拉起 OpenOCD）——否则 attach 到空端口必然失败
+        if (settings.backend == "openocd" && settings.attachOnly &&
+            !isDebugging && !isOcdPortListening
+        ) {
+            val boardCfg = org.embedded.monitor.cmake.OpenOcdConfigReader.detectBoardConfig(project)
+            if (!boardCfg.isNullOrBlank() && settings.openocdPath.isNotBlank()) {
+                return EffectiveBackendConfig(
+                    backend = "openocd",
+                    attachOnly = false,
+                    reason = "未检测到运行中的 OpenOCD，自动以独立模式启动（board config: $boardCfg）",
+                )
+            }
+        }
+
         return EffectiveBackendConfig(
             backend = settings.backend,
             attachOnly = if (settings.backend == "openocd") settings.attachOnly else false,
@@ -1465,6 +1481,11 @@ class AgentService(private val project: Project) : Disposable {
 
                 settings.openocdPath.takeIf { it.isNotBlank() }?.let { p.addProperty("openocdPath", it) }
                 settings.scriptsDir.takeIf { it.isNotBlank() }?.let { p.addProperty("scriptsDir", it) }
+                if (eff.backend == "openocd") {
+                    // 独立自启模式需要 board config（agent 拉起 OpenOCD 的 -f 参数）
+                    org.embedded.monitor.cmake.OpenOcdConfigReader.detectBoardConfig(project)
+                        ?.takeIf { it.isNotBlank() }?.let { p.addProperty("cfgFile", it) }
+                }
                 p.addProperty("speedHz", settings.speedHz)
                 p.addProperty("attachOnly", eff.attachOnly)
                 p.addProperty("tclPort", settings.tclPort)

@@ -36,14 +36,16 @@ pub fn register(serial: Option<&str>, endpoint: V2Endpoint) {
 
 /// 按序列号取接口句柄（克隆，登记项保留）。
 pub fn get(serial: &str) -> Option<V2Endpoint> {
-    registry()
-        .lock()
-        .unwrap()
-        .get(serial)
+    // **单次加锁**：旧实现先 lock 取值、再在 or_else 闭包内对同一非重入
+    // Mutex 二次 lock——首查未命中（如未配置序列号时 serial=""）即自死锁，
+    // 引擎线程在 ensure_pipeline 永久阻塞（独立 probe-rs 采样全静默的真凶）。
+    // MutexGuard 是语句级临时值，生命周期贯穿整条调用链，or_else 运行期间
+    // 锁仍被持有。
+    let map = registry().lock().unwrap();
+    map.get(serial)
         .cloned()
         .or_else(|| {
-            // 未提供序列号时：恰好只有一个登记项则直接使用
-            let map = registry().lock().unwrap();
+            // 未提供/未匹配序列号时：恰好只有一个登记项则直接使用
             if map.len() == 1 {
                 map.values().next().cloned()
             } else {
