@@ -21,6 +21,7 @@ pub mod openocd_job;
 pub mod probe;
 pub mod probers_backend;
 pub mod sim;
+pub mod timing;
 pub mod types;
 
 pub use types::*;

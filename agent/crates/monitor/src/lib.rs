@@ -547,12 +547,19 @@ impl Engine {
                         if remain > Duration::from_micros(2500) {
                             std::thread::sleep(remain - Duration::from_micros(1800));
                         } else if active_sampling || commands_pending || stream_running {
-                            // 忙等到**截断后的截止**（now + remain），不是原始 due——
+                            // 等到**截断后的截止**（now + remain），不是原始 due——
                             // 旧实现 remain 被截到 2ms 却忙等到 due，命令积压时
-                            // 一次空转可达整个等待窗（100ms）
+                            // 一次空转可达整个等待窗（100ms）。
+                            // 2ms 分片高分辨率等待：保留 shutdown 即时响应，
+                            // 等待期从持续自旋改为定时器睡眠（CPU 大头）
                             let deadline = now + remain;
                             while Instant::now() < deadline && !self.shutdown {
-                                std::hint::spin_loop();
+                                let now3 = Instant::now();
+                                if deadline - now3 > Duration::from_millis(2) {
+                                    debug_core::timing::wait_until(now3 + Duration::from_millis(2));
+                                } else {
+                                    std::hint::spin_loop();
+                                }
                             }
                         } else {
                             std::thread::sleep(remain);

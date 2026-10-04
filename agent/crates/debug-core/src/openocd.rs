@@ -610,16 +610,9 @@ impl DebugBackend for OpenOcdBackend {
             // 混合节拍（同引擎外层循环）：粗睡到临近 + 末段忙等——
             // Windows thread::sleep 粒度 ~1-2ms，纯 sleep 无法覆盖亚毫秒间隔
             // （3kHz=333µs/帧在纯 sleep 下退化为 ~1ms → 只有 ~900Hz）
-            let now = Instant::now();
-            if now < due {
-                let remain = due - now;
-                if remain > Duration::from_millis(2) {
-                    std::thread::sleep(remain - Duration::from_micros(1500));
-                }
-                while Instant::now() < due {
-                    std::hint::spin_loop();
-                }
-            }
+            // 高分辨率等待：定时器睡到截止前 ~200µs + 短自旋尾，网格精度
+            // 不变（真机 p50 1.0ms 级），核占用从持续自旋降为间歇睡眠
+            crate::timing::wait_until(due);
             // 帧耗时预算 = 一个采样周期：恢复重试一旦越界立即降级（同 probe-rs 后端）
             let frame_deadline = Instant::now() + interval;
             let mut frame = Vec::with_capacity(blocks.len());
