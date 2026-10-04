@@ -115,6 +115,8 @@ fn engine(shared: bool) -> (Engine, Arc<Mutex<RecordedState>>, Receiver<Event>) 
         shared,
         state: state.clone(),
     }));
+    // mock 芯片声明 4 个 DWT 比较器（NUMCOMP=4）：num_comparators 据此放行武装
+    state.lock().unwrap().words.insert(dwt::DWT_CTRL, 4 << 28);
     (engine, state, event_rx)
 }
 

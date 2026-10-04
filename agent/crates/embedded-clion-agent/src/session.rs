@@ -312,8 +312,8 @@ impl Session {
                     p.get("addrs").cloned().unwrap_or(Value::Array(vec![])),
                 )
                 .map_err(|e| format!("addrs 解析失败: {e}"))?;
-                if addrs.len() > 4 {
-                    return Err("数据观察点最多 4 个（DWT 比较器数量限制）".into());
+                if addrs.len() > 8 {
+                    return Err("数据观察点最多 8 个（以芯片 DWT 比较器数量为准）".into());
                 }
                 for a in &addrs {
                     validate_mem_range(*a, 4)?;

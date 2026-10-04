@@ -513,7 +513,7 @@ class LiveWatchPanel(private val project: Project) :
     private val dwtCountLabel = JBLabel("观察点 0").apply {
         font = JBFont.small()
         foreground = JBColor.GRAY
-        toolTipText = "当前武装的 DWT 数据观察点数量（右键变量可添加，最多 4 个）；点击 = 全部清除并恢复运行"
+        toolTipText = "当前武装的 DWT 数据观察点数量（右键变量可添加，最多 8 个（以芯片 DWT 比较器数量为准））；点击 = 全部清除并恢复运行"
         cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
         addMouseListener(object : java.awt.event.MouseAdapter() {
             override fun mouseClicked(e: java.awt.event.MouseEvent) {
@@ -1466,7 +1466,7 @@ class LiveWatchPanel(private val project: Project) :
                     icon = AllIcons.General.Locate
                     if (service.dwtWatchpoints.size >= 4) {
                         isEnabled = false
-                        toolTipText = "DWT 比较器最多 4 个，请先清除部分观察点"
+                        toolTipText = "DWT 比较器最多 8 个（以芯片 DWT 比较器数量为准），请先清除部分观察点"
                     }
                     addActionListener {
                         if (service.armDwtWatchpoint(physicalAddr, treeNode.data.fullPath)) {

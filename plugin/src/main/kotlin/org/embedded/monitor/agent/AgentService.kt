@@ -371,7 +371,7 @@ class AgentService(private val project: Project) : Disposable {
     /** 添加一个 DWT 观察点（地址 + 显示名）；返回是否成功。 */
     fun armDwtWatchpoint(addr: Long, label: String): Boolean {
         if (addr in dwtWatchpoints) return true
-        if (dwtWatchpoints.size >= 4) return false
+        if (dwtWatchpoints.size >= 8) return false
         val ok = setDwtWatchpoints(dwtWatchpoints.toList() + addr)
         if (ok) dwtLabels[addr] = label
         return ok

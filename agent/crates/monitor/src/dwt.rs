@@ -18,6 +18,16 @@ pub(crate) const DWT_FUNCTION: u64 = 0xE000_1028; // bit24 MATCHED
 /// ARMv7-M 属保留编码；0b0011/0b0100 只置 MATCHED 不停机（ITM 数据追踪语义）；
 /// 0b0101 只对写停机。
 pub(crate) const DWT_FN_DATA_RW_4B: u32 = (0b10 << 10) | 0b0110;
+
+/// DWT_CTRL（0xE0001000）bits[31:28] = NUMCOMP：比较器实际数量（实现定义，
+/// 并非所有 Cortex-M 都是 4 个：M0/M0+ 可能没有 DWT，M7 可达 8）。
+pub(crate) const DWT_CTRL: u64 = 0xE000_1000;
+
+/// 该芯片可用的 DWT 比较器数量（0-8）；DWT 不存在时为 0。
+pub(crate) fn num_comparators(backend: &mut dyn DebugBackend) -> usize {
+    let ctrl = backend.read_u32(DWT_CTRL).unwrap_or(0);
+    ((ctrl >> 28) as usize).min(8)
+}
 pub(crate) const DFSR: u64 = 0xE000_ED30; // bit2 DWTTRAP（写 1 清除）
 
 impl Engine {
@@ -60,8 +70,14 @@ impl Engine {
         if let Some(demcr) = self.with_backend(|b| b.read_u32(DEMCR)) {
             self.with_backend(|b| b.write_u32(DEMCR, demcr | (1 << 24)));
         }
+        // 比较器数量以芯片 NUMCOMP 为准（M4 典型 4，M0 可能 0，M7 可达 8），
+        // 硬编码 4 会在比较器更少的芯片上写到不存在的寄存器（静默失效）
+        let comp_count = self
+            .backend
+            .as_mut()
+            .map_or(0, |b| num_comparators(b.as_mut()));
         let mut requested = addrs.iter();
-        for n in 0..MAX_WATCHPOINTS {
+        for n in 0..comp_count {
             let Some(&addr) = requested.clone().next() else { break };
             let comp = DWT_COMP + 0x10 * n as u64;
             let mask = DWT_MASK + 0x10 * n as u64;

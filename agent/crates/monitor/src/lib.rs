@@ -236,7 +236,8 @@ pub fn spawn_engine() -> MonitorHandle {
 const CFSR: u64 = 0xE000_ED28; // 粘滞故障标志（写 1 清除）
 const HFSR: u64 = 0xE000_ED2C;
 const BFAR: u64 = 0xE000_ED38; // 总线错误地址寄存器
-const MAX_WATCHPOINTS: usize = 4;
+/// 槽位扫描上限（M7 最多 8 个）；实际可用数量运行时读 NUMCOMP。
+const MAX_WATCHPOINTS: usize = 8;
 pub const DEFAULT_WATCH_FREQ: f64 = 5.0;
 #[allow(dead_code)]
 pub const WATCH_INTERVAL: Duration = Duration::from_millis(200); // 5 Hz (默认)
