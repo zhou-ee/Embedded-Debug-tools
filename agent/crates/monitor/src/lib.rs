@@ -1188,9 +1188,14 @@ impl Engine {
         let comp = backend.read_u32(DWT_COMP + offset)?;
         let mask = backend.read_u32(DWT_MASK + offset)?;
         let function = backend.read_u32(DWT_FUNCTION + offset)?;
-        // MATCHED 和 LNK1ENA 为硬件状态位，不参与配置归属比较。
+        // 归属判定只比**读回稳定字段**：COMP 地址 + MASK + FUNCTION bits[3:0]。
+        // **硬件 FUNCTION 读回不保留 DATAVSIZE（bit11:10 只写）**——STM32G431
+        // 实测：写 0x806 读回 0x06（未命中）/ 0x01000006（命中含 MATCHED）。
+        // 旧实现比完整写入值 → is_ours 恒 false → 清除被当"外部调试器槽位"
+        // 跳过 → 观察点永久武装无法清除（V1.2.49 实装实测踩中）。
+        // MATCHED（bit24）与 LNK1ENA（bit9）为硬件状态位，不参与比较。
         Ok(comp as u64 == addr && mask == 2 &&
-            function & !((1 << 24) | (1 << 9)) == DWT_FN_DATA_RW_4B)
+            function & 0xF == (DWT_FN_DATA_RW_4B & 0xF))
     }
 
     fn clear_owned_watchpoints(&mut self) {
