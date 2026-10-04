@@ -56,6 +56,18 @@ class ScopeWaveformPanel : JPanel() {
     private var variables: List<ScopeVariable> = emptyList()
     private var data: Map<Long, List<ScopeSample>> = emptyMap()
 
+    /** 曲线显示策略：连线（缺样维持）/ 散点 / 阶梯（step-after）/ 平滑（二次中点）。 */
+    enum class DisplayMode(val label: String) {
+        LINE("连线"), SCATTER("散点"), STEP("阶梯"), SMOOTH("平滑");
+        override fun toString() = label
+    }
+
+    var displayMode: DisplayMode = DisplayMode.LINE
+        set(value) {
+            field = value
+            needsRepaint = true
+        }
+
     // 视图状态（绝对时间轴，单位：秒）
     private var timeSpanSec: Double = 5.0
     private var viewEndSec: Double = 0.0
@@ -885,30 +897,102 @@ class ScopeWaveformPanel : JPanel() {
         ScopeSamples.forEachHeld(series, actualStart, actualEnd) { tSec, v ->
             ptsT.add(tSec); ptsV.add(v)
         }
-        var first = true
-        fun emitPt(tt: Double, vv: Float) {
-            val x = xOf(tt)
-            val y = yOf(vv.toDouble()).coerceIn(-5000.0, plotH + 5000.0)
-            if (first) { path.moveTo(x, y); first = false } else path.lineTo(x, y)
-        }
-        if (step <= 1) {
-            for (i in ptsT.indices) emitPt(ptsT[i], ptsV[i])
-        } else {
-            var i = 0
-            while (i < ptsV.size) {
-                val blockEnd = min(ptsV.size, i + step)
-                var minIdx = i
-                var maxIdx = i
-                for (j in i + 1 until blockEnd) {
-                    if (ptsV[j] < ptsV[minIdx]) minIdx = j
-                    if (ptsV[j] > ptsV[maxIdx]) maxIdx = j
+
+        when (displayMode) {
+            DisplayMode.SCATTER -> {
+                // 散点：均匀抽样（非包络），每点一枚小圆
+                g2.color = baseColor
+                val stepS = max(1, n / plotW)
+                var i = 0
+                while (i < ptsV.size) {
+                    val x = xOf(ptsT[i])
+                    val y = yOf(ptsV[i].toDouble()).coerceIn(-5000.0, plotH + 5000.0)
+                    g2.fillOval((x - 1.6f).toInt(), (y - 1.6f).toInt(), 4, 4)
+                    i += stepS
                 }
-                listOf(i, minIdx, maxIdx, blockEnd - 1).distinct().sorted().forEach { emitPt(ptsT[it], ptsV[it]) }
-                i = blockEnd
+                return
+            }
+            DisplayMode.LINE, DisplayMode.STEP, DisplayMode.SMOOTH -> {
+                var first = true
+                fun emitPt(tt: Double, vv: Float) {
+                    val x = xOf(tt)
+                    val y = yOf(vv.toDouble()).coerceIn(-5000.0, plotH + 5000.0)
+                    if (first) { path.moveTo(x, y); first = false } else path.lineTo(x, y)
+                }
+                // 降采样点集：连线/平滑用包络（保极值不失真），阶梯只需代表点
+                if (step <= 1) {
+                    for (i in ptsT.indices) emitPt(ptsT[i], ptsV[i])
+                } else if (displayMode == DisplayMode.STEP) {
+                    var i = 0
+                    while (i < ptsV.size) {
+                        emitPt(ptsT[i], ptsV[i])
+                        i += step
+                    }
+                } else {
+                    var i = 0
+                    while (i < ptsV.size) {
+                        val blockEnd = min(ptsV.size, i + step)
+                        var minIdx = i
+                        var maxIdx = i
+                        for (j in i + 1 until blockEnd) {
+                            if (ptsV[j] < ptsV[minIdx]) minIdx = j
+                            if (ptsV[j] > ptsV[maxIdx]) maxIdx = j
+                        }
+                        listOf(i, minIdx, maxIdx, blockEnd - 1).distinct().sorted().forEach { emitPt(ptsT[it], ptsV[it]) }
+                        i = blockEnd
+                    }
+                }
+                if (displayMode == DisplayMode.STEP) {
+                    // step-after：水平维持到下一点时刻再垂直跳变
+                    val it2 = path.getPathIterator(null)
+                    val coords = DoubleArray(6)
+                    val xs = ArrayList<Double>(); val ys = ArrayList<Double>()
+                    while (!it2.isDone) {
+                        when (it2.currentSegment(coords)) {
+                            java.awt.geom.PathIterator.SEG_MOVETO, java.awt.geom.PathIterator.SEG_LINETO -> {
+                                xs.add(coords[0]); ys.add(coords[1])
+                            }
+                        }
+                        it2.next()
+                    }
+                    path.reset()
+                    var f2 = true
+                    fun stepPt(x: Double, y: Double) {
+                        if (f2) { path.moveTo(x, y); f2 = false } else {
+                            path.lineTo(x, ys[ys.size - 2]); path.lineTo(x, y)
+                        }
+                    }
+                    for (k in xs.indices) stepPt(xs[k], ys[k])
+                } else if (displayMode == DisplayMode.SMOOTH) {
+                    // 二次中点平滑：相邻降采样点间以当前点为控制点画 Quadratic 曲线
+                    val it2 = path.getPathIterator(null)
+                    val coords = DoubleArray(6)
+                    val xs = ArrayList<Double>(); val ys = ArrayList<Double>()
+                    while (!it2.isDone) {
+                        when (it2.currentSegment(coords)) {
+                            java.awt.geom.PathIterator.SEG_MOVETO, java.awt.geom.PathIterator.SEG_LINETO -> {
+                                xs.add(coords[0]); ys.add(coords[1])
+                            }
+                        }
+                        it2.next()
+                    }
+                    path.reset()
+                    if (xs.isNotEmpty()) {
+                        var px = xs[0]; var py = ys[0]
+                        path.moveTo(px, py)
+                        for (k in 1 until xs.size) {
+                            val cx = xs[k]; val cy = ys[k]
+                            val mx = (px + cx) / 2.0; val my = (py + cy) / 2.0
+                            path.quadTo(px, py, mx, my)
+                            px = cx; py = cy
+                        }
+                        path.lineTo(px, py)
+                    }
+                }
             }
         }
 
-        if (dark && step <= 2) {
+        if (dark && step <= 2 && displayMode != DisplayMode.SCATTER) {
             g2.color = Color(baseColor.red, baseColor.green, baseColor.blue, 38)
             g2.stroke = BasicStroke(3.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
             g2.draw(path)

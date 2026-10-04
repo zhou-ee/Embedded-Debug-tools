@@ -129,7 +129,29 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     )
     private val table = JBTable(tableModel)
 
-    private val refreshTimer = Timer(33) { refreshWaveform() }
+    /** 曲线显示策略：连线/散点/阶梯/平滑（独立前端选择，仅影响渲染） */
+    private val displayModeCombo = JComboBox(arrayOf("连线", "散点", "阶梯", "平滑")).apply {
+        preferredSize = Dimension(JBUI.scale(72), JBUI.scale(22))
+        font = JBFont.label().deriveFont(10.5f)
+        toolTipText = "曲线显示策略：连线（缺样维持）/ 散点 / 阶梯 / 平滑"
+    }
+    /** 时间轴来源：主机时间 或 某下位机 tick 通道（值×单位 = 时间戳） */
+    private val timeAxisCombo = JComboBox(arrayOf("时间轴: 主机")).apply {
+        preferredSize = Dimension(JBUI.scale(110), JBUI.scale(22))
+        font = JBFont.label().deriveFont(10.5f)
+        toolTipText = "选择下位机 tick 变量作为时间轴（绘图与 CSV 导出共用）。" +
+                "注意：通道值经 Float 解码，tick 计数建议 ms/s 级"
+    }
+    private val timeUnitCombo = JComboBox(arrayOf("ms", "µs", "s")).apply {
+        preferredSize = Dimension(JBUI.scale(64), JBUI.scale(22))
+        font = JBFont.label().deriveFont(10.5f)
+        toolTipText = "tick 变量的时间单位"
+    }
+    /** 时间轴变量下拉的项签名（地址集合变化才重建，避免 250ms 重建闪烁） */
+    private var timeAxisItemsSig: String = ""
+    private var timeAxisSelecting = false
+
+    private val refreshTimer = Timer(50) { refreshWaveform() }
     private val metricsTimer = Timer(500) { refreshMetrics() }
     private val tableTimer = Timer(250) { refreshTable() }
 
@@ -195,6 +217,22 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         autoRangeButton.addActionListener { waveform.setAutoRange(autoRangeButton.isSelected) }
         gridButton.addActionListener { waveform.showGrid = gridButton.isSelected }
         exportButton.addActionListener { exportCsv() }
+        displayModeCombo.addActionListener {
+            waveform.displayMode = when (displayModeCombo.selectedIndex) {
+                1 -> ScopeWaveformPanel.DisplayMode.SCATTER
+                2 -> ScopeWaveformPanel.DisplayMode.STEP
+                3 -> ScopeWaveformPanel.DisplayMode.SMOOTH
+                else -> ScopeWaveformPanel.DisplayMode.LINE
+            }
+        }
+        timeAxisCombo.addActionListener {
+            if (timeAxisSelecting) return@addActionListener
+            applyTimeAxisSelection()
+        }
+        timeUnitCombo.addActionListener {
+            if (timeAxisSelecting) return@addActionListener
+            applyTimeAxisSelection()
+        }
 
         freqSpinner.addChangeListener {
             val f = (freqSpinner.value as Number).toDouble()
@@ -268,6 +306,11 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar.add(separator())
         bar.add(actualRateLabel)
         bar.add(droppedLabel)
+        bar.add(separator())
+        bar.add(JBLabel("显示").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+        bar.add(displayModeCombo)
+        bar.add(timeAxisCombo)
+        bar.add(timeUnitCombo)
         bar.add(separator())
         bar.add(exportButton)
 
@@ -887,6 +930,40 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     // 必须挪出 EDT 且防重入堆积
     private val snapshotInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    private fun applyTimeAxisSelection() {
+        val idx = timeAxisCombo.selectedIndex
+        val unitNanos = when (timeUnitCombo.selectedIndex) {
+            0 -> 1_000_000.0   // ms
+            1 -> 1_000.0       // µs
+            else -> 1.0        // s
+        }
+        service.mcuTimeConfig = if (idx > 0) {
+            val item = timeAxisCombo.getItemAt(idx) ?: return
+            val addr = item.substringAfterLast("@").removePrefix("0x").toLongOrNull(16) ?: return
+            org.embedded.monitor.agent.AgentService.McuTimeConfig(addr, unitNanos)
+        } else null
+        waveform.clear()
+    }
+
+    /** 时间轴变量下拉随解析结果重建（签名去重防闪烁）。 */
+    private fun refreshTimeAxisItems() {
+        val resolved = service.scopeVariables.filter { it.resolved }
+        val sig = resolved.joinToString(",") { "0x%08x".format(it.address) }
+        if (sig == timeAxisItemsSig) return
+        timeAxisItemsSig = sig
+        timeAxisSelecting = true
+        try {
+            timeAxisCombo.removeAllItems()
+            timeAxisCombo.addItem("时间轴: 主机")
+            for (v in resolved) {
+                timeAxisCombo.addItem("${v.name}@0x%08x".format(v.address))
+            }
+        } finally {
+            timeAxisSelecting = false
+        }
+        applyTimeAxisSelection()
+    }
+
     private fun refreshWaveform() {
         // 工具窗隐藏时跳过轮询（定时器仅在面板可见时有意义）
         if (!isShowing()) return
@@ -956,6 +1033,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         val lastValues = service.scopeLastValues()
         tableModel.update(vars, lastValues)
         refreshChannelChips()
+        refreshTimeAxisItems()
     }
 
     override fun dispose() {

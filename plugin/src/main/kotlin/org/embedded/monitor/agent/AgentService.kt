@@ -2299,14 +2299,44 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     /** 快照：地址 → 序列（画布/CSV 用）。带版本缓存，避免高频重复克隆全量序列引发 GC 与 EDT 卡顿。 */
+    /** 下位机时间轴配置：以某通道的采样值（固件 tick，如 ms 计数器）作为
+     *  绘图与 CSV 导出的时间戳。unitNanos = 每 tick 对应的纳秒数。 */
+    data class McuTimeConfig(val addr: Long, val unitNanos: Double)
+
+    @Volatile var mcuTimeConfig: McuTimeConfig? = null
+
     fun scopeSnapshot(): Map<Long, List<ScopeSample>> = synchronized(bufLock) {
         if (scopeVersion != cachedSnapshotVersion) {
             val copy = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
             for ((k, v) in scopeSeries) copy[k] = ArrayList(v)
+            applyMcuTimeAxis(copy)
             cachedSnapshot = copy
             cachedSnapshotVersion = scopeVersion
         }
         cachedSnapshot
+    }
+
+    /** 下位机时间轴变换：把各通道时间戳重写为 tick 通道值 × unitNanos。
+     *  tick 缺样（NaN）沿用主机 t；计数器复位/回绕用单调化兜底（防 x 倒退）。
+     *  精度注意：通道值经 Float 解码（24 位有效数字），tick 计数建议选
+     *  ms/s 级（µs 级计数器超过 ~16.7M 后会失真）。 */
+    private fun applyMcuTimeAxis(copy: LinkedHashMap<Long, List<ScopeSample>>) {
+        val cfg = mcuTimeConfig ?: return
+        val ticks = copy[cfg.addr] ?: return
+        if (ticks.isEmpty()) return
+        for ((k, list) in copy) {
+            if (list.isEmpty()) continue
+            val out = ArrayList<ScopeSample>(list.size)
+            var prev = Long.MIN_VALUE
+            for ((i, s) in list.withIndex()) {
+                val nt = (ticks.getOrNull(i)?.value)?.takeUnless { it.isNaN() }?.let { v ->
+                    val cand = (v * cfg.unitNanos).toLong()
+                    if (cand > prev) { prev = cand; cand } else { prev + 100_000L }
+                } ?: (if (prev != Long.MIN_VALUE) prev else s.timestampNanos)
+                out.add(ScopeSample(nt, s.value, s.gapBefore))
+            }
+            copy[k] = out
+        }
     }
 
     /** 单通道快照：只克隆该通道序列。轻量查询（如"自适应通道范围"）专用，
