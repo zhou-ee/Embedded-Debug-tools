@@ -956,13 +956,13 @@ class ScopeWaveformPanel : JPanel() {
                         it2.next()
                     }
                     path.reset()
-                    var f2 = true
-                    fun stepPt(x: Double, y: Double) {
-                        if (f2) { path.moveTo(x, y); f2 = false } else {
-                            path.lineTo(x, ys[ys.size - 2]); path.lineTo(x, y)
+                    if (xs.isNotEmpty()) {
+                        path.moveTo(xs[0], ys[0])
+                        for (k in 1 until xs.size) {
+                            path.lineTo(xs[k], ys[k - 1]) // 水平维持前一采样值
+                            path.lineTo(xs[k], ys[k])     // 垂直跳变到新值
                         }
                     }
-                    for (k in xs.indices) stepPt(xs[k], ys[k])
                 } else if (displayMode == DisplayMode.SMOOTH) {
                     // 二次中点平滑：相邻降采样点间以当前点为控制点画 Quadratic 曲线
                     val it2 = path.getPathIterator(null)

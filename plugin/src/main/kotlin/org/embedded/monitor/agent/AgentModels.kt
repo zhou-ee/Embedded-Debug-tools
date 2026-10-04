@@ -98,8 +98,16 @@ object EngineEventParser {
         }
     }
 
-    /** JSON 数字数组 → ByteArray（Gson 把 Vec<u8> 渲染为 [..] 数字）。 */
+    /** 通道字节解码：新 agent 用 base64 字符串（解析成本 ~1/5），
+     *  旧 agent 兼容 JSON 数字数组（Gson 渲染为 [..] 数字）。 */
     private fun bytesOf(v: com.google.gson.JsonElement): ByteArray {
+        if (v.isJsonPrimitive) {
+            return try {
+                java.util.Base64.getDecoder().decode(v.asString)
+            } catch (e: IllegalArgumentException) {
+                ByteArray(0)
+            }
+        }
         if (!v.isJsonArray) return ByteArray(0)
         val arr = v.asJsonArray
         return ByteArray(arr.size()) { i -> arr[i].asNumber.toInt().and(0xFF).toByte() }

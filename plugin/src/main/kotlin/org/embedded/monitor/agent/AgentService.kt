@@ -9,6 +9,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import org.embedded.monitor.cmake.ElfAutoResolver
 import org.embedded.monitor.core.ScopeSample
+import org.embedded.monitor.core.SampleSeries
 import org.embedded.monitor.core.ScopeSamples
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ValueFormat
@@ -327,7 +328,7 @@ class AgentService(private val project: Project) : Disposable {
     @Volatile var watchHalted: Boolean = false
         private set
     private val bufLock = Any()
-    private val scopeSeries = LinkedHashMap<Long, java.util.ArrayDeque<ScopeSample>>()
+    private val scopeSeries = LinkedHashMap<Long, SampleSeries>()
     var scopeCapacity: Int = 50000
     private val scopeSampleCounter = AtomicLong(0)
     private val scopeErrorCounter = AtomicLong(0)
@@ -345,8 +346,6 @@ class AgentService(private val project: Project) : Disposable {
     private var lastRawTimeSec = -1.0
     @Volatile private var isNewEngineSession: Boolean = true
     @Volatile private var scopeVersion: Long = 0
-    @Volatile private var cachedSnapshot: Map<Long, List<ScopeSample>> = emptyMap()
-    @Volatile private var cachedSnapshotVersion: Long = -1
     private var lastEmittedTimestampNanos: Long = 0L
 
     // ---------- 统计 ----------
@@ -1738,11 +1737,12 @@ class AgentService(private val project: Project) : Disposable {
                             lastEmittedTimestampNanos = tNanos
 
                             for (variable in variables) {
-                                val deque = scopeSeries.getOrPut(variable.address) { java.util.ArrayDeque(4096) }
+                                val series = scopeSeries.getOrPut(variable.address) { SampleSeries() }
                                 val bytes: ByteArray? = keyByAddr[variable.address]?.let { sample.values[it] }
-                                if (ScopeSamples.append(deque, tNanos, bytes, variable,
-                                        periodNanos, scopeCapacity)) {
-                                    scopeDroppedCounter.incrementAndGet()
+                                val dropped = series.appendSample(tNanos, bytes, variable,
+                                    periodNanos, scopeCapacity)
+                                if (dropped > 0) {
+                                    scopeDroppedCounter.addAndGet(dropped.toLong())
                                 }
                             }
                         }
@@ -2306,14 +2306,13 @@ class AgentService(private val project: Project) : Disposable {
     @Volatile var mcuTimeConfig: McuTimeConfig? = null
 
     fun scopeSnapshot(): Map<Long, List<ScopeSample>> = synchronized(bufLock) {
-        if (scopeVersion != cachedSnapshotVersion) {
-            val copy = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
-            for ((k, v) in scopeSeries) copy[k] = ArrayList(v)
-            applyMcuTimeAxis(copy)
-            cachedSnapshot = copy
-            cachedSnapshotVersion = scopeVersion
-        }
-        cachedSnapshot
+        // 零拷贝：SampleSeries 追加安全（分块不可变 + volatile 尾），消费端
+        // List API 直接共享实例——快照不再产生大克隆（GC churn 治本）。
+        // MCU 时间轴变换仍按需物化新列表（opt-in 路径）。
+        val copy = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
+        for ((k, v) in scopeSeries) copy[k] = v
+        applyMcuTimeAxis(copy)
+        copy
     }
 
     /** 下位机时间轴变换：把各通道时间戳重写为 tick 通道值 × unitNanos。
@@ -2342,21 +2341,14 @@ class AgentService(private val project: Project) : Disposable {
     /** 单通道快照：只克隆该通道序列。轻量查询（如"自适应通道范围"）专用，
      *  避免 scopeSnapshot() 在版本变化时对全通道做整份克隆。 */
     fun scopeSeriesSnapshot(addr: Long): List<ScopeSample>? = synchronized(bufLock) {
-        scopeSeries[addr]?.let { ArrayList(it) }
+        scopeSeries[addr]  // 零拷贝共享（SampleSeries 追加安全）
     }
 
     /** 获取各通道最新有效末值（O(1) 快速查询，供表格刷新，绝不克隆全量历史数据）。 */
     fun scopeLastValues(): Map<Long, Float> = synchronized(bufLock) {
         val map = LinkedHashMap<Long, Float>(scopeSeries.size)
-        for ((addr, deque) in scopeSeries) {
-            val it = deque.descendingIterator()
-            while (it.hasNext()) {
-                val s = it.next()
-                if (!s.value.isNaN()) {
-                    map[addr] = s.value
-                    break
-                }
-            }
+        for ((addr, series) in scopeSeries) {
+            series.lastValidValue()?.let { map[addr] = it }
         }
         map
     }

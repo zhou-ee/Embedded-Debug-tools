@@ -116,6 +116,7 @@ pub enum Event {
     },
     /// Watch 数据：id → 字节
     WatchData {
+        #[serde(serialize_with = "serialize_values_b64")]
         values: HashMap<String, Vec<u8>>,
         halted: bool,
     },
@@ -148,10 +149,26 @@ pub enum Event {
     },
 }
 
+/// 通道字节用 base64 字符串序列化：旧格式（JSON 数字数组）每字节 2-4 字符
+/// 且 Gson 解析需逐元素装箱，12B 通道解析成本 ~5 倍于 base64——前端
+/// （EngineEventParser.bytesOf）双向兼容两种格式。
+fn serialize_values_b64<S: serde::Serializer>(
+    values: &HashMap<String, Vec<u8>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    use base64::Engine as _;
+    let mapped: HashMap<&str, String> = values
+        .iter()
+        .map(|(k, v)| (k.as_str(), base64::engine::general_purpose::STANDARD.encode(v)))
+        .collect();
+    serde::Serialize::serialize(&mapped, s)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScopeSample {
     pub t: f64,
+    #[serde(serialize_with = "serialize_values_b64")]
     pub values: HashMap<String, Vec<u8>>,
 }
 
