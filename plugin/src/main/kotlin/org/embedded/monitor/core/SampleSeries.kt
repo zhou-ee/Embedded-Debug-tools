@@ -2,7 +2,6 @@ package org.embedded.monitor.core
 
 import java.util.AbstractList
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 采样序列：分块不可变 + 尾块预分配的追加型 [List]<[ScopeSample]>。
@@ -35,8 +34,6 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
     @Volatile private var tailMinNanos = Long.MAX_VALUE
     @Volatile private var tailMaxNanos = Long.MIN_VALUE
 
-    private val appended = AtomicLong(0)
-
     /** 采样追加入口：缺样解码 + 空档判定 + 容量淘汰（语义同 ScopeSamples.append，
      *  返回值从布尔改为淘汰样本数）。需在 bufLock 内调用。 */
     fun appendSample(
@@ -59,7 +56,6 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
         tailCount = c + 1
         if (sample.timestampNanos < tailMinNanos) tailMinNanos = sample.timestampNanos
         if (sample.timestampNanos > tailMaxNanos) tailMaxNanos = sample.timestampNanos
-        appended.incrementAndGet()
         if (c + 1 >= chunkSize) {
             @Suppress("UNCHECKED_CAST")
             val frozen = t as Array<ScopeSample>

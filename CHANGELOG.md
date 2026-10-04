@@ -3,6 +3,93 @@
 > **路径映射说明**：V1.2.x 历史条目中的 `software_ref/` 对应本仓库现在的 `agent/`，
 > `package_release.py` 对应 `package.py`（项目在开源重构前为 software_ref 单体工程）。
 
+## [V1.2.46] — 界面整理与渲染/锁竞争优化
+
+### 插件 (V1.2.46)
+- **工具栏拆两行**：显示策略/时间轴/单位移至第二行，主操作行不再拥挤。
+- **时间极值 O(块数) 快路径**：`recomputeTimeExtremes` 由 EDT 20Hz 逐点
+  全扫（最多 15 万点）改为 SampleSeries 分块极值合并——乱序防御语义
+  严格一致（回归测试 `testTimestampDisorderLatestTimeResilience` 守护），
+  外部构造 List 保留全扫回退。
+- **MCU 时间轴变换移出 bufLock**：不再阻塞采集线程追加。
+
+## [V1.2.45] — 分块共享快照零拷贝 + 通道字节 base64
+
+### 插件 (V1.2.45)
+- **SampleSeries（分块不可变 + volatile 尾块）**：示波序列快照从
+  20Hz 全量克隆（最多 15 万点引用/次，~36MB/s 分配率 → GC churn）
+  改为零拷贝共享；`AbstractList` 语义兼容 Waveform/CSV/表格全部消费者；
+  并发安全：冻结块 COW、尾块 volatile 计数、`get()` 钳位+空槽回退。
+- **通道字节 base64 编码**（前端）：scopeData/watchData values 双格式
+  解码（新 base64 / 旧数字数组），解析成本 ~1/5。
+
+### Agent (v1.2.45)
+- **values base64 序列化**（serde `serialize_with`，STANDARD）。
+
+### 修复
+- 阶梯图路径重建引用固定索引（所有台阶同高）→ 前一点索引
+  （step-after：水平维持上一采样值，垂直跳变新值）。
+
+## [V1.2.44] — 曲线显示策略四选一 + 下位机时间轴绑定
+
+### 插件 (V1.2.44)
+- **显示策略**（独立下拉，仅影响渲染）：连线（缺样维持）/ 散点 /
+  阶梯（step-after）/ 平滑（二次中点）；连线与平滑保留 min/max 包络
+  降采样防极值失真。
+- **下位机时间轴**：固件 tick 变量作为普通示波目标采样（自动合并进
+  读块，零额外 Tcl 往返），前端选定通道+单位（ms/µs/s）后快照阶段
+  重写时间戳——绘图与 CSV 导出统一；缺样沿用主机 t、计数器复位
+  单调化兜底、Float 精度建议 ms/s 级（tooltip）。
+- refreshTimer 33ms→50ms（快照克隆率 -40%，画布 33ms repaint 节流不变）。
+
+## [V1.2.43] — 高分辨率定时器等待（整机卡顿治理）
+
+### Agent (v1.2.43)
+- **`debug-core::timing`**：`CreateWaitableTimerExW(
+  CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)`（Win10 1803+，~100µs 唤醒
+  精度）睡到截止前 200µs + 自旋尾；失败退化 1ms 分片 sleep。
+  替换 openocd 网格等待与引擎自适应等待尾的持续自旋。
+- **真机：1kHz 采样核占用 67% → 12%**（5.6 倍），网格精度不变
+  （p50=1.009ms/p99=1.728ms）。
+
+## [V1.2.42] — 提取路径测量收口 + 键预计算
+
+### Agent (v1.2.42)
+- 帧提取键预计算（rebuild_scope_blocks 时构建）；`perf_extract_us`
+  入 scope_perf（extractUs）。真机测量：提取 20.7µs/突发（0.35µs/帧，
+  占突发墙钟 0.03%）——"提取移出突发路径"重构经测量判定不必要。
+
+## [V1.2.41] — 前端消费 seq0 + ingest 热路径优化
+
+### 插件 (V1.2.41)
+- seq0 消费：seq 跳变累加"丢帧"计数器（IPC 丢失），与"空档"（引擎
+  缺拍）分列；UI 状态栏显示"缺样/空档/丢帧"三计数。
+- ingest 热路径：键映射按 flush 构建一次，免去逐样本 removePrefix/
+  toLongOrNull 十六进制重解析（1kHz 时 ~3000 次字符串分配/秒）。
+- 线程核查：scopeData 消费在 reader 线程（非 EDT）；事件序列化在
+  agent pump 线程——前后端关键路径解耦确认。
+
+## [V1.2.40] — scopeData 携带 seq0 采样序号
+
+### Agent (v1.2.40)
+- 样本按产出顺序连续编号，事件级 seq0（批内连续）：seq 连续 + 时间线
+  空档 = 引擎缺拍；seq 跳变 = 传输丢帧——两类空档可分离计数。
+- 真机闭环：引擎 14940 帧 = 前端收到 14940，loss=0（前端消费路径
+  无损证明，`scripts/verify_frontend_lossless.py`）。
+
+## [V1.2.39] — openocd 同步路径全局连续网格
+
+### Agent (v1.2.39)
+- 采样网格截止跨突发持久化（scope_grid_due）：突发边界不再重锚定
+  时间轴——边界开销由下一突发首帧网格等待吸收；长暂停/传输错误/
+  频率切换自愈重锚（跳步上限 1000 防溢出）。
+- 真机：949.96Hz，over3 532-564 → 106/30s（5 倍）；同窗口 A/B 主机
+  平静时反超裸 Tcl 直连（比值 0.90）。
+- **稳定性验收（新标准：30s 内 >2 拍漏采样 ≤10）**：平静窗口
+  200Hz–1kHz 全区间 PASS（800Hz 4、0；1000Hz 10、0 @ 999.5Hz，
+  p50=0.997ms）；500Hz 一般噪声窗口也达标。验收脚本
+  `scripts/accept_stability.py`。
+
 ## [V1.2.38] — 连续流式采样架构（默认启用，全面超越同步基线）
 
 ### Agent (v1.2.38)
