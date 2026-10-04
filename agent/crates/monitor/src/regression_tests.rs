@@ -120,9 +120,9 @@ fn engine(shared: bool) -> (Engine, Arc<Mutex<RecordedState>>, Receiver<Event>) 
 
 fn set_comparator(state: &mut RecordedState, slot: usize, addr: u64, function: u32) {
     let offset = slot as u64 * 0x10;
-    state.words.insert(DWT_COMP + offset, addr as u32);
-    state.words.insert(DWT_MASK + offset, 2);
-    state.words.insert(DWT_FUNCTION + offset, function);
+    state.words.insert(dwt::DWT_COMP + offset, addr as u32);
+    state.words.insert(dwt::DWT_MASK + offset, 2);
+    state.words.insert(dwt::DWT_FUNCTION + offset, function);
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn shared_shutdown_preserves_external_halt_and_all_foreign_comparators() {
                 &mut state,
                 slot,
                 0x20001000 + slot as u64 * 4,
-                DWT_FN_DATA_RW_4B,
+                dwt::DWT_FN_DATA_RW_4B,
             );
         }
     }
@@ -158,7 +158,7 @@ fn disconnect_clears_only_owned_slots_and_breakpoints_without_shared_resume() {
     {
         let mut state = state.lock().unwrap();
         state.halted = true;
-        set_comparator(&mut state, 0, 0x20001000, DWT_FN_DATA_RW_4B);
+        set_comparator(&mut state, 0, 0x20001000, dwt::DWT_FN_DATA_RW_4B);
     }
     engine.program_watchpoints(&[0x20002000]);
     assert_eq!(engine.owned_watchpoints, vec![(1, 0x20002000)]);
@@ -167,8 +167,8 @@ fn disconnect_clears_only_owned_slots_and_breakpoints_without_shared_resume() {
     state.lock().unwrap().writes.clear();
     engine.handle_command(Command::Disconnect);
     let state = state.lock().unwrap();
-    assert_eq!(state.writes, vec![(DWT_FUNCTION + 0x10, 0)]);
-    assert_eq!(state.words[&DWT_FUNCTION], DWT_FN_DATA_RW_4B);
+    assert_eq!(state.writes, vec![(dwt::DWT_FUNCTION + 0x10, 0)]);
+    assert_eq!(state.words[&dwt::DWT_FUNCTION], dwt::DWT_FN_DATA_RW_4B);
     assert_eq!(state.cleared_bps, vec![0x08001000, 0x08002000]);
     assert_eq!(state.resumes, 0);
     assert!(state.halted);
@@ -187,26 +187,26 @@ fn externally_replaced_owned_comparator_is_preserved_when_clearing() {
     engine.program_watchpoints(&[]);
     let state = state.lock().unwrap();
     assert!(state.writes.is_empty());
-    assert_eq!(state.words[&DWT_COMP], 0x20003000);
-    assert_eq!(state.words[&DWT_FUNCTION], 5);
+    assert_eq!(state.words[&dwt::DWT_COMP], 0x20003000);
+    assert_eq!(state.words[&dwt::DWT_FUNCTION], 5);
     assert!(engine.owned_watchpoints.is_empty());
 }
 
 #[test]
 fn watchpoint_allocation_uses_only_free_slots_and_reports_shortage() {
     let (mut engine, state, events) = engine(true);
-    set_comparator(&mut state.lock().unwrap(), 0, 0x20001000, DWT_FN_DATA_RW_4B);
+    set_comparator(&mut state.lock().unwrap(), 0, 0x20001000, dwt::DWT_FN_DATA_RW_4B);
     engine.program_watchpoints(&[0x20002000, 0x20002004, 0x20002008, 0x2000200c]);
     assert_eq!(
         engine.owned_watchpoints,
         vec![(1, 0x20002000), (2, 0x20002004), (3, 0x20002008)]
     );
     let state = state.lock().unwrap();
-    assert_eq!(state.words[&DWT_COMP], 0x20001000);
+    assert_eq!(state.words[&dwt::DWT_COMP], 0x20001000);
     assert!(!state
         .writes
         .iter()
-        .any(|(addr, _)| *addr >= DWT_COMP && *addr <= DWT_FUNCTION));
+        .any(|(addr, _)| *addr >= dwt::DWT_COMP && *addr <= dwt::DWT_FUNCTION));
     assert!(events.try_iter().any(
         |event| matches!(event, Event::Log { message } if message.contains("1 个数据观察点未设置"))
     ));
@@ -217,13 +217,13 @@ fn halt_hit_uses_allocated_slot_instead_of_list_index() {
     let (mut engine, state, events) = engine(true);
     {
         let mut state = state.lock().unwrap();
-        set_comparator(&mut state, 0, 0x20001000, DWT_FN_DATA_RW_4B);
-        set_comparator(&mut state, 1, 0x20001004, DWT_FN_DATA_RW_4B);
+        set_comparator(&mut state, 0, 0x20001000, dwt::DWT_FN_DATA_RW_4B);
+        set_comparator(&mut state, 1, 0x20001004, dwt::DWT_FN_DATA_RW_4B);
     }
     engine.program_watchpoints(&[0x20002000]);
     assert_eq!(engine.owned_watchpoints, vec![(2, 0x20002000)]);
     let mut functions = vec![0; MAX_WATCHPOINTS];
-    functions[2] = DWT_FN_DATA_RW_4B | (1 << 24);
+    functions[2] = dwt::DWT_FN_DATA_RW_4B | (1 << 24);
     engine.pending_dwt = Some((0, functions));
     state.lock().unwrap().writes.clear();
     engine.on_halted();
@@ -231,8 +231,8 @@ fn halt_hit_uses_allocated_slot_instead_of_list_index() {
     assert_eq!(
         state.lock().unwrap().writes,
         vec![
-            (DWT_FUNCTION + 0x20, 0),
-            (DWT_FUNCTION + 0x20, DWT_FN_DATA_RW_4B)
+            (dwt::DWT_FUNCTION + 0x20, 0),
+            (dwt::DWT_FUNCTION + 0x20, dwt::DWT_FN_DATA_RW_4B)
         ]
     );
 }
@@ -252,7 +252,7 @@ fn replacement_connection_cleans_previous_backend_before_connecting() {
     state.lock().unwrap().halted = true;
     engine.handle_command(Command::Connect(ConnectParams::default()));
     let state = state.lock().unwrap();
-    assert_eq!(state.words[&DWT_FUNCTION], 0);
+    assert_eq!(state.words[&dwt::DWT_FUNCTION], 0);
     assert_eq!(state.disconnects, 1);
     assert_eq!(state.resumes, 0);
     assert!(engine.backend.as_ref().unwrap().is_connected());

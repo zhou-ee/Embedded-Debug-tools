@@ -3,6 +3,7 @@
 
 pub mod bandwidth;
 pub mod conditions;
+pub mod dwt;
 pub mod thumb;
 
 use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
@@ -232,16 +233,6 @@ pub fn spawn_engine() -> MonitorHandle {
 // Cortex-M 调试寄存器（内存映射，**必须 32 位访问**——字节访问会被硬件静默
 // 忽略，真机实测 G431：经 write_8 写 DWT_COMP0 0xDEADBEEF 只落地最高字节。
 // 故一律经 `DebugBackend::read_u32`/`write_u32`，不要用 read_bytes/write_bytes）
-const DEMCR: u64 = 0xE000_EDFC; // bit24 TRCENA
-const DWT_COMP: u64 = 0xE000_1020; // COMP[n] = +0x10*n
-const DWT_MASK: u64 = 0xE000_1024;
-const DWT_FUNCTION: u64 = 0xE000_1028; // bit24 MATCHED
-/// DATAVSIZE=0b10（4 字节），FUNCTION=0b0110（数据地址观察点，读或写触发停机）。
-/// 真机实测（G431）：0b0110 读写都停机；原用的 0b0111 只对写触发，且按
-/// ARMv7-M 属保留编码；0b0011/0b0100 只置 MATCHED 不停机（ITM 数据追踪语义）；
-/// 0b0101 只对写停机。
-const DWT_FN_DATA_RW_4B: u32 = (0b10 << 10) | 0b0110;
-const DFSR: u64 = 0xE000_ED30; // bit2 DWTTRAP（写 1 清除）
 const CFSR: u64 = 0xE000_ED28; // 粘滞故障标志（写 1 清除）
 const HFSR: u64 = 0xE000_ED2C;
 const BFAR: u64 = 0xE000_ED38; // 总线错误地址寄存器
@@ -281,10 +272,10 @@ struct Engine {
     owned_watchpoints: Vec<(usize, u64)>,
     /// 上次回报给用户的"硬件实际武装列表"，避免重复刷同一条日志
     last_watchpoints_reported: Vec<u64>,
-    /// 停住瞬间取样的 DWT 匹配状态 `(DFSR, FUNCTION0..3)`。
+    /// 停住瞬间取样的 DWT 匹配状态 `(dwt::DFSR, FUNCTION0..3)`。
     ///
     /// **必须在 `poll_state` 入口、任何其他 PPB 访问之前取样**：真机实测（2026-09-16）
-    /// 这两个标志会被随后的 PPB 访问清掉 —— 进 `poll_state` 时 `DFSR` 还是 `0x5`，
+    /// 这两个标志会被随后的 PPB 访问清掉 —— 进 `poll_state` 时 `dwt::DFSR` 还是 `0x5`，
     /// 读完 DHCSR（`is_halted()`）就变成 0；`MATCHED` 更早，在武装期的读回之后就没了。
     /// 结果就是"武装后立刻命中"的那次停住拿不到归属（只报 `已停住 @ …`）。
     /// 详见 `docs/HANDOFF-20260915.md` §11.5。
@@ -1148,156 +1139,6 @@ impl Engine {
         }
     }
 
-    /// 取样 DWT 匹配状态：`(DFSR, FUNCTION0..3)` 的**原值**。
-    /// 调用时机很关键 —— 越早越好，因为标志会被后续 PPB 访问清掉（见 `pending_dwt` 字段注释）。
-    fn sample_dwt(&mut self) -> (u32, Vec<u32>) {
-        let dfsr = self.with_backend(|b| b.read_u32(DFSR)).unwrap_or(0);
-        let mut fns = vec![0; MAX_WATCHPOINTS];
-        for (slot, _) in self.owned_watchpoints.clone() {
-            fns[slot] = self.with_backend(|b| b.read_u32(DWT_FUNCTION + 0x10 * slot as u64))
-                .unwrap_or(0);
-        }
-        (dfsr, fns)
-    }
-
-    /// `DFSR.DWTTRAP != 0 || 任一 FUNCTION.MATCHED != 0` 即视为"看起来有命中"
-    /// （两个信号语义不对称，必须都算，见 `on_halted` 的说明）。
-    fn dwt_looks_hit(dfsr: u32, fns: &[u32]) -> bool {
-        dfsr & (1 << 2) != 0 || fns.iter().any(|v| v & (1 << 24) != 0)
-    }
-
-    /// 读回硬件里实际武装着的观察点地址。
-    /// 判断依据是 FUNCTION 段（bit3:0）非 0；**不能**用"整寄存器非 0" ——
-    /// bit9 是只读的 LNK1ENA，停用状态也可能读到 0x200。
-    fn read_watchpoints(&mut self) -> Vec<u64> {
-        let mut out = Vec::new();
-        for n in 0..MAX_WATCHPOINTS {
-            let func = self.with_backend(|b| b.read_u32(DWT_FUNCTION + 0x10 * n as u64));
-            let comp = self.with_backend(|b| b.read_u32(DWT_COMP + 0x10 * n as u64));
-            if let (Some(f), Some(c)) = (func, comp) {
-                if f & 0xF != 0 {
-                    out.push(c as u64);
-                }
-            }
-        }
-        out
-    }
-
-    fn watchpoint_is_ours(backend: &mut dyn DebugBackend, slot: usize, addr: u64) -> Result<bool, BackendError> {
-        let offset = 0x10 * slot as u64;
-        let comp = backend.read_u32(DWT_COMP + offset)?;
-        let mask = backend.read_u32(DWT_MASK + offset)?;
-        let function = backend.read_u32(DWT_FUNCTION + offset)?;
-        // 归属判定只比**读回稳定字段**：COMP 地址 + MASK + FUNCTION bits[3:0]。
-        // **硬件 FUNCTION 读回不保留 DATAVSIZE（bit11:10 只写）**——STM32G431
-        // 实测：写 0x806 读回 0x06（未命中）/ 0x01000006（命中含 MATCHED）。
-        // 旧实现比完整写入值 → is_ours 恒 false → 清除被当"外部调试器槽位"
-        // 跳过 → 观察点永久武装无法清除（V1.2.49 实装实测踩中）。
-        // MATCHED（bit24）与 LNK1ENA（bit9）为硬件状态位，不参与比较。
-        Ok(comp as u64 == addr && mask == 2 &&
-            function & 0xF == (DWT_FN_DATA_RW_4B & 0xF))
-    }
-
-    fn clear_owned_watchpoints(&mut self) {
-        let owned = std::mem::take(&mut self.owned_watchpoints);
-        if let Some(backend) = self.backend.as_mut() {
-            for (slot, addr) in owned {
-                match Self::watchpoint_is_ours(backend.as_mut(), slot, addr) {
-                    Ok(true) => {
-                        if backend.write_u32(DWT_FUNCTION + 0x10 * slot as u64, 0).is_err() {
-                            self.owned_watchpoints.push((slot, addr));
-                        }
-                    }
-                    Ok(false) => {} // 外部调试器已更改该槽位，归属已经转移。
-                    Err(_) => self.owned_watchpoints.push((slot, addr)),
-                }
-            }
-        } else {
-            self.owned_watchpoints = owned;
-        }
-    }
-
-    /// 使用空闲 DWT 比较器；重配置和取消只释放本会话的槽位。
-    fn program_watchpoints(&mut self, addrs: &[u64]) {
-        // 硬件只有 MAX_WATCHPOINTS 个比较器：入口先截断，让**本地列表长度与硬件
-        // 实际能力一致**。否则超出部分既不会生效，又会让 on_halted 按 index 映射到
-        // `DWT_FUNCTION + 0x10*n` 时去读根本不存在的比较器寄存器。
-        // 前端已限制 4 个，此处是防直接调用 IPC 绕过。
-        let addrs = if addrs.len() > MAX_WATCHPOINTS {
-            let dropped = addrs.len() - MAX_WATCHPOINTS;
-            self.emit(Event::Log {
-                message: format!(
-                    "数据观察点最多 {MAX_WATCHPOINTS} 个（DWT 比较器数量限制），已忽略多余的 {dropped} 个"
-                ),
-            });
-            &addrs[..MAX_WATCHPOINTS]
-        } else {
-            addrs
-        };
-        // 列表一变就重置热点判定状态，避免用旧状态误报；取样值同样作废
-        // （旧值对应的是改动前的武装，拿来归属会张冠李戴）
-        self.hot_warned = false;
-        self.last_halt_at = None;
-        self.pending_dwt = None;
-        self.watchpoints = addrs.to_vec();
-        self.clear_owned_watchpoints();
-        if addrs.is_empty() || self.backend.is_none() {
-            return;
-        }
-        // 清掉上次命中留下的 DFSR.DWTTRAP（写 1 清除），否则刚武装后的第一次停机
-        // 可能被这个陈旧标志误判成"观察点命中"
-        if !self.backend.as_ref().is_some_and(|b| b.is_shared()) {
-            if let Some(dfsr) = self.with_backend(|b| b.read_u32(DFSR)) {
-                if dfsr & (1 << 2) != 0 {
-                    self.with_backend(|b| b.write_u32(DFSR, dfsr));
-                }
-            }
-        }
-        // TRCENA：DWT 需要 DEMCR.TRCENA 才工作
-        if let Some(demcr) = self.with_backend(|b| b.read_u32(DEMCR)) {
-            self.with_backend(|b| b.write_u32(DEMCR, demcr | (1 << 24)));
-        }
-        let mut requested = addrs.iter();
-        for n in 0..MAX_WATCHPOINTS {
-            let Some(&addr) = requested.clone().next() else { break };
-            let comp = DWT_COMP + 0x10 * n as u64;
-            let mask = DWT_MASK + 0x10 * n as u64;
-            let func = DWT_FUNCTION + 0x10 * n as u64;
-            if self.owned_watchpoints.iter().any(|(slot, _)| *slot == n) {
-                continue; // 上次释放失败，不覆盖尚未确认的槽位。
-            }
-            if self.with_backend(|b| b.read_u32(func)).is_some_and(|f| f & 0xF == 0) {
-                let programmed = self.with_backend(|b| {
-                    b.write_u32(func, 0)?;
-                    b.write_u32(comp, addr as u32)?;
-                    // MASK=2：匹配 4 字节区域
-                    b.write_u32(mask, 2)?;
-                    // 最后写 FUNCTION 使能（DATAVSIZE=4B，读或写触发停机）
-                    b.write_u32(func, DWT_FN_DATA_RW_4B)
-                }).is_some();
-                if programmed {
-                    self.owned_watchpoints.push((n, addr));
-                    requested.next();
-                }
-            }
-        }
-        let remaining = requested.count();
-        if remaining > 0 {
-            self.emit(Event::Log {
-                message: format!("有 {remaining} 个数据观察点未设置：空闲 DWT 比较器不足或写入失败，已保留外部调试器的配置"),
-            });
-        }
-        // 武装结束立刻取样：**这里比 poll_state 更早**，而且越早越可能还带着匹配标志 ——
-        // OpenOCD 走 Tcl，每条 PPB 访问 ~1ms，随后的 `read_watchpoints()`（8 次读）
-        // 足以把标志清掉（真机实测：probe-rs 能撑到 poll_state，OpenOCD 撑不到）。
-        // 没有武装任何观察点时清空，避免留下无关的取样值。
-        self.pending_dwt = if self.owned_watchpoints.is_empty() {
-            None
-        } else {
-            Some(self.sample_dwt())
-        };
-    }
-
     /// 停住时的断点命中判定 + 条件求值（对照 _service_breakpoint_state）。
     fn on_halted(&mut self) {
         // 热点观察点提醒：同一次武装期间"短时间内反复停住"说明被观察的地址每圈都会被
@@ -1327,10 +1168,10 @@ impl Engine {
         self.last_halt_at = Some(now);
 
         // 数据观察点命中检测。**两个信号必须都看**（实测 G431，0b0110）：
-        //   · 写访问命中 → DFSR.DWTTRAP=1，但 FUNCTION.MATCHED 常为 0
-        //   · 读访问命中 → FUNCTION.MATCHED=1，但 DFSR.DWTTRAP 为 0
+        //   · 写访问命中 → dwt::DFSR.DWTTRAP=1，但 FUNCTION.MATCHED 常为 0
+        //   · 读访问命中 → FUNCTION.MATCHED=1，但 dwt::DFSR.DWTTRAP 为 0
         // 只看 MATCHED 会把"写命中"误报成"未命中"（用户就踩到这个），
-        // 只看 DFSR 又会漏掉读命中。MATCHED 的额外价值是能定位**是哪个比较器**命中；
+        // 只看 dwt::DFSR 又会漏掉读命中。MATCHED 的额外价值是能定位**是哪个比较器**命中；
         // MATCHED 的时效性靠"命中后关→开比较器"维持（写 0 到 FUNCTION 清除该位）。
         // 这里只**记录**命中描述，日志统一在拿到 PC 之后发一行。
         let watchpoints = self.owned_watchpoints.clone();
@@ -1345,15 +1186,15 @@ impl Engine {
             };
             let dwt_trap = dfsr & (1 << 2) != 0;
             for &(n, addr) in &watchpoints {
-                let func = DWT_FUNCTION + 0x10 * n as u64;
+                let func = dwt::DWT_FUNCTION + 0x10 * n as u64;
                 if fns.get(n).is_some_and(|fv| fv & (1 << 24) != 0) &&
                     self.with_backend(|b| Self::watchpoint_is_ours(b.as_mut(), n, addr)) == Some(true) {
                     watch_hit = Some(format!("{addr:#010x}"));
                     self.with_backend(|b| b.write_u32(func, 0));
-                    self.with_backend(|b| b.write_u32(func, DWT_FN_DATA_RW_4B));
+                    self.with_backend(|b| b.write_u32(func, dwt::DWT_FN_DATA_RW_4B));
                 }
             }
-            // MATCHED 没能定位时，用 DFSR 兜底（写命中走这条路）
+            // MATCHED 没能定位时，用 dwt::DFSR 兜底（写命中走这条路）
             if watch_hit.is_none() && dwt_trap {
                 watch_hit = Some(if watchpoints.len() == 1 {
                     format!("{:#010x}", watchpoints[0].1)
@@ -1363,7 +1204,7 @@ impl Engine {
             }
             // 写 1 清除全部调试事件标志
             if dwt_trap {
-                self.with_backend(|b| b.write_u32(DFSR, dfsr));
+                self.with_backend(|b| b.write_u32(dwt::DFSR, dfsr));
             }
         }
         // 故障分析：CFSR 非零说明发生过故障（粘滞标志）——解码原因并清除，
@@ -2065,7 +1906,7 @@ mod tests {
     /// 曾用 0b0111 —— 那是保留编码，真机实测只对写触发、读不触发。
     #[test]
     fn dwt_function_encoding_is_data_rw() {
-        let f = super::DWT_FN_DATA_RW_4B;
+        let f = super::dwt::DWT_FN_DATA_RW_4B;
         assert_eq!(f & 0xF, 0b0110, "FUNCTION 段应为 0b0110（读或写）");
         assert_eq!((f >> 10) & 0b11, 0b10, "DATAVSIZE 应为字（4 字节）");
     }
