@@ -3,6 +3,9 @@
 用法：python scripts/ab_agent_vs_direct.py [agent.exe]
 """
 import json, os, socket, statistics, subprocess, sys, threading, time
+import sys as _sys, os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from ocd_cleanup import graceful_openocd_shutdown
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ELF = r"E:\Software\Develop\Embeded\Pack\g4_tool_test\cmake-build-debug-stm32\g4_tool_test.elf"
@@ -164,9 +167,7 @@ def main():
             if agent.proc.poll() is None:
                 agent.proc.terminate()
                 time.sleep(1)
-        ocd.terminate()
-        time.sleep(1)
-        ocd.kill()
+        graceful_openocd_shutdown(16666, ocd)
 
 if __name__ == "__main__":
     main()

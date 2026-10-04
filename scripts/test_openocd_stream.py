@@ -7,6 +7,9 @@
 ocd_three200 199.85Hz/1 gap）。
 """
 import json, os, socket, subprocess, sys, time, threading, statistics
+import sys as _sys, os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from ocd_cleanup import graceful_openocd_shutdown
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ELF = r"E:\Software\Develop\Embeded\Pack\g4_tool_test\cmake-build-debug-stm32\g4_tool_test.elf"
@@ -149,7 +152,7 @@ def main():
     agent.call("set_scope_targets", {"targets": []})
     agent.sock.close(); time.sleep(1)
     if agent.proc.poll() is None: agent.proc.terminate(); time.sleep(1)
-    ocd.kill()
+    graceful_openocd_shutdown(16666, ocd)
     with open(f"{PREFIX}-summary.json", "w") as f:
         json.dump({"agent": AGENT, "results": results}, f, ensure_ascii=False, indent=1)
     print("SUMMARY:", f"{PREFIX}-summary.json")
