@@ -1670,7 +1670,6 @@ impl Engine {
     /// 按通道顺序映射到 scope_targets，转为与 SWD 路径相同的 ScopeSample 流。
     /// 时间戳 = 到达时刻（批内按 1/rate 铺排）；帧级丢失体现在时间线空档上。
     fn sample_scope_edt(&mut self) {
-        eprintln!("[DIAG] edt enter poller={}", self.rtt_poller.is_some());
         if self.scope_targets.is_empty() {
             return;
         }
@@ -1689,7 +1688,6 @@ impl Engine {
                     }
                 }
             };
-            eprintln!("[DIAG] scan result: {}", if result.is_ok() { "ok" } else { "fail" });
             match result {
                 Ok(Some(p)) => {
                     self.emit(Event::Log {
@@ -1718,7 +1716,6 @@ impl Engine {
                 }
             }
         }
-        eprintln!("[DIAG] polling");
         let frames = {
             let backend = match self.backend.as_mut() {
                 Some(b) => b,
@@ -1729,7 +1726,7 @@ impl Engine {
                 None => return,
             };
             match poller.poll(backend.as_mut()) {
-                Ok(f) => { eprintln!("[DIAG] poll ok frames={}", f.len()); f }
+                Ok(f) => f,
                 Err(e) => {
                     self.rtt_poller = None; // 下轮重新定位/重建
                     if self.rtt_scan_fail_streak == 0 {
@@ -1801,7 +1798,6 @@ impl Engine {
             return;
         }
         // ===== EDT Scope Stream 推送源（RTT/串口解帧）=====
-        eprintln!("[DIAG] sample_scope enter kind={} targets={}", self.scope_source_kind, self.scope_targets.len());
         if self.scope_source_kind == 1 {
             self.sample_scope_edt();
             return;
