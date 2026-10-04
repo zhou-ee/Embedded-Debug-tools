@@ -507,6 +507,33 @@ class LiveWatchPanel(private val project: Project) :
     private val tree = Tree(treeModel)
 
     private val evaluateField = JBTextField()
+    // ---- DWT 数据观察点控件（后端 DWT 比较器，读/写访问即停）----
+    // **必须声明在 init 块之前**：buildBottomStatus() 在 init 中被调用，
+    // Kotlin 属性按源码顺序初始化，放后面会在构造时 NPE（V1.2.49 实测整窗空白）
+    private val dwtCountLabel = JBLabel("观察点 0").apply {
+        font = JBFont.small()
+        foreground = JBColor.GRAY
+        toolTipText = "当前武装的 DWT 数据观察点数量（右键变量可添加，最多 4 个）"
+        cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
+    }
+    private val dwtClearButton = JButton("清除观察点").apply {
+        font = JBFont.small()
+        toolTipText = "清除全部 DWT 数据观察点（恢复自由运行）"
+        isVisible = false
+        addActionListener {
+            if (service.clearAllDwtWatchpoints()) {
+                service.resumeTarget()
+                service.notify("已清除全部 DWT 数据观察点，目标机恢复运行", com.intellij.notification.NotificationType.INFORMATION)
+            }
+            updateDwtControls()
+        }
+    }
+    private val dwtResumeButton = JButton("继续运行").apply {
+        font = JBFont.small()
+        toolTipText = "恢复目标机运行（观察点命中后）"
+        isVisible = false
+        addActionListener { service.resumeTarget() }
+    }
     private val statusLabel = JBLabel("就绪")
 
     private val uiTimer = Timer((1000.0 / watchRefreshFreq).roundToInt()) { tick() }
@@ -800,32 +827,6 @@ class LiveWatchPanel(private val project: Project) :
         dwtBar.add(dwtResumeButton)
         panel.add(dwtBar, BorderLayout.EAST)
         return panel
-    }
-
-    // ---- DWT 数据观察点控件（后端 DWT 比较器，读/写访问即停） ----
-    private val dwtCountLabel = JBLabel("观察点 0").apply {
-        font = JBFont.small()
-        foreground = JBColor.GRAY
-        toolTipText = "当前武装的 DWT 数据观察点数量（右键变量可添加，最多 4 个）"
-        cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
-    }
-    private val dwtClearButton = JButton("清除观察点").apply {
-        font = JBFont.small()
-        toolTipText = "清除全部 DWT 数据观察点（恢复自由运行）"
-        isVisible = false
-        addActionListener {
-            if (service.clearAllDwtWatchpoints()) {
-                service.resumeTarget()
-                service.notify("已清除全部 DWT 数据观察点，目标机恢复运行", com.intellij.notification.NotificationType.INFORMATION)
-            }
-            updateDwtControls()
-        }
-    }
-    private val dwtResumeButton = JButton("继续运行").apply {
-        font = JBFont.small()
-        toolTipText = "恢复目标机运行（观察点命中后）"
-        isVisible = false
-        addActionListener { service.resumeTarget() }
     }
 
     private fun updateDwtControls() {
