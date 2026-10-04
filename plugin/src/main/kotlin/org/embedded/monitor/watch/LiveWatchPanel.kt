@@ -792,7 +792,48 @@ class LiveWatchPanel(private val project: Project) :
         }
         statusLabel.font = JBFont.small()
         panel.add(statusLabel, BorderLayout.WEST)
+        val dwtBar = JPanel(java.awt.FlowLayout(java.awt.FlowLayout.RIGHT, JBUI.scale(4), 0)).apply {
+            isOpaque = false
+        }
+        dwtBar.add(dwtCountLabel)
+        dwtBar.add(dwtClearButton)
+        dwtBar.add(dwtResumeButton)
+        panel.add(dwtBar, BorderLayout.EAST)
         return panel
+    }
+
+    // ---- DWT 数据观察点控件（后端 DWT 比较器，读/写访问即停） ----
+    private val dwtCountLabel = JBLabel("观察点 0").apply {
+        font = JBFont.small()
+        foreground = JBColor.GRAY
+        toolTipText = "当前武装的 DWT 数据观察点数量（右键变量可添加，最多 4 个）"
+        cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
+    }
+    private val dwtClearButton = JButton("清除观察点").apply {
+        font = JBFont.small()
+        toolTipText = "清除全部 DWT 数据观察点（恢复自由运行）"
+        isVisible = false
+        addActionListener {
+            if (service.clearAllDwtWatchpoints()) {
+                service.resumeTarget()
+                service.notify("已清除全部 DWT 数据观察点，目标机恢复运行", com.intellij.notification.NotificationType.INFORMATION)
+            }
+            updateDwtControls()
+        }
+    }
+    private val dwtResumeButton = JButton("继续运行").apply {
+        font = JBFont.small()
+        toolTipText = "恢复目标机运行（观察点命中后）"
+        isVisible = false
+        addActionListener { service.resumeTarget() }
+    }
+
+    private fun updateDwtControls() {
+        val n = service.dwtWatchpoints.size
+        dwtCountLabel.text = "观察点 $n"
+        dwtCountLabel.foreground = if (n > 0) JBColor.ORANGE else JBColor.GRAY
+        dwtClearButton.isVisible = n > 0
+        dwtResumeButton.isVisible = n > 0 && service.engineState == "halted"
     }
 
     private fun setupTreeInteraction() {
@@ -908,6 +949,7 @@ class LiveWatchPanel(private val project: Project) :
     }
 
     private fun updateStatusLabel(state: String) {
+        updateDwtControls()
         val elfName = service.elfPath?.let { File(it).name } ?: "ELF 未加载"
         val elfInfo = if (service.elfLoaded) "$elfName (${service.elfVariableCount()} 变量)" else elfName
         val actualRateText = if (service.actualWatchRateHz > 0.0 && state == "running") {
@@ -1392,6 +1434,42 @@ class LiveWatchPanel(private val project: Project) :
                 }
             })
             menu.addSeparator()
+        }
+
+        // 1.5 DWT 数据观察点（叶子标量、地址有效；命中即停机并通知）
+        if (!treeNode.isComposite && physicalAddr >= 0x1000L) {
+            val armed = physicalAddr in service.dwtWatchpoints
+            if (armed) {
+                menu.add(JMenuItem("清除此数据观察点").apply {
+                    icon = AllIcons.Actions.GC
+                    addActionListener {
+                        val rest = service.dwtWatchpoints.filter { it != physicalAddr }
+                        if (service.setDwtWatchpoints(rest)) {
+                            service.notify("已清除「${treeNode.data.fullPath}」的 DWT 数据观察点", com.intellij.notification.NotificationType.INFORMATION)
+                        }
+                        updateDwtControls()
+                    }
+                })
+            } else {
+                menu.add(JMenuItem("添加数据观察点（DWT，读写访问即停）").apply {
+                    icon = AllIcons.General.Locate
+                    if (service.dwtWatchpoints.size >= 4) {
+                        isEnabled = false
+                        toolTipText = "DWT 比较器最多 4 个，请先清除部分观察点"
+                    }
+                    addActionListener {
+                        if (service.armDwtWatchpoint(physicalAddr, treeNode.data.fullPath)) {
+                            service.notify(
+                                "已武装 DWT 数据观察点「${treeNode.data.fullPath}」@ 0x%08X（读写访问即停机）".format(Locale.ROOT, physicalAddr),
+                                com.intellij.notification.NotificationType.INFORMATION,
+                            )
+                        } else {
+                            service.notify("DWT 观察点武装失败（引擎未连接或超出 4 个）", com.intellij.notification.NotificationType.WARNING)
+                        }
+                        updateDwtControls()
+                    }
+                })
+            }
         }
 
         // 2. 修改值（写内存）

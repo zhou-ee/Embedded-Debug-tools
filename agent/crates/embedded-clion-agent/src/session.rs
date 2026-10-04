@@ -52,6 +52,8 @@ pub struct Session {
     scope_freq: Mutex<Option<f64>>,
     watch_targets: Mutex<Option<Vec<MemTarget>>>,
     scope_targets: Mutex<Option<Vec<ScopeTarget>>>,
+    /// 用户武装的 DWT 数据观察点（跨引擎重启持久，engine_connect 重发）
+    watchpoints: Mutex<Vec<u64>>,
     /// 收尾超时未能退出的旧泵线程句柄：engine_connect 拉起新引擎前再等，
     /// 此前超时即 detach 后照常 spawn，新旧引擎并存抢占同一 USB probe，
     /// 且旧引擎"清 DWT/断点并 resume"的收尾被整段丢弃
@@ -73,6 +75,7 @@ impl Session {
             scope_freq: Mutex::new(None),
             watch_targets: Mutex::new(None),
             scope_targets: Mutex::new(None),
+            watchpoints: Mutex::new(Vec::new()),
             zombie_pumps: Mutex::new(Vec::new()),
         }
     }
@@ -108,6 +111,10 @@ impl Session {
         }
         if let Some(targets) = self.scope_targets.lock().clone() {
             let _ = cmd_tx.send(Command::UpdateScopeTargets(targets));
+        }
+        let wps = self.watchpoints.lock().clone();
+        if !wps.is_empty() {
+            let _ = cmd_tx.send(Command::SetWatchpoints(wps));
         }
         let _ = cmd_tx.send(Command::Connect(params));
         Ok(())
@@ -298,6 +305,44 @@ impl Session {
                 }
                 *self.scope_targets.lock() = Some(targets.clone());
                 let _ = self.send_cmd(Command::UpdateScopeTargets(targets));
+                self.send(response_ok(id, Value::Null));
+            }
+            "set_watchpoints" => {
+                let addrs: Vec<u64> = serde_json::from_value(
+                    p.get("addrs").cloned().unwrap_or(Value::Array(vec![])),
+                )
+                .map_err(|e| format!("addrs 解析失败: {e}"))?;
+                if addrs.len() > 4 {
+                    return Err("数据观察点最多 4 个（DWT 比较器数量限制）".into());
+                }
+                for a in &addrs {
+                    validate_mem_range(*a, 4)?;
+                }
+                *self.watchpoints.lock() = addrs.clone();
+                let _ = self.send_cmd(Command::SetWatchpoints(addrs));
+                self.send(response_ok(id, Value::Null));
+            }
+            "read_watchpoints" => {
+                let cmd_tx = self
+                    .cmd_slot
+                    .lock()
+                    .clone()
+                    .ok_or("引擎未启动，先调用 connect")?;
+                let (reply_tx, reply_rx) = bounded(1);
+                let _ = cmd_tx.send(Command::ReadWatchpoints { reply: reply_tx });
+                match reply_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                    Ok(v) => {
+                        self.send(response_ok(id, serde_json::to_value(v).unwrap_or(Value::Null)))
+                    }
+                    Err(_) => return Err("read_watchpoints 超时".to_string()),
+                }
+            }
+            "resume" => {
+                let _ = self.send_cmd(Command::Resume);
+                self.send(response_ok(id, Value::Null));
+            }
+            "halt" => {
+                let _ = self.send_cmd(Command::Halt);
                 self.send(response_ok(id, Value::Null));
             }
             "set_scope_freq" => {

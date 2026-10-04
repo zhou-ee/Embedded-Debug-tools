@@ -338,6 +338,56 @@ class AgentService(private val project: Project) : Disposable {
     private val scopeTransportLostCounter = AtomicLong(0)
     /** 下一批 scopeData 期望的 seq0（-1 = 未知/待重同步） */
     @Volatile private var lastScopeSeqNext = -1L
+
+    /** DWT 数据观察点：用户武装的地址集 + 地址→变量名（命中通知友好显示） */
+    val dwtWatchpoints = java.util.concurrent.CopyOnWriteArraySet<Long>()
+    private val dwtLabels = java.util.concurrent.ConcurrentHashMap<Long, String>()
+
+    /** 武装/更新 DWT 数据观察点（全量覆盖，最多 4 个；引擎跨重连自动重编程） */
+    fun setDwtWatchpoints(addrs: List<Long>): Boolean {
+        val client = clientRef.get() ?: return false
+        val arr = JsonArray(); addrs.forEach { arr.add(it) }
+        val resp = runCatching {
+            client.requestSync("set_watchpoints", JsonObject().apply { add("addrs", arr) }, 4000)
+        }.getOrNull() ?: return false
+        val ok = resp.get("ok")?.asBoolean ?: false
+        if (ok) {
+            dwtWatchpoints.clear(); dwtWatchpoints.addAll(addrs)
+            dwtLabels.keys.retainAll { it in dwtWatchpoints }
+        }
+        return ok
+    }
+
+    /** 读回硬件实际武装的观察点地址（UI 与硬件对齐）。 */
+    fun readDwtWatchpoints(): List<Long> {
+        val client = clientRef.get() ?: return emptyList()
+        val resp = runCatching {
+            client.requestSync("read_watchpoints", timeoutMs = 3000)
+        }.getOrNull() ?: return emptyList()
+        val arr = resp.get("result")?.asJsonArray ?: return emptyList()
+        return arr.map { it.asLong }
+    }
+
+    /** 添加一个 DWT 观察点（地址 + 显示名）；返回是否成功。 */
+    fun armDwtWatchpoint(addr: Long, label: String): Boolean {
+        if (addr in dwtWatchpoints) return true
+        if (dwtWatchpoints.size >= 4) return false
+        val ok = setDwtWatchpoints(dwtWatchpoints.toList() + addr)
+        if (ok) dwtLabels[addr] = label
+        return ok
+    }
+
+    /** 清除全部 DWT 观察点。 */
+    fun clearAllDwtWatchpoints(): Boolean = setDwtWatchpoints(emptyList()).also {
+        if (it) dwtLabels.clear()
+    }
+
+    /** 继续运行（观察点命中/手动暂停后恢复目标机）。 */
+    fun resumeTarget(): Boolean {
+        val client = clientRef.get() ?: return false
+        val resp = runCatching { client.requestSync("resume", timeoutMs = 3000) }.getOrNull()
+        return resp?.get("ok")?.asBoolean ?: false
+    }
     private val scopeResolveLock = Any()
 
     @Volatile var isScopePaused: Boolean = false
@@ -1784,6 +1834,17 @@ class AgentService(private val project: Project) : Disposable {
                 // 真正的致命断开由 Rust 引擎发送 Event::Disconnected / Event::State("disconnected") 统一驱动。
             }
             is EngineEvent.Log -> {
+                if (ev.message.startsWith("数据观察点命中")) {
+                    // 命中通知：地址 → 变量名友好显示
+                    val addr = Regex("0x([0-9a-fA-F]+)").find(ev.message)
+                        ?.groupValues?.get(1)?.toLongOrNull(16)
+                    val label = addr?.let { dwtLabels[it] }
+                    notify(
+                        if (label != null) "DWT 观察点命中「$label」@ 0x${addr?.toString(16)}，目标机已暂停"
+                        else ev.message,
+                        com.intellij.notification.NotificationType.WARNING,
+                    )
+                }
                 logLine("[引擎] ${ev.message}")
                 val isOpenOcdDebugExited = isOpenOcdDebugExited()
                 if (isOpenOcdDebugExited || !desiredRunning.get()) {
