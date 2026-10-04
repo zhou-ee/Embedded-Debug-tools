@@ -307,6 +307,19 @@ impl Session {
                 let _ = self.send_cmd(Command::UpdateScopeTargets(targets));
                 self.send(response_ok(id, Value::Null));
             }
+            "set_scope_source" => {
+                let kind = p
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .ok_or("缺少 kind（swd / rtt）")?;
+                let k = match kind {
+                    "swd" => 0u8,
+                    "rtt" => 1u8,
+                    other => return Err(format!("未知数据源: {other}（swd / rtt）")),
+                };
+                let _ = self.send_cmd(Command::SetScopeSource { kind: k });
+                self.send(response_ok(id, Value::Null));
+            }
             "set_watchpoints" => {
                 let addrs: Vec<u64> = serde_json::from_value(
                     p.get("addrs").cloned().unwrap_or(Value::Array(vec![])),

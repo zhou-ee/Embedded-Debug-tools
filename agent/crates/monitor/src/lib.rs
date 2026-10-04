@@ -4,6 +4,7 @@
 pub mod bandwidth;
 pub mod conditions;
 pub mod dwt;
+pub mod edt_source;
 pub mod thumb;
 
 use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
@@ -75,6 +76,8 @@ pub enum Command {
     Reset,
     /// 设置数据观察点（DWT 比较器，读/写访问时停机；最多 4 个）
     SetWatchpoints(Vec<u64>),
+    /// 切换示波数据源：0 = SWD 轮询，1 = EDT Scope Stream 推送（RTT/串口）
+    SetScopeSource { kind: u8 },
     /// 读回**硬件里实际武装着**的观察点地址（DWT_COMPn + FUNCTIONn 真值）。
     /// 用于让 UI 状态与硬件对齐 —— UI 自己记的列表可能与硬件脱节
     /// （下发失败、外部改寄存器、会话重建），只看本地状态会出现"取消了却还在停"
@@ -297,6 +300,12 @@ struct Engine {
     scope_buffer: Vec<ScopeSample>,
     /// 已发出样本的连续序号计数器（下一 push 用 seq）——传输丢帧检测用
     scope_seq: u64,
+    /// 示波数据源：0 = SWD 轮询（默认），1 = EDT Scope Stream（RTT/串口推送）
+    scope_source_kind: u8,
+    rtt_poller: Option<edt_source::RttPoller>,
+    /// CONFIG 帧声明的标称采样率（默认 1kHz），用于 RTT 批内时间戳铺排
+    rtt_rate_hz: f64,
+    rtt_scan_fail_streak: u32,
     next_scope_flush: Instant,
     /// 示波读块缓存（targets/freq 变化时重建，避免每次采样重算合并）
     scope_blocks: Vec<bandwidth::MemBlock>,
@@ -372,6 +381,10 @@ impl Engine {
             next_reconnect: now,
             scope_buffer: Vec::new(),
             scope_seq: 0,
+            scope_source_kind: 0,
+            rtt_poller: None,
+            rtt_rate_hz: 1000.0,
+            rtt_scan_fail_streak: 0,
             next_scope_flush: now,
             scope_blocks: Vec::new(),
             scope_keys: Vec::new(),
@@ -719,6 +732,12 @@ impl Engine {
             Command::SetBreakpoints(bps) => {
                 self.breakpoints = bps;
                 self.apply_breakpoints();
+            }
+            Command::SetScopeSource { kind } => {
+                self.scope_source_kind = kind;
+                self.rtt_poller = None;
+                self.rtt_scan_fail_streak = 0;
+                self.next_scope = Instant::now();
             }
             Command::SetWatchpoints(addrs) => {
                 self.program_watchpoints(&addrs);
@@ -1647,8 +1666,140 @@ impl Engine {
         let _ = &pump.submitted; // submitted/backpressure/skipped 由 scope_perf 直接读原子计数
     }
 
+    /// EDT Scope Stream 推送源采样：轮询 RTT 控制块 → 解帧 → SCOPE 帧
+    /// 按通道顺序映射到 scope_targets，转为与 SWD 路径相同的 ScopeSample 流。
+    /// 时间戳 = 到达时刻（批内按 1/rate 铺排）；帧级丢失体现在时间线空档上。
+    fn sample_scope_edt(&mut self) {
+        if self.scope_targets.is_empty() {
+            return;
+        }
+        if self.rtt_poller.is_none() {
+            // 扫描 RAM 定位控制块（G431: 0x20000000-0x20007FFF 32KB），
+            // 失败按指数退避重试，成功后清 streak
+            let result = match self.backend.as_mut() {
+                None => {
+                    self.rtt_scan_fail_streak += 1;
+                    return;
+                }
+                Some(b) => {
+                    match edt_source::find_control_block(b.as_mut(), 0x2000_0000, 0x8000) {
+                        Some(a) => edt_source::RttPoller::attach(b.as_mut(), a).map(Some),
+                        None => Ok(None),
+                    }
+                }
+            };
+            match result {
+                Ok(Some(p)) => {
+                    self.emit(Event::Log {
+                        message: format!(
+                            "EDT Scope Stream：RTT 控制块已定位 @0x{:08x}（通道 {}）",
+                            p.cb_addr, p.channel_name
+                        ),
+                    });
+                    self.rtt_poller = Some(p);
+                    self.rtt_scan_fail_streak = 0;
+                }
+                ok_failed => {
+                    let e = match &ok_failed {
+                        Err(e) => e.clone(),
+                        _ => "签名未找到".to_string(),
+                    };
+                    self.rtt_scan_fail_streak += 1;
+                    if self.rtt_scan_fail_streak == 3 {
+                        self.emit(Event::Log {
+                            message: format!("EDT Scope Stream：RTT 控制块定位失败——{e}（持续重试）"),
+                        });
+                    }
+                    self.next_scope = Instant::now()
+                        + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
+                    return;
+                }
+            }
+        }
+        let frames = {
+            let backend = match self.backend.as_mut() {
+                Some(b) => b,
+                None => return,
+            };
+            let poller = match self.rtt_poller.as_mut() {
+                Some(p) => p,
+                None => return,
+            };
+            match poller.poll(backend.as_mut()) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.rtt_poller = None; // 下轮重新定位/重建
+                    if self.rtt_scan_fail_streak == 0 {
+                        self.emit(Event::Log {
+                            message: format!("EDT Scope Stream 轮询失败，将重建：{e}"),
+                        });
+                    }
+                    self.rtt_scan_fail_streak += 1;
+                    return;
+                }
+            }
+        };
+        let targets: Vec<(u64, usize)> = self
+            .scope_targets
+            .iter()
+            .map(|t| (t.addr, t.size as usize))
+            .collect();
+        let now_epoch = self.epoch.elapsed().as_secs_f64();
+        let frame_dt = 1.0 / self.rtt_rate_hz.max(1.0);
+        let n_frames = frames.len() as f64;
+        let mut pending_samples: Vec<ScopeSample> = Vec::new();
+        for (fi, f) in frames.iter().enumerate() {
+            match f.kind {
+                edt_source::TYPE_CONFIG => {
+                    if f.payload.len() >= 5 {
+                        let m = f.payload[0] as usize;
+                        let hz = u32::from_le_bytes([
+                            f.payload[1], f.payload[2], f.payload[3], f.payload[4],
+                        ]) as f64;
+                        if hz > 0.0 {
+                            self.rtt_rate_hz = hz;
+                        }
+                        self.emit(Event::Log {
+                            message: format!("EDT Scope Stream：CONFIG 通道数={m} 采样率={hz}Hz"),
+                        });
+                    }
+                }
+                edt_source::TYPE_SCOPE => {
+                    let m = f.payload.len() / 4;
+                    if m == 0 {
+                        continue;
+                    }
+                    // 批内时间戳：最后一帧 = 到达时刻，向前按 1/rate 铺排
+                    let t = now_epoch - (n_frames - 1.0 - fi as f64) * frame_dt;
+                    let mut values = HashMap::with_capacity(targets.len());
+                    for (ci, (a, sz)) in targets.iter().enumerate() {
+                        if *sz != 4 || ci * 4 + 4 > f.payload.len() {
+                            values.insert(format!("0x{a:08x}"), Vec::new());
+                            continue;
+                        }
+                        values.insert(
+                            format!("0x{a:08x}"),
+                            f.payload[ci * 4..ci * 4 + 4].to_vec(),
+                        );
+                    }
+                    self.scope_seq += 1;
+                    pending_samples.push(ScopeSample { t, values });
+                }
+                _ => {}
+            }
+        }
+        self.scope_buffer.extend(pending_samples);
+        // 推送源按循环节奏连续轮询（引擎其他阶段天然限速 ~1-2ms/轮）
+        self.next_scope = Instant::now();
+    }
+
     fn sample_scope(&mut self) {
         if self.scope_targets.is_empty() {
+            return;
+        }
+        // ===== EDT Scope Stream 推送源（RTT/串口解帧）=====
+        if self.scope_source_kind == 1 {
+            self.sample_scope_edt();
             return;
         }
         // ===== 连续流式路径（probe-rs + CMSIS-DAP v2）=====
