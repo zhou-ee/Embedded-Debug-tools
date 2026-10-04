@@ -19,13 +19,21 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample>() {
 
-    private val chunks = CopyOnWriteArrayList<Array<ScopeSample>>()
+    /** 冻结块：不可变样本数组 + 块内时间戳极值（乱序防御语义与全扫严格一致：
+     *  全局 min/max = 各块 min/max 与尾块运行极值的合并）。 */
+    private class FrozenChunk(val samples: Array<ScopeSample>, val minNanos: Long, val maxNanos: Long)
+
+    private val chunks = CopyOnWriteArrayList<FrozenChunk>()
 
     @Volatile
     private var tail: Array<ScopeSample?> = arrayOfNulls(chunkSize)
 
     @Volatile
     private var tailCount = 0
+
+    /** 尾块运行极值（append 时增量维护） */
+    @Volatile private var tailMinNanos = Long.MAX_VALUE
+    @Volatile private var tailMaxNanos = Long.MIN_VALUE
 
     private val appended = AtomicLong(0)
 
@@ -49,12 +57,23 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
         val c = tailCount
         t[c] = sample
         tailCount = c + 1
+        if (sample.timestampNanos < tailMinNanos) tailMinNanos = sample.timestampNanos
+        if (sample.timestampNanos > tailMaxNanos) tailMaxNanos = sample.timestampNanos
         appended.incrementAndGet()
         if (c + 1 >= chunkSize) {
             @Suppress("UNCHECKED_CAST")
-            chunks.add(t as Array<ScopeSample>)
+            val frozen = t as Array<ScopeSample>
+            var lo = Long.MAX_VALUE
+            var hi = Long.MIN_VALUE
+            for (s in frozen) {
+                if (s.timestampNanos < lo) lo = s.timestampNanos
+                if (s.timestampNanos > hi) hi = s.timestampNanos
+            }
+            chunks.add(FrozenChunk(frozen, lo, hi))
             tail = arrayOfNulls(chunkSize)
             tailCount = 0
+            tailMinNanos = Long.MAX_VALUE
+            tailMaxNanos = Long.MIN_VALUE
         }
         return trimTo(capacity)
     }
@@ -72,8 +91,7 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
     fun lastSample(): ScopeSample? {
         val c = tailCount
         if (c > 0) return tail[c - 1]
-        val last = chunks.lastOrNull() ?: return null
-        return last.lastOrNull()
+        return chunks.lastOrNull()?.samples?.lastOrNull()
     }
 
     /** 末有效值（跳过 NaN），O(尾块长度)——表格快速查询。 */
@@ -86,9 +104,9 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
             i--
         }
         for (chunk in chunks.asReversed()) {
-            i = chunk.size - 1
+            i = chunk.samples.size - 1
             while (i >= 0) {
-                val v = chunk[i]
+                val v = chunk.samples[i]
                 if (!v.value.isNaN()) return v.value
                 i--
             }
@@ -98,6 +116,17 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
 
     override val size: Int
         get() = chunks.size * chunkSize + tailCount
+
+    /** 全序列时间戳极值（O(块数)）：乱序数据下与逐点全扫严格一致。 */
+    fun nanosRange(): Pair<Long, Long>? {
+        var lo = tailMinNanos
+        var hi = tailMaxNanos
+        for (chunk in chunks) {
+            if (chunk.minNanos < lo) lo = chunk.minNanos
+            if (chunk.maxNanos > hi) hi = chunk.maxNanos
+        }
+        return if (lo == Long.MAX_VALUE || hi == Long.MIN_VALUE) null else lo to hi
+    }
 
     override fun get(index: Int): ScopeSample {
         val sz = size
@@ -110,12 +139,12 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
         val c = i / chunkSize
         val off = i % chunkSize
         val cs = chunks
-        if (c < cs.size) return cs[c][off]
+        if (c < cs.size) return cs[c].samples[off]
         // 落在尾块：并发增长/旋转下的空槽回退（钳到当前最后有效样本）
         val t = tail
         val tc = tailCount
         (if (off < tc) t[off] else if (tc > 0) t[tc - 1] else null)?.let { return it }
-        cs.lastOrNull()?.lastOrNull()?.let { return it }
+        cs.lastOrNull()?.samples?.lastOrNull()?.let { return it }
         throw IndexOutOfBoundsException("index=$index size=$sz")
     }
 }

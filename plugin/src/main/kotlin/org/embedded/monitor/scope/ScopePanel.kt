@@ -248,8 +248,14 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     }
 
     private fun buildControls(): JBPanel<JBPanel<*>> {
+        // 两行布局：第一行主操作/状态，第二行显示策略与时间轴（一行摆不下）
+        val root = JBPanel<JBPanel<*>>(java.awt.BorderLayout())
         val bar = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.LEFT, JBUI.scale(2), JBUI.scale(2)))
-        bar.border = BorderFactory.createEmptyBorder(1, 2, 2, 2)
+        bar.border = BorderFactory.createEmptyBorder(1, 2, 0, 2)
+        val bar2 = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.LEFT, JBUI.scale(2), JBUI.scale(0)))
+        bar2.border = BorderFactory.createEmptyBorder(0, 2, 2, 2)
+        root.add(bar, java.awt.BorderLayout.NORTH)
+        root.add(bar2, java.awt.BorderLayout.CENTER)
 
         val btnDim = Dimension(JBUI.scale(24), JBUI.scale(22))
 
@@ -307,14 +313,16 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar.add(actualRateLabel)
         bar.add(droppedLabel)
         bar.add(separator())
-        bar.add(JBLabel("显示").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
-        bar.add(displayModeCombo)
-        bar.add(timeAxisCombo)
-        bar.add(timeUnitCombo)
         bar.add(separator())
         bar.add(exportButton)
 
-        return bar
+        bar2.add(JBLabel("显示").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+        bar2.add(displayModeCombo)
+        bar2.add(JBLabel("时间轴").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+        bar2.add(timeAxisCombo)
+        bar2.add(timeUnitCombo)
+
+        return root
     }
 
     private fun separator(): javax.swing.JSeparator =

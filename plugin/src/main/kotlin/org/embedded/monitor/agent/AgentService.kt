@@ -2305,14 +2305,18 @@ class AgentService(private val project: Project) : Disposable {
 
     @Volatile var mcuTimeConfig: McuTimeConfig? = null
 
-    fun scopeSnapshot(): Map<Long, List<ScopeSample>> = synchronized(bufLock) {
+    fun scopeSnapshot(): Map<Long, List<ScopeSample>> {
         // 零拷贝：SampleSeries 追加安全（分块不可变 + volatile 尾），消费端
         // List API 直接共享实例——快照不再产生大克隆（GC churn 治本）。
-        // MCU 时间轴变换仍按需物化新列表（opt-in 路径）。
-        val copy = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
-        for ((k, v) in scopeSeries) copy[k] = v
+        val copy = synchronized(bufLock) {
+            val m = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
+            for ((k, v) in scopeSeries) m[k] = v
+            m
+        }
+        // MCU 时间轴变换在锁外执行（遍历 live SampleSeries 追加安全），
+        // 避免每秒 20 次 × 最多 15 万点的变换阻塞采集线程的 bufLock
         applyMcuTimeAxis(copy)
-        copy
+        return copy
     }
 
     /** 下位机时间轴变换：把各通道时间戳重写为 tick 通道值 × unitNanos。

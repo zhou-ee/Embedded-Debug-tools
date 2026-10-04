@@ -489,14 +489,23 @@ class ScopeWaveformPanel : JPanel() {
     private var cachedEarliestNanos: Long = Long.MAX_VALUE
 
     private fun recomputeTimeExtremes() {
-        // 逐点全扫（而非取首尾）是刻意为之：面板需容忍乱序时间戳数据
-        // （见 testTimestampDisorderLatestTimeResilience），不能假设严格单调
+        // 乱序防御语义不变：全局 min/max 与逐点全扫严格一致。
+        // 生产序列（SampleSeries）携带分块极值，O(块数) 合并；外部构造的
+        // List（如测试注入乱序数据）走逐点全扫回退。
         var latest = Long.MIN_VALUE
         var earliest = Long.MAX_VALUE
         for (series in data.values) {
-            for (s in series) {
-                if (s.timestampNanos > latest) latest = s.timestampNanos
-                if (s.timestampNanos < earliest) earliest = s.timestampNanos
+            if (series is SampleSeries) {
+                val r = series.nanosRange()
+                if (r != null) {
+                    if (r.first < earliest) earliest = r.first
+                    if (r.second > latest) latest = r.second
+                }
+            } else {
+                for (s in series) {
+                    if (s.timestampNanos > latest) latest = s.timestampNanos
+                    if (s.timestampNanos < earliest) earliest = s.timestampNanos
+                }
             }
         }
         cachedLatestNanos = latest
