@@ -513,8 +513,18 @@ class LiveWatchPanel(private val project: Project) :
     private val dwtCountLabel = JBLabel("观察点 0").apply {
         font = JBFont.small()
         foreground = JBColor.GRAY
-        toolTipText = "当前武装的 DWT 数据观察点数量（右键变量可添加，最多 4 个）"
+        toolTipText = "当前武装的 DWT 数据观察点数量（右键变量可添加，最多 4 个）；点击 = 全部清除并恢复运行"
         cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
+        addMouseListener(object : java.awt.event.MouseAdapter() {
+            override fun mouseClicked(e: java.awt.event.MouseEvent) {
+                if (service.dwtWatchpoints.isEmpty()) return
+                if (service.clearAllDwtWatchpoints()) {
+                    service.resumeTarget()
+                    service.notify("已清除全部 DWT 数据观察点，目标机恢复运行", com.intellij.notification.NotificationType.INFORMATION)
+                }
+                updateDwtControls()
+            }
+        })
     }
     private val dwtClearButton = JButton("清除观察点").apply {
         font = JBFont.small()

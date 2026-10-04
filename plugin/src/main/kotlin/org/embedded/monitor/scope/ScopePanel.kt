@@ -250,9 +250,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private fun buildControls(): JBPanel<JBPanel<*>> {
         // 两行布局：第一行主操作/状态，第二行显示策略与时间轴（一行摆不下）
         val root = JBPanel<JBPanel<*>>(java.awt.BorderLayout())
-        val bar = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.LEFT, JBUI.scale(2), JBUI.scale(2)))
+        val bar = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), JBUI.scale(2)))
         bar.border = BorderFactory.createEmptyBorder(1, 2, 0, 2)
-        val bar2 = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.LEFT, JBUI.scale(2), JBUI.scale(0)))
+        val bar2 = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), JBUI.scale(0)))
         bar2.border = BorderFactory.createEmptyBorder(0, 2, 2, 2)
         root.add(bar, java.awt.BorderLayout.NORTH)
         root.add(bar2, java.awt.BorderLayout.CENTER)
