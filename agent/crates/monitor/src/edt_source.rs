@@ -17,8 +17,8 @@ pub const TYPE_CONFIG: u8 = 0x02;
 pub const TYPE_LOG: u8 = 0x04;
 pub const MAX_PAYLOAD: usize = 1024;
 /// aUp[] 业务通道索引（index 0 = 官方保留 Terminal 缓冲）
-pub const UP_SCOPE_IDX: usize = 1;
-pub const UP_LOG_IDX: usize = 2;
+pub const UP_SCOPE_IDX: usize = 0;
+pub const UP_LOG_IDX: usize = 0;
 
 pub struct Frame {
     pub kind: u8,
@@ -246,8 +246,8 @@ impl RttPoller {
             scope: RttChannel::default(),
             log: RttChannel::default(),
         };
-        poller.scope.config(cb_addr, 1, backend)?;
-        poller.log.config(cb_addr, 2, backend)?;
+        poller.scope.config(cb_addr, 0, backend)?;
+        poller.log.config(cb_addr, 0, backend)?;
         Ok(poller)
     }
 
