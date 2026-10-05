@@ -16,8 +16,7 @@ pub type WatchFrames = Vec<Vec<Vec<u8>>>;
 pub mod cmsisdap_pipeline;
 pub mod flash;
 pub mod openocd;
-#[cfg(windows)]
-pub mod openocd_job;
+pub mod openocd_guardian;
 pub mod probe;
 pub mod probers_backend;
 pub mod sim;
@@ -127,6 +126,12 @@ pub trait DebugBackend: Send {
 
     /// 停止流式采样并释放端点（probe-rs 需要总线时由引擎/咽喉点调用；幂等）。
     fn scope_stream_stop(&mut self) {}
+
+    /// Configure transport compatibility while target-buffered RTT sampling is
+    /// active. Backends must restore any temporary server setting on stop.
+    fn configure_buffered_scope(&mut self, _active: bool) -> Result<(), BackendError> {
+        Ok(())
+    }
 
     /// 流式采样是否在跑。
     fn scope_stream_active(&self) -> bool {

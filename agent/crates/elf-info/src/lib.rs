@@ -3,8 +3,8 @@
 //! 提取：函数符号表（Thumb 位清除、demangle）、DWARF 行号表（双向索引）、
 //! 全局/静态变量类型树（结构体成员、数组、指针、枚举，DW_OP_addr 绝对地址）。
 
-mod types;
 mod dwarf;
+mod types;
 
 pub use types::*;
 
@@ -118,7 +118,6 @@ impl ElfIndex {
             &mut files,
             &mut file_key_cache,
         )?;
-
 
         // 补充函数声明位置
         for f in &mut functions {
@@ -297,6 +296,88 @@ impl ElfIndex {
         }
     }
 
+    /// Resolve ELF layout using live target pointers. Children below a pointer
+    /// contain offsets; only a target read can turn those into real addresses.
+    pub fn resolve_member_chain_runtime<F>(
+        &self,
+        expr: &str,
+        mut read_pointer: F,
+    ) -> Result<Option<SymbolNode>, String>
+    where
+        F: FnMut(u64) -> Result<u64, String>,
+    {
+        let dereference = expr.trim().starts_with('*');
+        let normalized = expr
+            .trim()
+            .trim_start_matches('*')
+            .replace("->", ".")
+            .replace('[', ".")
+            .replace(']', "");
+        let parts: Vec<&str> = normalized.split('.').filter(|s| !s.is_empty()).collect();
+        if parts.is_empty() || parts.len() > 64 {
+            return Ok(None);
+        }
+        let mut root = None;
+        let mut consumed = 0;
+        for take in (1..=parts.len()).rev() {
+            if let Some(node) = self
+                .variables
+                .iter()
+                .find(|v| v.name == parts[..take].join("."))
+            {
+                root = Some(node);
+                consumed = take;
+                break;
+            }
+        }
+        let Some(mut node) = root else {
+            return Ok(None);
+        };
+        let mut base = 0u64;
+        for part in &parts[consumed..] {
+            if node.is_pointer {
+                let Some(addr) = base.checked_add(node.address) else {
+                    return Ok(None);
+                };
+                base = read_pointer(addr)?;
+                if !(0x1000..=u64::from(u32::MAX)).contains(&base) {
+                    return Ok(None);
+                }
+            }
+            let Some(child) = find_child_member(node, part) else {
+                return Ok(None);
+            };
+            node = child;
+        }
+        let mut resolved = node.clone();
+        if dereference && node.is_pointer {
+            base = read_pointer(
+                base.checked_add(node.address)
+                    .ok_or("pointer address overflow")?,
+            )?;
+            if base < 0x1000 || node.pointee_size == 0 {
+                return Ok(None);
+            }
+            resolved.address = 0;
+            resolved.size = node.pointee_size;
+            resolved.encoding = node.pointee_encoding;
+            resolved.is_pointer = false;
+        }
+        let Some(address) = base.checked_add(resolved.address) else {
+            return Ok(None);
+        };
+        if address < 0x1000
+            || resolved.size == 0
+            || address
+                .checked_add(u64::from(resolved.size))
+                .is_none_or(|end| end > 0x1_0000_0000)
+        {
+            return Ok(None);
+        }
+        resolved.address = address;
+        Ok(Some(resolved))
+    }
+
     /// 按名称查找顶层变量或成员链（a.b.c 或 ptr->member 或 arr[0]，主机解析）。
     pub fn resolve_member_chain(&self, expr: &str) -> Option<SymbolNode> {
         let normalized = expr.replace("->", ".").replace('[', ".").replace(']', "");
@@ -355,7 +436,6 @@ fn find_child_member<'a>(node: &'a SymbolNode, name: &str) -> Option<&'a SymbolN
 
 fn flatten_leaves(node: &SymbolNode, out: &mut Vec<(u64, FlatLeaf)>) {
     if node.is_pointer || node.members.is_empty() {
-
         if node.address > 0 && node.size > 0 {
             out.push((
                 node.address,
@@ -404,7 +484,6 @@ pub fn normalize_path(p: &str) -> String {
     lexical_resolve(p).to_lowercase()
 }
 
-
 pub fn demangle(name: &str) -> String {
     if name.starts_with("_Z") {
         if let Ok(sym) = cpp_demangle::Symbol::new(name) {
@@ -430,10 +509,7 @@ mod path_tests {
             normalize_path("E:/proj/cmake/stm32cubemx/../../Drivers/x.h"),
             r"e:\proj\drivers\x.h"
         );
-        assert_eq!(
-            normalize_path(r"D:\A B\src\.\main.c"),
-            r"d:\a b\src\main.c"
-        );
+        assert_eq!(normalize_path(r"D:\A B\src\.\main.c"), r"d:\a b\src\main.c");
         assert_eq!(normalize_path("Core/Src/main.c"), r"core\src\main.c");
     }
 
@@ -554,9 +630,7 @@ mod path_tests {
                     pointee_type: String::new(),
                     pointee_encoding: ValueEncoding::Unsigned,
                     enum_values: vec![],
-                    members: vec![
-                        make_leaf("flag", "uint32_t", 0x2000_0014, 4),
-                    ],
+                    members: vec![make_leaf("flag", "uint32_t", 0x2000_0014, 4)],
                     decl_file: None,
                     decl_line: None,
                 },
@@ -576,9 +650,7 @@ mod path_tests {
             pointee_type: "wl_chassis_t".to_string(),
             pointee_encoding: ValueEncoding::Composite,
             enum_values: vec![],
-            members: vec![
-                make_leaf("_head", "uint8_t", 0x0000_0010, 1),
-            ],
+            members: vec![make_leaf("_head", "uint8_t", 0x0000_0010, 1)],
             decl_file: None,
             decl_line: None,
         };
@@ -595,32 +667,71 @@ mod path_tests {
         };
 
         // 1. 基本字段解析
-        let run_ms = index.resolve_member_chain("g_motor.run_ms").expect("find run_ms");
+        let run_ms = index
+            .resolve_member_chain("g_motor.run_ms")
+            .expect("find run_ms");
         assert_eq!(run_ms.address, 0x2000_0000);
         assert_eq!(run_ms.type_name, "uint32_t");
 
         // 2. 嵌套结构体字段解析
-        let pos_x = index.resolve_member_chain("g_motor.position.x").expect("find position.x");
+        let pos_x = index
+            .resolve_member_chain("g_motor.position.x")
+            .expect("find position.x");
         assert_eq!(pos_x.address, 0x2000_0004);
         assert_eq!(pos_x.type_name, "float");
 
         // 3. 数组索引解析：raw[0] 与 raw[1]
-        let raw_0 = index.resolve_member_chain("g_motor.raw[0]").expect("find raw[0]");
+        let raw_0 = index
+            .resolve_member_chain("g_motor.raw[0]")
+            .expect("find raw[0]");
         assert_eq!(raw_0.address, 0x2000_000c);
         assert_eq!(raw_0.type_name, "int16_t");
 
-        let raw_1 = index.resolve_member_chain("g_motor.raw[1]").expect("find raw[1]");
+        let raw_1 = index
+            .resolve_member_chain("g_motor.raw[1]")
+            .expect("find raw[1]");
         assert_eq!(raw_1.address, 0x2000_000e);
 
         // 4. 匿名 union 穿透
-        let flag = index.resolve_member_chain("g_motor.flag").expect("find flag through anon");
+        let flag = index
+            .resolve_member_chain("g_motor.flag")
+            .expect("find flag through anon");
         assert_eq!(flag.address, 0x2000_0014);
 
         // 5. 指针解引用与箭头操作符
-        let head_arrow = index.resolve_member_chain("wl_chassis_ptr->_head").expect("find ptr->_head");
+        let head_arrow = index
+            .resolve_member_chain("wl_chassis_ptr->_head")
+            .expect("find ptr->_head");
         assert_eq!(head_arrow.address, 0x0000_0010);
-        let head_dot = index.resolve_member_chain("wl_chassis_ptr._head").expect("find ptr._head");
+        let head_dot = index
+            .resolve_member_chain("wl_chassis_ptr._head")
+            .expect("find ptr._head");
         assert_eq!(head_dot.address, 0x0000_0010);
+        let live = index
+            .resolve_member_chain_runtime("wl_chassis_ptr->_head", |addr| {
+                assert_eq!(addr, 0x20001000);
+                Ok(0x20003000)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(live.address, 0x20003010);
+        assert!(index
+            .resolve_member_chain_runtime("wl_chassis_ptr->_head", |_| Ok(0))
+            .unwrap()
+            .is_none());
+        assert!(index
+            .resolve_member_chain_runtime(
+                "wl_chassis_ptr->_head",
+                |_| Err("USB read failed".into())
+            )
+            .is_err());
+        let scalar = index
+            .resolve_member_chain_runtime("g_motor.raw[1]", |_| {
+                panic!("non-pointer needs no target read")
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(scalar.address, 0x2000000e);
     }
 
     #[test]
@@ -636,7 +747,10 @@ mod path_tests {
         if let (Some(n0), Some(n1)) = (d0, d1) {
             assert_eq!(n0.address, 104);
             assert_eq!(n1.address, 124);
-            assert_ne!(n0.address, n1.address, "Array elements vx must have different offsets/addresses!");
+            assert_ne!(
+                n0.address, n1.address,
+                "Array elements vx must have different offsets/addresses!"
+            );
         } else {
             panic!("Could not resolve g_chassis_ptr._ctx.data[0].vx or [1].vx");
         }
@@ -645,7 +759,10 @@ mod path_tests {
         let a0 = index.resolve_member_chain("g_ctx_alias.data[0].vx");
         let a1 = index.resolve_member_chain("g_ctx_alias.data[1].vx");
         if let (Some(n0), Some(n1)) = (a0, a1) {
-            assert_ne!(n0.address, n1.address, "Global array elements vx must have different physical addresses!");
+            assert_ne!(
+                n0.address, n1.address,
+                "Global array elements vx must have different physical addresses!"
+            );
             assert_eq!(n1.address - n0.address, 20); // 每个 wl_chassis_data_ctx_t 大小为 20 字节
         } else {
             panic!("Could not resolve g_ctx_alias.data[0].vx or [1].vx");

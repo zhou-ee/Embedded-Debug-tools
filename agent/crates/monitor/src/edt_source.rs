@@ -2,24 +2,108 @@
 //!
 //! RTT 多通道主机轮询器 + 帧解码状态机。经现有 `DebugBackend` 批量读目标
 //! RAM——openocd attach 与 probe-rs 直连双后端通用。
-//! 通道布局（固件 edt_rtt.c）：Up[1]=EDT_SCOPE（示波帧）、Up[2]=EDT_LOG
-//! （日志文本帧）、Down[1]=EDT_CMD（保留）；Up[0] 为官方保留 Terminal 缓冲
-//! （ConfigUpBuffer 对 index 0 刻意不改名/不换缓冲，业务从 index 1 起）。
-//! 解出的 SCOPE 帧按通道顺序映射 scope_targets → 与 SWD 路径相同的
-//! ScopeSample 流；LOG 帧 → Event::Log 直通前端。前端零改动。
+//! 优先使用 EDT_SCOPE / EDT_LOG 命名通道，兼容 buffer 0 的混合帧流。
+//! 同一个物理通道只有一个读指针和解码器，不能由 scope/log 分别消费。
+//! CONFIG 声明通道的目标变量地址，SCOPE 按地址匹配 scope_targets；
+//! 界面增删或重排不会改变通道含义。LOG 帧 → Event::Log 直通前端。
 
 use debug_core::DebugBackend;
+use std::time::{Duration, Instant};
 
 pub const SYNC0: u8 = 0xA5;
 pub const SYNC1: u8 = 0x5A;
 pub const TYPE_SCOPE: u8 = 0x01;
 pub const TYPE_CONFIG: u8 = 0x02;
 pub const TYPE_LOG: u8 = 0x04;
+pub const TYPE_SCOPE_INDEXED: u8 = 0x05;
+pub const TYPE_SCOPE_RAW: u8 = 0x06;
+pub const TYPE_SELECT: u8 = 0x10;
+pub const TYPE_CONTROL_ERROR: u8 = 0x11;
 pub const MAX_PAYLOAD: usize = 1024;
-/// aUp[] 业务通道索引（index 0 = 官方保留 Terminal 缓冲）
-pub const UP_SCOPE_IDX: usize = 0;
-pub const UP_LOG_IDX: usize = 0;
 
+/// CONFIG v1 uses byte 5 = 1, byte 6 = 4, and a u32 address per f32 channel.
+/// Legacy CONFIG is decodable, but cannot safely identify selected variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamConfig {
+    pub channel_count: usize,
+    pub rate_hz: u32,
+    pub addresses: Option<Vec<u32>>,
+    pub sizes: Vec<u32>,
+    pub generation: Option<u32>,
+}
+
+impl StreamConfig {
+    pub fn parse(payload: &[u8]) -> Result<Self, &'static str> {
+        if payload.len() < 5 || payload[0] > 8 {
+            return Err("invalid channel count/header");
+        }
+        let channel_count = usize::from(payload[0]);
+        let rate_hz = u32::from_le_bytes(payload[1..5].try_into().unwrap());
+        if !(1..=1_000_000).contains(&rate_hz) {
+            return Err("invalid sample rate");
+        }
+        let mut sizes = vec![4; channel_count];
+        let mut generation = None;
+        let addresses = match payload.get(5).copied().unwrap_or(0) {
+            0 if channel_count > 0 && (payload.len() == 5 || payload.len() == 8) => None,
+            1 if payload.len() == 8 + 4 * channel_count
+                && channel_count > 0
+                && payload[6] == 4
+                && payload[7] == 0 =>
+            {
+                Some(
+                    payload[8..]
+                        .chunks_exact(4)
+                        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                        .collect(),
+                )
+            }
+            2 if payload.len() == 12 + 8 * channel_count && payload[6] == 8 && payload[7] == 0 => {
+                generation = Some(u32::from_le_bytes(payload[8..12].try_into().unwrap()));
+                sizes.clear();
+                let mut addresses = Vec::with_capacity(channel_count);
+                for entry in payload[12..].chunks_exact(8) {
+                    let addr = u32::from_le_bytes(entry[..4].try_into().unwrap());
+                    let size = u32::from_le_bytes(entry[4..].try_into().unwrap());
+                    if addr == 0
+                        || !matches!(size, 1 | 2 | 4 | 8)
+                        || addr.checked_add(size).is_none()
+                    {
+                        return Err("invalid channel address/size");
+                    }
+                    addresses.push(addr);
+                    sizes.push(size);
+                }
+                Some(addresses)
+            }
+            _ => return Err("unsupported or incomplete channel address map"),
+        };
+        Ok(Self {
+            channel_count,
+            rate_hz,
+            addresses,
+            sizes,
+            generation,
+        })
+    }
+}
+
+pub fn selection_frame(generation: u32, rate_hz: u32, targets: &[(u32, u32)]) -> Vec<u8> {
+    let mut payload = vec![1, targets.len() as u8, 0, 0];
+    payload.extend(generation.to_le_bytes());
+    payload.extend(rate_hz.to_le_bytes());
+    for (addr, size) in targets {
+        payload.extend(addr.to_le_bytes());
+        payload.extend(size.to_le_bytes());
+    }
+    let mut frame = vec![SYNC0, SYNC1, TYPE_SELECT, generation as u8];
+    frame.extend((payload.len() as u16).to_le_bytes());
+    frame.extend(payload);
+    frame.extend(crc16_ccitt(&frame[2..]).to_le_bytes());
+    frame
+}
+
+#[derive(Debug)]
 pub struct Frame {
     pub kind: u8,
     pub seq: u8,
@@ -31,7 +115,11 @@ fn crc16_ccitt(data: &[u8]) -> u16 {
     for &b in data {
         c ^= (b as u16) << 8;
         for _ in 0..8 {
-            c = if c & 0x8000 != 0 { (c << 1) ^ 0x1021 } else { c << 1 };
+            c = if c & 0x8000 != 0 {
+                (c << 1) ^ 0x1021
+            } else {
+                c << 1
+            };
         }
     }
     c
@@ -46,7 +134,10 @@ pub struct FrameDecoder {
 
 impl FrameDecoder {
     pub fn new() -> Self {
-        Self { buf: Vec::new(), bad_frames: 0 }
+        Self {
+            buf: Vec::new(),
+            bad_frames: 0,
+        }
     }
 
     pub fn feed(&mut self, data: &[u8]) -> Vec<Frame> {
@@ -56,7 +147,12 @@ impl FrameDecoder {
             let sync = match find_sync(&self.buf) {
                 Some(i) => i,
                 None => {
+                    // SYNC 可能被两个 RAM/串口读取拆开；保留尾部的第一个字节。
+                    let partial = self.buf.last() == Some(&SYNC0);
                     self.buf.clear();
+                    if partial {
+                        self.buf.push(SYNC0);
+                    }
                     break;
                 }
             };
@@ -78,8 +174,7 @@ impl FrameDecoder {
             if self.buf.len() < total {
                 break; // 帧未收全
             }
-            let crc_expect =
-                u16::from_le_bytes([self.buf[6 + len], self.buf[7 + len]]);
+            let crc_expect = u16::from_le_bytes([self.buf[6 + len], self.buf[7 + len]]);
             let crc_actual = crc16_ccitt(&self.buf[2..6 + len]);
             if crc_expect != crc_actual {
                 self.bad_frames += 1;
@@ -110,24 +205,30 @@ fn find_sync(buf: &[u8]) -> Option<usize> {
 
 /// 在 RAM 中扫描 "SEGGER RTT" 签名（批量读，限制扫描预算）。
 pub fn find_control_block(backend: &mut dyn DebugBackend, base: u64, size: u64) -> Option<u64> {
-    let sig = b"SEGGER RTT";
+    let sig = b"SEGGER RTT\0\0\0\0\0\0";
     let chunk = 256usize;
     let mut addr = base;
-    let end = base + size;
+    let end = base.checked_add(size)?;
+    let mut tail = Vec::new();
     while addr < end {
         let n = chunk.min((end - addr) as usize);
         // **批量读**：一条 Tcl 命令读整块（逐字 read_u32 = 2048 次往返/轮，
         // 高频命令洪泛会触发 openocd 断连）
-        let bytes = backend.read_bytes(addr, n).ok()?;
-        if let Some(pos) = bytes.windows(10).position(|w| w == sig) {
-            return Some(addr + pos as u64);
+        let bytes = read_exact(backend, addr, n).ok()?;
+        let start = addr - tail.len() as u64;
+        tail.extend(bytes);
+        if let Some(pos) = tail.windows(sig.len()).position(|w| w == sig) {
+            return Some(start + pos as u64);
+        }
+        if tail.len() > sig.len() - 1 {
+            tail.drain(..tail.len() - (sig.len() - 1));
         }
         addr += n as u64;
     }
     None
 }
 
-/// 单个上行通道的主机侧状态（RTT 通道描述符镜像 + 解帧器）。
+/// One physical RTT up channel. Each bounded read is ACKed before the next.
 #[derive(Default)]
 pub struct RttChannel {
     pub buf_addr: u32,
@@ -136,154 +237,313 @@ pub struct RttChannel {
     pub name: String,
     pub last_seq: Option<u8>,
     pub frames_lost: u32,
+    pub read_error: Option<String>,
+    descriptor: u64,
     decoder: FrameDecoder,
 }
 
+fn read_exact(backend: &mut dyn DebugBackend, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+    let bytes = backend.read_bytes(addr, len).map_err(|e| e.to_string())?;
+    if bytes.len() != len {
+        return Err(format!(
+            "RTT short read @{addr:#x}: expected {len}, got {}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
 impl RttChannel {
-    /// 从控制块读通道描述符（aUp[idx]：name(4) buf(4) size(4) wr(4) rd(4) flags(4)）。
-    fn config(&mut self, cb: u64, idx: usize, backend: &mut dyn DebugBackend) -> Result<(), String> {
-        let base = cb + 24 + (idx as u64) * 24;
-        let desc = backend
-            .read_bytes(base, 24)
-            .map_err(|e| format!("读 RTT 通道描述符失败: {e:?}"))?;
-        let rd32 = |off: usize| -> u32 {
-            u32::from_le_bytes([
-                desc[off], desc[off + 1], desc[off + 2], desc[off + 3],
-            ])
-        };
-        self.name = if rd32(0) != 0 {
-            backend
-                .read_bytes(u64::from(rd32(0)), 24)
-                .map(|b| String::from_utf8_lossy(&b).trim_end_matches('\0').to_string())
-                .unwrap_or_default()
+    fn config(cb: u64, idx: usize, backend: &mut dyn DebugBackend) -> Result<Option<Self>, String> {
+        let base = cb
+            .checked_add(24 + idx as u64 * 24)
+            .ok_or("RTT address overflow")?;
+        let desc = read_exact(backend, base, 24)?;
+        let word = |off| u32::from_le_bytes(desc[off..off + 4].try_into().unwrap());
+        let buf_addr = word(4);
+        if buf_addr == 0 {
+            return Ok(None);
+        }
+        let size = word(8);
+        let wr = word(12);
+        let rd = word(16);
+        if !(2..=65536).contains(&size)
+            || wr >= size
+            || rd >= size
+            || buf_addr.checked_add(size).is_none()
+        {
+            return Err(format!(
+                "RTT invalid channel {idx}: buffer={buf_addr:#x} size={size} wr={wr} rd={rd}"
+            ));
+        }
+        let name = if word(0) != 0 {
+            let b = read_exact(backend, u64::from(word(0)), 24)?;
+            String::from_utf8_lossy(&b[..b.iter().position(|b| *b == 0).unwrap_or(b.len())])
+                .into_owned()
         } else {
             String::new()
         };
-        self.buf_addr = rd32(4);
-        self.buf_size = rd32(8);
-        self.rd_off = rd32(12);
-        if self.buf_addr == 0 || self.buf_size == 0 || self.buf_size > 64 * 1024 {
-            return Err(format!(
-                "RTT 上行缓冲异常 @0x{:08x}: buf=0x{:08x} size={} name={:?}",
-                cb, self.buf_addr, self.buf_size, self.name
-            ));
-        }
-        Ok(())
+        Ok(Some(Self {
+            buf_addr,
+            buf_size: size,
+            rd_off: rd,
+            name,
+            descriptor: base,
+            ..Self::default()
+        }))
     }
 
-    /// 拉取本通道新数据并解帧（对齐读 → 环形分段；每段 ≤4KB）。
-    fn poll(&mut self, backend: &mut dyn DebugBackend, wr_addr: u64) -> Result<Vec<Frame>, String> {
-        if self.buf_addr == 0 || self.buf_size == 0 {
-            return Ok(Vec::new()); // 缓冲未配置（官方 Config 未传 pBuffer）——不读
+    fn poll(&mut self, backend: &mut dyn DebugBackend) -> Result<Vec<Frame>, String> {
+        self.read_error = None;
+        let started = Instant::now();
+        let wr = match backend.read_u32(self.descriptor + 12) {
+            Ok(wr) => wr,
+            Err(error) => {
+                self.read_error = Some(error.to_string());
+                return Ok(Vec::new());
+            }
+        };
+        let size = self.buf_size;
+        // WrOff/RdOff are bounded offsets, not unbounded counters. Never recover
+        // a corrupt offset by modulo: it could turn into a multi-gigabyte read.
+        if wr >= size || self.rd_off >= size {
+            return Err(format!(
+                "RTT invalid offsets: wr={wr} rd={} size={size}",
+                self.rd_off
+            ));
         }
-        let wr = backend
-            .read_u32(wr_addr)
-            .map_err(|e| format!("读 WrOff 失败: {e:?}"))?;
-        if wr == self.rd_off {
+        let mut avail = (wr + size - self.rd_off) % size;
+        if avail == 0 {
             return Ok(Vec::new());
         }
-        // 环形溢出防护：WrOff 落后宿主 rd 超过一整圈时丢弃全部陈旧数据
-        let behind = if wr >= self.rd_off { wr - self.rd_off } else { self.buf_size - self.rd_off + wr };
-        if behind > self.buf_size - 1 {
-            self.rd_off = wr.wrapping_sub(self.buf_size / 2) % self.buf_size;
-            self.frames_lost += behind - (self.buf_size / 2);
-        }
-        let size = self.buf_size;
-        let mut avail = if wr >= self.rd_off {
-            wr - self.rd_off
-        } else {
-            size - self.rd_off + wr
-        };
-        let mut out = Vec::new();
+        let snapshot_bytes = avail;
+        let mut frames = Vec::new();
         while avail > 0 {
-            let take = avail.min(512);
-            let start = self.rd_off % size;
-            let seg = take.min(size - start);
-            let bytes = backend
-                .read_bytes(
-                    u64::from(self.buf_addr) + u64::from(start),
-                    seg as usize,
-                )
-                .map_err(|e| format!("读 RTT 环体失败: {e:?}"))?;
-            out.extend(self.decoder.feed(&bytes));
-            self.rd_off = (self.rd_off + take) % size;
-            avail -= take;
+            // Bounded blocks avoid long chains of CMSIS-DAP packets in one Tcl
+            // request; drain the snapshot fully, advancing by bytes actually read.
+            let seg = avail.min(256).min(size - self.rd_off);
+            let data = match read_exact(
+                backend,
+                u64::from(self.buf_addr) + u64::from(self.rd_off),
+                seg as usize,
+            ) {
+                Ok(data) => data,
+                Err(error) => {
+                    self.read_error = Some(error);
+                    break;
+                }
+            };
+            let rd = (self.rd_off + seg) % size;
+            // Releasing each copied block immediately gives the producer space
+            // during a long backlog drain. Waiting for the whole snapshot to be
+            // read can overflow a ring that was still healthy at poll start.
+            if let Err(error) = backend.write_u32(self.descriptor + 16, rd) {
+                self.read_error = Some(format!("RTT ACK failed: {error}"));
+                break;
+            }
+            self.rd_off = rd;
+            frames.extend(self.decoder.feed(&data));
+            avail -= seg;
         }
-        Ok(out)
+        // On a later error, previously ACKed frames still reach the engine and
+        // a partial frame remains in the decoder for the next successful read.
+        if started.elapsed() >= Duration::from_millis(25) {
+            eprintln!(
+                "[RTT] slow {} drain: {} ms, snapshot={} remaining={}",
+                self.name,
+                started.elapsed().as_millis(),
+                snapshot_bytes,
+                avail
+            );
+        }
+        for frame in &frames {
+            if frame.kind != TYPE_CONFIG {
+                if let Some(prev) = self.last_seq {
+                    self.frames_lost = self
+                        .frames_lost
+                        .saturating_add(u32::from(frame.seq.wrapping_sub(prev.wrapping_add(1))));
+                }
+            }
+            self.last_seq = Some(frame.seq);
+        }
+        Ok(frames)
     }
 }
 
-/// RTT 多通道轮询器。
 pub struct RttPoller {
     pub cb_addr: u64,
-    /// aUp[] 数组基址（cb + 24）；通道 i 的 WrOff = up_base + i*24 + 12
-    pub up_base: u64,
-    pub scope: RttChannel, // Up[1]
-    pub log: RttChannel,   // Up[2]
+    pub scope: RttChannel,
+    pub log: Option<RttChannel>,
+    pub control: Option<RttChannel>,
+    next_log_poll: Instant,
+    pub log_error: Option<String>,
 }
 
 impl RttPoller {
-    /// 从已定位的控制块地址初始化：校验 id、配置 Up[1]=scope / Up[2]=log。
+    pub fn bad_frames(&self) -> u32 {
+        self.scope
+            .decoder
+            .bad_frames
+            .saturating_add(self.log.as_ref().map(|c| c.decoder.bad_frames).unwrap_or(0))
+    }
     pub fn attach(backend: &mut dyn DebugBackend, cb_addr: u64) -> Result<Self, String> {
-        let head = backend
-            .read_bytes(cb_addr, 24)
-            .map_err(|e| format!("读 RTT 控制块失败: {e:?}"))?;
-        if &head[..10] != b"SEGGER RTT" {
-            return Err(format!(
-                "控制块签名不符 @0x{cb_addr:08x}: {:02x?}",
-                &head[..10]
-            ));
+        let head = read_exact(backend, cb_addr, 24)?;
+        if &head[..16] != b"SEGGER RTT\0\0\0\0\0\0" {
+            return Err("RTT signature invalid".into());
         }
-        let max_up = u32::from_le_bytes([head[16], head[17], head[18], head[19]]) as usize;
-        if max_up < 3 {
-            return Err(format!(
-                "RTT 上行通道不足（max_up={max_up}，需 ≥3：index 0 为官方 Terminal 保留）"
-            ));
+        let max_up = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
+        let max_down = u32::from_le_bytes(head[20..24].try_into().unwrap());
+        if !(1..=16).contains(&max_up) || max_down > 16 {
+            return Err("RTT channel counts invalid".into());
         }
-        let mut poller = Self {
+        let mut channels = Vec::new();
+        for idx in 0..max_up {
+            if let Some(ch) = RttChannel::config(cb_addr, idx, backend)? {
+                channels.push((idx, ch));
+            }
+        }
+        let scope_pos = channels
+            .iter()
+            .position(|(_, ch)| ch.name == "EDT_SCOPE")
+            .or_else(|| channels.iter().position(|(idx, _)| *idx == 0))
+            .ok_or("RTT scope channel unavailable")?;
+        let (_, scope) = channels.remove(scope_pos);
+        let log = channels
+            .into_iter()
+            .find(|(_, ch)| ch.name == "EDT_LOG")
+            .map(|(_, ch)| ch);
+        let mut control = None;
+        for idx in 0..max_down as usize {
+            if let Some(ch) = RttChannel::config(cb_addr + max_up as u64 * 24, idx, backend)? {
+                if ch.name == "EDT_CTRL" {
+                    control = Some(ch);
+                    break;
+                }
+            }
+        }
+        Ok(Self {
             cb_addr,
-            up_base: cb_addr + 24,
-            scope: RttChannel::default(),
-            log: RttChannel::default(),
-        };
-        poller.scope.config(cb_addr, 0, backend)?;
-        poller.log.config(cb_addr, 0, backend)?;
-        Ok(poller)
+            scope,
+            log,
+            control,
+            next_log_poll: Instant::now(),
+            log_error: None,
+        })
     }
 
-    /// 轮询双通道：返回 (示波帧, 日志文本行)。宿主 rd 写回控制块供固件观察进度。
+    /// Write the complete control frame before publishing WrOff. Partial or
+    /// failed writes stay invisible to the target; the next retry overwrites them.
+    pub fn send_selection(
+        &mut self,
+        backend: &mut dyn DebugBackend,
+        frame: &[u8],
+    ) -> Result<bool, String> {
+        let Some(ch) = &self.control else {
+            return Ok(false);
+        };
+        let offsets = read_exact(backend, ch.descriptor + 12, 8)?;
+        let wr = u32::from_le_bytes(offsets[..4].try_into().unwrap());
+        let rd = u32::from_le_bytes(offsets[4..].try_into().unwrap());
+        if wr >= ch.buf_size || rd >= ch.buf_size {
+            return Err("RTT control offsets invalid".into());
+        }
+        let available = (rd + ch.buf_size - wr - 1) % ch.buf_size;
+        if frame.len() > available as usize {
+            return Ok(false);
+        }
+        let first = frame.len().min((ch.buf_size - wr) as usize);
+        backend
+            .write_bytes(u64::from(ch.buf_addr + wr), &frame[..first])
+            .map_err(|e| e.to_string())?;
+        if first < frame.len() {
+            backend
+                .write_bytes(u64::from(ch.buf_addr), &frame[first..])
+                .map_err(|e| e.to_string())?;
+        }
+        backend
+            .write_u32(ch.descriptor + 12, (wr + frame.len() as u32) % ch.buf_size)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     pub fn poll(
         &mut self,
         backend: &mut dyn DebugBackend,
     ) -> Result<(Vec<Frame>, Vec<String>), String> {
-        let mut scope_frames = self.scope.poll(
-            backend,
-            self.up_base + (UP_SCOPE_IDX as u64) * 24 + 12,
-        )?;
-        let log_frames = self.log.poll(
-            backend,
-            self.up_base + (UP_LOG_IDX as u64) * 24 + 12,
-        )?;
-        // SEQ 连续性：跳变 = 传输/缓冲丢弃（SKIP 语义下目标机主动丢弃）
-        for f in &scope_frames {
-            match self.scope.last_seq {
-                Some(prev) if f.seq != prev.wrapping_add(1) => {
-                    self.scope.frames_lost += f.seq.wrapping_sub(prev) as u32;
+        let mut frames = self.scope.poll(backend)?;
+        if Instant::now() >= self.next_log_poll {
+            self.next_log_poll = Instant::now() + Duration::from_millis(50);
+            if let Some(log) = self.log.as_mut() {
+                match log.poll(backend) {
+                    Ok(log_frames) => {
+                        frames.extend(log_frames);
+                        if let Some(error) = log.read_error.take() {
+                            self.log_error = Some(error);
+                            self.next_log_poll = Instant::now() + Duration::from_secs(1);
+                        }
+                    }
+                    Err(error) => {
+                        // Scope has already been acknowledged. Return its frames
+                        // even if the separate log channel fails afterwards.
+                        self.log_error = Some(error);
+                        self.next_log_poll = Instant::now() + Duration::from_secs(1);
+                    }
                 }
-                _ => {}
-            }
-            self.scope.last_seq = Some(f.seq);
-        }
-        scope_frames.retain(|f| f.kind == TYPE_SCOPE);
-        let mut log_lines = Vec::new();
-        for f in log_frames {
-            if f.kind == TYPE_LOG && !f.payload.is_empty() {
-                log_lines.push(String::from_utf8_lossy(&f.payload).to_string());
             }
         }
-        // 宿主侧 rd 写回（目标机固件可观察主机进度；失败不致命）
-        let _ = backend.write_u32(self.up_base + (UP_SCOPE_IDX as u64) * 24 + 16, self.scope.rd_off);
-        let _ = backend.write_u32(self.up_base + (UP_LOG_IDX as u64) * 24 + 16, self.log.rd_off);
-        Ok((scope_frames, log_lines))
+        let lines = frames
+            .iter()
+            .filter(|f| f.kind == TYPE_LOG)
+            .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
+            .collect();
+        // CONFIG and indexed SCOPE reach the engine; LOG is consumed once.
+        frames.retain(|f| {
+            matches!(
+                f.kind,
+                TYPE_SCOPE | TYPE_SCOPE_INDEXED | TYPE_SCOPE_RAW | TYPE_CONFIG | TYPE_CONTROL_ERROR
+            )
+        });
+        Ok((frames, lines))
+    }
+}
+
+/// Relative sample clock. Indexed frames expose real missed sampling periods;
+/// a delayed host poll by itself cannot create gaps or compress lost samples.
+#[derive(Default)]
+pub struct SampleClock {
+    next: Option<f64>,
+    last_index: Option<u32>,
+    pub samples_lost: u64,
+}
+impl SampleClock {
+    pub fn reconfigure(&mut self, now: f64) {
+        if self.next.is_some() {
+            self.next = Some(now.max(self.next.unwrap()));
+            self.last_index = None;
+        }
+    }
+    pub fn is_started(&self) -> bool {
+        self.next.is_some()
+    }
+    pub fn sample(&mut self, now: f64, hz: f64, index: Option<u32>) -> Option<f64> {
+        let dt = 1.0 / hz.max(1.0);
+        let mut t = self.next.unwrap_or(now);
+        if let Some(index) = index {
+            if let Some(prev) = self.last_index {
+                let delta = index.wrapping_sub(prev);
+                if delta == 0 {
+                    return None;
+                }
+                if delta < 0x8000_0000 {
+                    self.samples_lost = self.samples_lost.saturating_add(u64::from(delta - 1));
+                    t += f64::from(delta - 1) * dt;
+                } else {
+                    t = now.max(t); // Target restart: keep host timestamps monotonic.
+                }
+            }
+            self.last_index = Some(index);
+        }
+        self.next = Some(t + dt);
+        Some(t)
     }
 }

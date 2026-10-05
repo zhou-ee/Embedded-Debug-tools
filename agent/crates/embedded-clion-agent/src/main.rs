@@ -22,6 +22,17 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 fn main() {
     #[cfg(windows)]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("--openocd-guardian")) {
+            let code = debug_core::openocd_guardian::run(args).unwrap_or_else(|e| {
+                eprintln!("[openocd-guardian] {e}"); 2
+            });
+            std::process::exit(code);
+        }
+        if let Ok(exe) = std::env::current_exe() { debug_core::openocd_guardian::register_executable(exe); }
+    }
+    #[cfg(windows)]
     unsafe {
         windows_sys::Win32::Media::timeBeginPeriod(1);
     }

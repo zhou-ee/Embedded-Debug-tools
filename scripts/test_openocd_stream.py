@@ -79,6 +79,14 @@ class Agent:
             ev, self.events = self.events, []
         return ev
 
+    def close(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+        self.proc.wait(timeout=12)
+
 def collect(agent, seconds, req_hz):
     deadline = time.time() + seconds
     samples = []
@@ -115,7 +123,9 @@ def main():
                                "tclPort": 16666, "target": TARGET}, timeout=40)
     print(f"connect: {r.get('ok')} in {time.time()-t0:.1f}s {str(r.get('error',''))[:80]}")
     if not r.get("ok"):
-        ocd.kill(); sys.exit(1)
+        agent.close()
+        graceful_openocd_shutdown(16666, ocd)
+        sys.exit(1)
 
     r = agent.call("elf_load", {"path": ELF}, timeout=60)
     addrs = {}
@@ -150,8 +160,7 @@ def main():
     print(f"[200] {json.dumps(res)}")
 
     agent.call("set_scope_targets", {"targets": []})
-    agent.sock.close(); time.sleep(1)
-    if agent.proc.poll() is None: agent.proc.terminate(); time.sleep(1)
+    agent.close()
     graceful_openocd_shutdown(16666, ocd)
     with open(f"{PREFIX}-summary.json", "w") as f:
         json.dump({"agent": AGENT, "results": results}, f, ensure_ascii=False, indent=1)

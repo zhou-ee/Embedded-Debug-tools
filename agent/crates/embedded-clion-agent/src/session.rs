@@ -28,10 +28,10 @@ const WRITE_MEM_TIMEOUT: Duration = Duration::from_secs(2);
 /// agent → 插件方向承载，上行请求（targets 列表等）远小于此值
 const MAX_LINE_LEN: usize = 4 * 1024 * 1024;
 /// 引擎收尾（清 DWT/断点、resume、断开 probe）的等待上限
-const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-/// 僵尸泵线程的再等待上限（engine_connect 拉起新引擎前）。3s + 7s = 10s，
+const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
+/// 僵尸泵线程的再等待上限（engine_connect 拉起新引擎前）。8s + 3s = 11s，
 /// 仍在插件的 connect 请求超时（12s）之内
-const ZOMBIE_REAP_TIMEOUT: Duration = Duration::from_secs(7);
+const ZOMBIE_REAP_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct SharedState {
     /// 最近已知目标状态
@@ -121,7 +121,11 @@ impl Session {
         }
         let src_kind = *self.scope_source.lock();
         if src_kind != 0 {
-            let _ = cmd_tx.send(Command::SetScopeSource { kind: src_kind, port: String::new(), baud: 921600 });
+            let _ = cmd_tx.send(Command::SetScopeSource {
+                kind: src_kind,
+                port: String::new(),
+                baud: 921600,
+            });
         }
         let _ = cmd_tx.send(Command::Connect(params));
         Ok(())
@@ -134,7 +138,8 @@ impl Session {
         while !zombies.is_empty() {
             // 已退出的就地 join 收割（引擎 panic 已被 catch_unwind，join 不会炸）；
             // JoinHandle::join 按值消费，用 partition 而非 retain
-            let (finished, running): (Vec<_>, Vec<_>) = zombies.drain(..).partition(|h| h.is_finished());
+            let (finished, running): (Vec<_>, Vec<_>) =
+                zombies.drain(..).partition(|h| h.is_finished());
             for h in finished {
                 let _ = h.join();
             }
@@ -198,15 +203,19 @@ impl Session {
             if req.method != "hello" {
                 return None;
             }
-            req.params.get("token").and_then(Value::as_str).map(|t| t == self.token)
+            req.params
+                .get("token")
+                .and_then(Value::as_str)
+                .map(|t| t == self.token)
         }) == Some(true);
         if !hello_ok {
             eprintln!("[agent] 握手失败（缺少 hello 或 token 不匹配），断开连接");
             // 回显请求 id，让调用方能把错误关联回 hello
             let id = parsed.as_ref().map(|r| r.id).unwrap_or(0);
-            let _ = self
-                .writer
-                .send(response_err(id, "握手失败：第一条消息必须是携带正确 token 的 hello（插件与 agent 版本需一致）"));
+            let _ = self.writer.send(response_err(
+                id,
+                "握手失败：第一条消息必须是携带正确 token 的 hello（插件与 agent 版本需一致）",
+            ));
             return false;
         }
         // hello 是请求：回标准响应（含协议版本），供调用方同步确认握手成功
@@ -225,7 +234,10 @@ impl Session {
                     break;
                 }
             }
-            eprintln!("[agent] recv: {}", line.trim().chars().take(80).collect::<String>());
+            eprintln!(
+                "[agent] recv: {}",
+                line.trim().chars().take(80).collect::<String>()
+            );
             let line = line.trim().to_string();
             if line.is_empty() {
                 continue;
@@ -263,12 +275,18 @@ impl Session {
             }
             "list_probes" => {
                 let probes = probe::list_probes();
-                self.send(response_ok(id, serde_json::to_value(probes).unwrap_or(Value::Null)));
+                self.send(response_ok(
+                    id,
+                    serde_json::to_value(probes).unwrap_or(Value::Null),
+                ));
             }
             "list_targets" => {
                 let filter = p.get("filter").and_then(Value::as_str).unwrap_or("");
                 let targets = probe::list_targets(filter);
-                self.send(response_ok(id, serde_json::to_value(targets).unwrap_or(Value::Null)));
+                self.send(response_ok(
+                    id,
+                    serde_json::to_value(targets).unwrap_or(Value::Null),
+                ));
             }
             "connect" => {
                 let params = parse_connect_params(p)?;
@@ -286,8 +304,8 @@ impl Session {
                 self.send(response_ok(id, Value::Null));
             }
             "status" => {
-                let st = serde_json::to_value(*self.shared.target_state.lock())
-                    .unwrap_or(Value::Null);
+                let st =
+                    serde_json::to_value(*self.shared.target_state.lock()).unwrap_or(Value::Null);
                 self.send(response_ok(id, json!({ "state": st })));
             }
             "set_watch_targets" => {
@@ -327,14 +345,17 @@ impl Session {
                 *self.scope_source.lock() = k;
                 let port = String::new();
                 let baud = 921600u32;
-                let _ = self.send_cmd(Command::SetScopeSource { kind: k, port, baud });
+                let _ = self.send_cmd(Command::SetScopeSource {
+                    kind: k,
+                    port,
+                    baud,
+                });
                 self.send(response_ok(id, Value::Null));
             }
             "set_watchpoints" => {
-                let addrs: Vec<u64> = serde_json::from_value(
-                    p.get("addrs").cloned().unwrap_or(Value::Array(vec![])),
-                )
-                .map_err(|e| format!("addrs 解析失败: {e}"))?;
+                let addrs: Vec<u64> =
+                    serde_json::from_value(p.get("addrs").cloned().unwrap_or(Value::Array(vec![])))
+                        .map_err(|e| format!("addrs 解析失败: {e}"))?;
                 if addrs.len() > 8 {
                     return Err("数据观察点最多 8 个（以芯片 DWT 比较器数量为准）".into());
                 }
@@ -354,9 +375,10 @@ impl Session {
                 let (reply_tx, reply_rx) = bounded(1);
                 let _ = cmd_tx.send(Command::ReadWatchpoints { reply: reply_tx });
                 match reply_rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                    Ok(v) => {
-                        self.send(response_ok(id, serde_json::to_value(v).unwrap_or(Value::Null)))
-                    }
+                    Ok(v) => self.send(response_ok(
+                        id,
+                        serde_json::to_value(v).unwrap_or(Value::Null),
+                    )),
                     Err(_) => return Err("read_watchpoints 超时".to_string()),
                 }
             }
@@ -432,7 +454,10 @@ impl Session {
                 }
             }
             "set_poll_suppression" => {
-                let enabled = p.get("enabled").and_then(Value::as_bool).ok_or("缺少 enabled")?;
+                let enabled = p
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or("缺少 enabled")?;
                 let cmd_tx = self
                     .cmd_slot
                     .lock()
@@ -442,10 +467,9 @@ impl Session {
                 self.send(response_ok(id, Value::Null));
             }
             "check_bandwidth" => {
-                let targets: Vec<(u64, u64)> = serde_json::from_value(
-                    p.get("targets").cloned().ok_or("缺少 targets")?,
-                )
-                .map_err(|e| format!("targets 解析失败（需 [[addr,size],..]）: {e}"))?;
+                let targets: Vec<(u64, u64)> =
+                    serde_json::from_value(p.get("targets").cloned().ok_or("缺少 targets")?)
+                        .map_err(|e| format!("targets 解析失败（需 [[addr,size],..]）: {e}"))?;
                 for (addr, size) in &targets {
                     validate_mem_range(*addr, *size)?;
                 }
@@ -459,6 +483,42 @@ impl Session {
             "elf_load" => {
                 let path = p.get("path").and_then(Value::as_str).ok_or("缺少 path")?;
                 self.elf_load_async(id, PathBuf::from(path));
+            }
+            "elf_resolve_runtime" => {
+                let expr = p
+                    .get("expr")
+                    .and_then(Value::as_str)
+                    .ok_or("缺少 expr")?
+                    .to_string();
+                let path = self
+                    .shared
+                    .elf_cache
+                    .loaded_path()
+                    .ok_or("尚未加载 ELF，先调用 elf_load")?;
+                let cmd_tx = self
+                    .cmd_slot
+                    .lock()
+                    .clone()
+                    .ok_or("引擎未启动，先调用 connect")?;
+                self.elf_query_async(id, path, move |index| {
+                    let node = index.resolve_member_chain_runtime(&expr, |addr| {
+                        validate_mem_range(addr, 4)?;
+                        let (reply_tx, reply_rx) = bounded(1);
+                        cmd_tx
+                            .send(Command::ReadMemSync {
+                                addr,
+                                size: 4,
+                                reply: reply_tx,
+                            })
+                            .map_err(|_| "引擎已关闭")?;
+                        let bytes = reply_rx
+                            .recv_timeout(READ_MEM_TIMEOUT)
+                            .map_err(|_| "读取指针超时")??;
+                        let bytes: [u8; 4] = bytes.try_into().map_err(|_| "读取指针不足 4 字节")?;
+                        Ok(u64::from(u32::from_le_bytes(bytes)))
+                    })?;
+                    serde_json::to_value(node).map_err(|e| format!("序列化失败: {e}"))
+                });
             }
             "elf_resolve" => {
                 let expr = p
@@ -514,12 +574,23 @@ impl Session {
     }
 
     fn read_mem_sync(&self, id: u64, addr: u64, size: usize) -> Result<(), String> {
-        let cmd_tx = self.cmd_slot.lock().clone().ok_or("引擎未启动，先调用 connect")?;
+        let cmd_tx = self
+            .cmd_slot
+            .lock()
+            .clone()
+            .ok_or("引擎未启动，先调用 connect")?;
         let (reply_tx, reply_rx) = bounded(1);
-        let _ = cmd_tx.send(Command::ReadMemSync { addr, size, reply: reply_tx });
+        let _ = cmd_tx.send(Command::ReadMemSync {
+            addr,
+            size,
+            reply: reply_tx,
+        });
         match reply_rx.recv_timeout(READ_MEM_TIMEOUT) {
             Ok(Ok(bytes)) => {
-                self.send(response_ok(id, serde_json::to_value(bytes).unwrap_or(Value::Null)));
+                self.send(response_ok(
+                    id,
+                    serde_json::to_value(bytes).unwrap_or(Value::Null),
+                ));
                 Ok(())
             }
             Ok(Err(e)) => Err(e),
@@ -622,21 +693,41 @@ fn parse_connect_params(p: &Value) -> Result<ConnectParams, String> {
         "probe-rs" => BackendKind::ProbeRs,
         "openocd" => BackendKind::Openocd,
         "sim" => BackendKind::Sim,
-        other => return Err(format!("未知 backend: {other}（可选 probe-rs / openocd / sim）")),
+        other => {
+            return Err(format!(
+                "未知 backend: {other}（可选 probe-rs / openocd / sim）"
+            ))
+        }
     };
     Ok(ConnectParams {
         kind,
         target: p.get("target").and_then(Value::as_str).map(str::to_string),
         cfg_file: p.get("cfgFile").and_then(Value::as_str).map(str::to_string),
-        openocd_path: p.get("openocdPath").and_then(Value::as_str).map(str::to_string),
-        scripts_dir: p.get("scriptsDir").and_then(Value::as_str).map(str::to_string),
+        openocd_path: p
+            .get("openocdPath")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        scripts_dir: p
+            .get("scriptsDir")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         // 静默截断会把 70000kHz 之类参数悄悄变成另一个值，超范围直接报错
-        speed_hz: u32::try_from(p.get("speedHz").and_then(Value::as_u64).unwrap_or(4_000_000))
-            .map_err(|_| "speedHz 超出 u32 范围")?,
-        attach_only: p.get("attachOnly").and_then(Value::as_bool).unwrap_or(false),
+        speed_hz: u32::try_from(
+            p.get("speedHz")
+                .and_then(Value::as_u64)
+                .unwrap_or(4_000_000),
+        )
+        .map_err(|_| "speedHz 超出 u32 范围")?,
+        attach_only: p
+            .get("attachOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         tcl_port: u16::try_from(p.get("tclPort").and_then(Value::as_u64).unwrap_or(6666))
             .map_err(|_| "tclPort 超出 u16 范围")?,
-        probe_serial: p.get("probeSerial").and_then(Value::as_str).map(str::to_string),
+        probe_serial: p
+            .get("probeSerial")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -649,9 +740,7 @@ fn validate_mem_range(addr: u64, size: u64) -> Result<(), String> {
     }
     match addr.checked_add(size) {
         Some(end) if end <= 0x1_0000_0000 => Ok(()),
-        _ => Err(format!(
-            "地址范围 0x{addr:x}+0x{size:x} 超出 32 位地址空间"
-        )),
+        _ => Err(format!("地址范围 0x{addr:x}+0x{size:x} 超出 32 位地址空间")),
     }
 }
 
@@ -699,7 +788,8 @@ fn check_openocd_attachable(tcl_port: u16) -> Result<(), String> {
             let gdb_addr: std::net::SocketAddr = "127.0.0.1:3333".parse().unwrap();
             let telnet_addr: std::net::SocketAddr = "127.0.0.1:4444".parse().unwrap();
             let gdb_up = TcpStream::connect_timeout(&gdb_addr, Duration::from_millis(150)).is_ok();
-            let telnet_up = TcpStream::connect_timeout(&telnet_addr, Duration::from_millis(150)).is_ok();
+            let telnet_up =
+                TcpStream::connect_timeout(&telnet_addr, Duration::from_millis(150)).is_ok();
             if gdb_up || telnet_up {
                 Err(format!(
                     "OpenOCD 正在运行（GDB 3333 / Telnet 4444 已就绪），但 Tcl RPC 端口 {addr} 未开放（CLion 默认启动参数传入了 'tcl_port disabled'）。\

@@ -1,0 +1,27 @@
+diff --git a/Core/Src/main.c b/Core/Src/main.c
+--- a/Core/Src/main.c
++++ b/Core/Src/main.c
+@@ -146,8 +146,12 @@ int main(void) {
+     /* USER CODE END WHILE */
+ 
+     /* USER CODE BEGIN 3 */
+-    new_test = (float)HAL_GetTick();
+-    float t = (float)HAL_GetTick() * 0.001f;
++    /* One tick for both generated values and the transmitted sample index.
++     * HAL_GetTick may advance while sinf/app work runs; mixing ticks produces
++     * repeated values followed by jumps despite consecutive frame indices. */
++    const uint32_t scope_sample_ms = HAL_GetTick();
++    new_test = (float)scope_sample_ms;
++    float t = (float)scope_sample_ms * 0.001f;
+     float w = 2.0f * M_PI_F;
+     sin_1hz = 100.0f * sinf(w * t);
+     sin_5hz = 50.0f * sinf(w * 5.0f * t);
+@@ -168,7 +172,7 @@ int main(void) {
+     edt_scope_set_channel(0, sin_1hz);
+     edt_scope_set_channel(1, sin_5hz);
+     edt_scope_set_channel(2, sin_20hz);
+-    edt_scope_task(HAL_GetTick());
++    edt_scope_task(scope_sample_ms);
+ 
+     /* EDT 日志通道测试帧（每秒一条，验证 LOG 通路到前端控制台） */
+     static uint32_t last_log_ms = 0;

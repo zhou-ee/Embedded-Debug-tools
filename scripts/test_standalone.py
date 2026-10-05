@@ -52,13 +52,4 @@ try:
         print(f"[openocd自启] EXC {e}", flush=True)
 finally:
     if agent:
-        try:
-            agent.sock.close()
-        except Exception:
-            pass
-        time.sleep(1)
-        if agent.proc.poll() is None:
-            agent.proc.terminate(); time.sleep(1); agent.proc.kill()
-    time.sleep(1)
-    subprocess_run = __import__("subprocess")
-    subprocess_run.run(["taskkill", "/IM", "openocd.exe", "/F"], capture_output=True)
+        agent.close()

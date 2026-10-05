@@ -1,0 +1,44 @@
+# RTT 示波目标端示例（V1.2.60）
+
+这四个 `edt_*.c/h` 是已应用到 `E:\Software\Develop\Embeded\Pack\g4_tool_test\edt` 的修复副本。这里不另行复制 SEGGER 官方库。帧协议见 `docs/protocol-scope-stream.md`。
+
+## 集成
+
+1. 使用 SEGGER RTT 官方库，配置 `SEGGER_RTT_MAX_NUM_UP_BUFFERS >= 3`。
+2. 将本目录的四个 `edt_*.c/h` 加入固件工程，包含路径中加入 SEGGER RTT 头文件目录。
+3. 启动时调用一次 `edt_rtt_init()`，随后调用 `edt_scope_init(1000, 3)`。不要在后续日志初始化中再次调用 `SEGGER_RTT_Init()`。
+4. 每个采样周期填入三通道，并传入与数据生成对应的同一个 tick：
+
+```c
+const uint32_t sample_ms = HAL_GetTick();
+const float t = (float)sample_ms * 0.001f;
+edt_scope_set_channel(0, 100.0f * sinf(2.0f * M_PI_F * t));
+edt_scope_set_channel(1, 50.0f * sinf(2.0f * M_PI_F * 5.0f * t));
+edt_scope_set_channel(2, 20.0f * sinf(2.0f * M_PI_F * 20.0f * t));
+edt_scope_task(sample_ms);
+```
+
+实际信号应在采样完成时填入值。此示例基于 HAL 1 ms tick，只支持 1..1000 Hz，且主循环漏掉的周期会如实显示为空档。更高频或严格定时需要定时器/DMA采样，并用相应硬件时间基准生成采样序号。
+
+`g4-main-sampling.patch` 保存了此次测试工程 main.c 的同 tick 修改。这里的 API 面向主循环单一写线程；如果从多个 ISR/线程写同一个通道，需要另外序列化，不能直接照搬。
+
+## 缓冲和诊断
+
+channel 1 `EDT_SCOPE` 为 8192 字节，channel 2 `EDT_LOG` 为 512 字节；channel 0 仍为 Terminal。三通道帧长 24 字节，示波缓冲在 1 kHz 下约可承受 340 ms 主机停顿。主机逐读块确认已消费字节，避免读取积压期间继续占用整批容量。集成到其他目标时应按 RAM 预算与采样率调整容量。
+
+`edt_rtt_init_status == 0` 表示额外缓冲配置成功。`edt_scope_dropped_frames` 和 `edt_log_dropped_frames` 分别记录写入失败的整帧；包含 CONFIG 写入失败。上位机的 `edtSamplesLost` 还会统计主循环错过的采样周期，两者含义不同。
+
+## OpenOCD 兼容配置
+
+`openocd-stm32g4-hid.cfg` 是本轮测试探针的 HID 配置副本；已在三通道 1 kHz 下通过 60 秒、180 秒（含 300 ms 主机暂停）测试与三次共享服务器启停。测试工程正在使用的 board config 已加入 `cmsis-dap backend hid`，会在下一次启动 OpenOCD 时生效。该探针的 USB bulk 路径即使启用 quirk 仍会偶发失效，HID 用于规避此路径，精确 bulk 根因尚未定位。此配置要求探针支持 HID 兼容接口；其他设备应使用自身支持的配置。
+
+## 离线测试
+
+在仓库根目录运行（需要 C11 编译器）：
+
+```powershell
+gcc -std=c11 -Wall -Wextra -Werror -I examples/edt-rtt examples/edt-rtt/edt_scope.c examples/edt-rtt/tests/scope_stream_test.c -o tmp/scope_stream_test.exe
+./tmp/scope_stream_test.exe
+```
+
+测试用 mock 传输检查整帧写入、CONFIG 重试、真实周期序号、缓冲失败后序号推进、200 Hz 采样与独立日志 SEQ，不访问硬件。

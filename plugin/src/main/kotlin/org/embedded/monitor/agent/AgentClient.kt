@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicLong
  * embedded-clion-agent 的 TCP JSON 行客户端。
  *
  * 生命周期：[start] 拉起 agent 进程（--port 0，从 stdout 读就绪行拿端口）→ 建立连接 →
- * 读线程分发响应/事件 → [close] 关 socket、杀进程。线程模型：
+ * 读线程分发响应/事件 → [close] 关 socket、等待引擎释放探针后退出。线程模型：
  *  - reader 线程：socket 读 + JSON 解析 + 回调分发（回调应快速返回，UI 跳转由调用方处理）
  *  - writer：所有请求经 [sendRequest] 直写（synchronized）
  */
@@ -270,19 +270,28 @@ class AgentClient(
     fun requestSync(method: String, params: JsonObject = JsonObject(), timeoutMs: Long = 10_000): JsonObject =
         request(method, params, timeoutMs).get(timeoutMs + 1000, TimeUnit.MILLISECONDS)
 
-    override fun close() {
+    @Synchronized override fun close() {
         if (closed) return
         closed = true
         failAllPending("agent 已关闭")
-        try {
-            socket?.close()
-        } catch (_: Exception) {}
-        try {
-            process?.destroyForcibly()
-        } catch (_: Exception) {}
+        try { socket?.shutdownOutput() } catch (_: Exception) {}
+        try { socket?.close() } catch (_: Exception) {}
+        val proc = process
         process = null
         socket = null
         writer = null
+        // Socket EOF makes serve_one send Shutdown and join the engine. Closing
+        // can run on the UI thread; allow USB cleanup without blocking that thread.
+        if (proc != null) Thread({
+            try {
+                if (!proc.waitFor(10, TimeUnit.SECONDS)) {
+                    log.warn("agent graceful exit timed out; OpenOCD guardian will finish cleanup")
+                    proc.destroyForcibly()
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }, "agent-graceful-exit").apply { isDaemon = true }.start()
     }
 
     companion object {

@@ -1,5 +1,23 @@
 # Changelog
 
+## [V1.2.61] — RTT 动态地址配置与变量映射
+
+- Agent 将示波变量地址、大小及频率下发到独立 `EDT_CTRL` RTT 下行通道；通用固件按配置采集，变量增删无需逐个编写 `set_channel`。
+- CONFIG 回报地址/大小和配置版本；原始采样帧携带同一版本，按变量地址映射。修复第四变量无数据、删除前面变量后曲线错绑、旧积压帧被误解释成新变量等问题。
+- 动态采样支持最多 8 个变量、每个 1/2/4/8 字节，保留整数/浮点原始字节。配置确认重试不重复重启采样；目标校验地址范围和大小，停止/切换源时发送停止配置。
+- RTT 固件需更新通用模块一次；旧的无地址 CONFIG 不再被静默按列表顺序绑定。STM32G431 示例仍使用 1 ms HAL 时间基准，实际采样率最高 1 kHz。
+
+## [V1.2.60] — RTT 读写完整性、目标采样序号与 OpenOCD 清理
+
+- RTT 读游标从 RdOff 接续；完整读取环末端与回绕段；每个最多 256 字节的读块成功后立即确认，及时释放目标缓冲空间。读取或确认失败保留已成功前缀，半帧可在下一轮继续解码。
+- 同一物理 RTT 通道只有一个消费游标；优先使用独立 EDT_SCOPE/EDT_LOG 通道，兼容旧 channel 0 混合流。修复跨读块同步头丢失、CONFIG 被过滤、日志错误连带丢弃示波帧、描述符和短读未校验等问题。
+- 新增 `0x05` 目标采样周期序号帧、`edtSamplesLost`/`edtBadFrames`/`edtRateHz` 诊断；时间轴保留真实缺失周期。RTT 的 intervalUs 使用 CONFIG 采样率。示波源切换先停止旧采样流水线。
+- 增加 `examples/edt-rtt` 固件示例：8192 字节示波缓冲、整帧 SKIP 写入、CONFIG 重试与周期重发、独立日志帧序、同一采样 tick 生成值与序号。
+- RTT 期间临时启用 OpenOCD CMSIS-DAP quirk（单个在途 SWD 包）；停止或切换源时恢复原设置，不支持该命令的探针跳过配置。
+- 插件关闭后等待 Agent 正常退出；移除 OpenOCD kill-on-close Job，增加独立清理守护进程，在 Agent 死亡或释放管道时请求自有 OpenOCD 正常 shutdown。旧实例尚在清理时延后重连，共享 OpenOCD 只关闭本地连接。
+- 新增 RTT 真机记录脚本、USB 小命令诊断、守护进程生命周期测试。8 KB 缓冲 + OpenOCD HID 的 180 秒真机测试包含 300 ms 主机暂停，179,680 个样本索引连续且目标丢弃计数未增加；3 次 shared HID 启停/源切换正常。实际工程配置改用 HID；USB bulk 即使启用 quirk 仍曾失效，其精确根因尚未定位，详见 `docs/reviews/2026-10-05-rtt-scope-fix.md`。
+- RTT 启动排空旧采样时保留 CONFIG，避免把启动前积压数据误当成新采样；活动期真实缺失继续保留。guardian 的 stderr 读端关闭不再引起 panic 中断清理。
+
 > **路径映射说明**：V1.2.x 历史条目中的 `software_ref/` 对应本仓库现在的 `agent/`，
 > `package_release.py` 对应 `package.py`（项目在开源重构前为 software_ref 单体工程）。
 

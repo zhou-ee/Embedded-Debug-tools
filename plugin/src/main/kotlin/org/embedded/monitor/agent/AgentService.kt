@@ -2691,28 +2691,16 @@ class AgentService(private val project: Project) : Disposable {
     /** 每次 ELF 重载、重连或恢复采样时，以当前符号和现场指针重新定位。 */
     private fun reResolveScopeVariables() = synchronized(scopeResolveLock) {
         if (!elfLoaded) return@synchronized
-        val variables = elfVariables.toList()
         val client = clientRef.get()
-        val pointerValues = HashMap<Long, Long?>()
         var changed = false
         for (old in scopeVariables.toList()) {
             val expression = old.expression ?: continue
-            val node = ScopeTargetResolver.resolve(expression, variables) { address ->
-                pointerValues.getOrPut(address) {
-                    if (client == null || engineState !in listOf("running", "halted")) null else {
-                        val resp = runCatching {
-                            client.requestSync("read_mem", JsonObject().apply {
-                                addProperty("addr", address)
-                                addProperty("size", 4)
-                            }, 3000)
-                        }.getOrNull()
-                        val bytes = resp?.takeIf { it.get("ok")?.asBoolean == true }
-                            ?.get("result")?.takeIf { it.isJsonArray }?.asJsonArray
-                        if (bytes == null || bytes.size() != 4) null else {
-                            (0..3).fold(0L) { value, i -> value or ((bytes[i].asInt.toLong() and 0xFF) shl (8 * i)) }
-                        }
-                    }
-                }
+            val node = if (client == null || engineState !in listOf("running", "halted")) null else {
+                val response = runCatching {
+                    client.requestSync("elf_resolve_runtime", JsonObject().apply { addProperty("expr", expression) }, 5000)
+                }.getOrNull()
+                response?.takeIf { it.get("ok")?.asBoolean == true }?.get("result")
+                    ?.takeIf { it.isJsonObject }?.let { gson.fromJson(it, SymbolNode::class.java) }
             }
             synchronized(scopeVariables) channel@{
                 val idx = scopeVariables.indexOfFirst { it === old }

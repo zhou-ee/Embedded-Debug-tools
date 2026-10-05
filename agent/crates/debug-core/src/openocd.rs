@@ -35,9 +35,12 @@ pub struct OpenOcdBackend {
     tcl_stream: Option<OcdStreamState>,
     /// 流式连续失败计数（≥2 本会话熔断回退逐帧同步）
     tcl_stream_fail_streak: u32,
-    /// Windows 专属：kill-on-close Job Object，agent 崩溃时内核自动收割 openocd
-    #[cfg(windows)]
-    job: Option<crate::openocd_job::Job>,
+    /// Guardian owns the real USB process; pipe EOF requests graceful cleanup.
+    guarded_child: bool,
+    owner_token: Option<String>,
+    /// Original global CMSIS-DAP setting, preserved for shared OpenOCD users.
+    rtt_quirk_original: Option<bool>,
+    rtt_quirk_checked: bool,
 }
 
 impl OpenOcdBackend {
@@ -61,8 +64,10 @@ impl OpenOcdBackend {
             watch_frame_counter: 0,
             scope_grid_due: None,
             last_degrade_log: None,
-            #[cfg(windows)]
-            job: None,
+            guarded_child: false,
+            owner_token: None,
+            rtt_quirk_original: None,
+            rtt_quirk_checked: false,
         }
     }
 
@@ -91,6 +96,8 @@ impl OpenOcdBackend {
 
     fn spawn_openocd(&mut self) -> Result<(), BackendError> {
         let mut cmd = Command::new(&self.openocd_path);
+        let token = crate::openocd_guardian::owner_token();
+        cmd.arg("-c").arg(format!("set edt_owner_token {token}"));
         cmd.arg("-f").arg(&self.cfg_file);
         if let Some(scripts) = &self.scripts_dir {
             if scripts.exists() {
@@ -114,20 +121,11 @@ impl OpenOcdBackend {
             use std::os::unix::process::CommandExt;
             let _ = cmd.process_group(0);
         }
-        let child = cmd
-            .spawn()
+        let (child, guarded) = crate::openocd_guardian::spawn(&mut cmd, self.tcl_port, &token)
             .map_err(|e| BackendError::ConnectionLost(format!("启动 OpenOCD 失败: {e}")))?;
-        // kill-on-close Job Object：agent 崩溃/被强杀时 Drop 不会执行，
-        // 由内核关闭 Job 句柄连带杀掉 openocd，不再遗留孤儿占用 USB 探针
-        #[cfg(windows)]
-        match crate::openocd_job::Job::create().and_then(|j| {
-            j.assign(&child)?;
-            Ok(j)
-        }) {
-            Ok(j) => self.job = Some(j),
-            Err(e) => eprintln!("[openocd] Job Object 关联失败（孤儿保护不可用）: {e}"),
-        }
         self.child = Some(child);
+        self.guarded_child = guarded;
+        self.owner_token = Some(token);
         // 等待 Tcl server 就绪（对照原版固定 1.5s，改为轮询更快）。
         // connect_timeout 200ms × 50 次 ≈ 3s 上限：localhost 拒绝连接是瞬时的，
         // 200ms 足够覆盖 openocd 绑定端口的窗口，且引擎无响应窗口小
@@ -178,8 +176,13 @@ impl OpenOcdBackend {
     /// 若按瞬时错误处理继续复用，残留在管道里的上一条响应会与后续命令
     /// 错位配对（表现为 read_memory 收到 curstate 文本 → "期望 N 得到 0"）。
     pub fn tcl(&mut self, cmd: &str) -> Result<String, BackendError> {
+        let started = Instant::now();
         self.tcl_send(cmd)?;
-        self.tcl_recv()
+        let response = self.tcl_recv().map_err(|e| BackendError::ConnectionLost(format!("{e}; command={}", cmd.chars().take(160).collect::<String>())));
+        if started.elapsed() >= Duration::from_millis(250) {
+            eprintln!("[openocd] slow Tcl {} ms: {}", started.elapsed().as_millis(), cmd.chars().take(160).collect::<String>());
+        }
+        response
     }
 
     fn tcl_send(&mut self, cmd: &str) -> Result<(), BackendError> {
@@ -321,6 +324,8 @@ fn parse_u32_tokens(text: &str) -> Vec<u32> {
 
 impl DebugBackend for OpenOcdBackend {
     fn connect(&mut self) -> Result<(), BackendError> {
+        crate::openocd_guardian::ensure_cleanup_finished()
+            .map_err(|e| BackendError::ConnectionLost(e.to_string()))?;
         // 优先复用已有守护进程（防多实例 USB 冲突，对照原版）
         if let Err(err) = self.try_connect_tcl() {
             // attach-only 模式严禁自行拉起 openocd 子进程！直接报错返回
@@ -333,7 +338,13 @@ impl DebugBackend for OpenOcdBackend {
             self.spawn_openocd()?;
         }
         // 确认可用
-        self.tcl("poll")?;
+        // Tcl can listen before adapter initialization finishes. Give an owned
+        // startup enough time for the native CMSIS-DAP initialization timeout.
+        if self.child.is_some() {
+            self.tcl_slow("poll", Duration::from_secs(10))?;
+        } else {
+            self.tcl("poll")?;
+        }
         // SWD 时钟：引擎的 speed_hz（kHz）。此前 OpenOCD 后端从不设置速度，
         // 只用 cfg 里的默认值。亚 kHz 输入整除得 0，adapter speed 0 无效——钳到 1kHz
         let _ = self.tcl(&format!("adapter speed {}", (self.speed_hz / 1000).max(1)));
@@ -342,41 +353,46 @@ impl DebugBackend for OpenOcdBackend {
         // 疯狂刷屏（例如持续弹出 running / halted / 0x42c6fd72）。
         // 设置 debug_level -3 (LOG_LVL_SILENT) 可彻底静音这些标准输出回显，
         // 而 Tcl RPC 套接字通道依然正常传输完整的响应数据。
-        let _ = self.tcl("debug_level -3");
+        // Shared CLion console stays silent. An owned server logs warnings/errors
+        // to its guardian file, so USB failures retain their original evidence.
+        let level = if self.child.is_some() { "debug_level 1" } else { "debug_level -3" };
+        let _ = self.tcl(level);
         Ok(())
     }
 
     fn disconnect(&mut self) {
-        // 优雅关闭：仅当持有内部启动的 child 子进程时才发送 shutdown 让 openocd 退出；
-        // 若为外部复用的进程（例如 CLion 调试器中启动的 OpenOCD，self.child 为 None），
-        // 必须优雅关闭 Tcl 客户端会话并保持 silent 级别，绝对不能发送 shutdown 关闭调试器的 OpenOCD 进程！
-        if self.stream.is_some() {
-            if self.child.is_some() {
-                let _ = self.tcl_send("shutdown");
-                // 给 openocd 一点时间自行退出
-                std::thread::sleep(Duration::from_millis(150));
-            } else {
-                // 1. 确保保持 debug_level -3 静音保护，防止关闭会话时触发回显刷入 CLion 控制台
-                let _ = self.tcl("debug_level -3");
-                // 2. 发送 exit 退出当前 Tcl 会话并完整读取其响应帧，确保 TCP 管道被排空
-                let _ = self.tcl("exit");
-                // 3. 优雅半关闭 TCP socket (SHUT_RDWR)，避免 Windows 下未优雅挥手引发 TCP RST
-                //    导致 OpenOCD 报 "Error: error during read: Bad file descriptor" 和 "dropped 'tcl' connection"
-                if let Some(reader) = self.stream.as_mut() {
-                    let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
-                }
-            }
+        let _ = self.configure_buffered_scope(false);
+        // Close only our Tcl session. A shared CLion server must keep running.
+        self.tcl_stream = None;
+        if let Some(reader) = self.stream.take() {
+            let _ = reader.get_ref().shutdown(std::net::Shutdown::Both);
         }
-        self.stream = None;
         if let Some(mut child) = self.child.take() {
-            match child.try_wait() {
-                Ok(Some(_)) => {} // 已按 shutdown 退出
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+            if self.guarded_child {
+                // The guardian remains alive if the Agent is killed while waiting.
+                // EOF also releases an owned server after failed Tcl startup.
+                drop(child.stdin.take());
+            } else if let Some(token) = self.owner_token.as_deref() {
+                let _ = crate::openocd_guardian::request_shutdown(self.tcl_port, token);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut retain = false;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Err(e) => { eprintln!("[openocd] 查询清理状态失败: {e}"); retain = true; break; }
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                    _ => {
+                        eprintln!("[openocd] 正常关闭仍在等待（pid={}，guardian={}）；保留守护清理，禁止强杀 USB owner", child.id(), self.guarded_child);
+                        retain = true;
+                        break;
+                    }
                 }
             }
+            if retain { crate::openocd_guardian::retain_cleanup(child); }
         }
+        self.guarded_child = false;
+        self.owner_token = None;
     }
 
     fn is_connected(&self) -> bool {
@@ -386,6 +402,35 @@ impl DebugBackend for OpenOcdBackend {
     fn is_shared(&self) -> bool {
         // attach_only=false 也可能复用了已运行的 OpenOCD，按实际进程归属判断。
         self.child.is_none()
+    }
+
+    fn configure_buffered_scope(&mut self, active: bool) -> Result<(), BackendError> {
+        if active {
+            if self.rtt_quirk_checked { return Ok(()); }
+            // Query under catch: older servers and other adapter drivers can
+            // lack this command. Do not alter their configuration.
+            let state = self.tcl("if {[catch {cmsis-dap quirk} edt_q]} {set edt_q unsupported}; set edt_q")?;
+            let original = match state.trim() {
+                "enabled" => true,
+                "disabled" => false,
+                _ => { self.rtt_quirk_checked = true; return Ok(()); }
+            };
+            if !original {
+                check_inband_error(&self.tcl("cmsis-dap quirk enable")?)?;
+                eprintln!("[openocd] RTT: CMSIS-DAP quirk enabled (one pending SWD packet)");
+            }
+            self.rtt_quirk_original = Some(original);
+            self.rtt_quirk_checked = true;
+        } else {
+            self.rtt_quirk_checked = false;
+            if let Some(original) = self.rtt_quirk_original.take() {
+                if !original && self.stream.is_some() {
+                    check_inband_error(&self.tcl("cmsis-dap quirk disable")?)?;
+                    eprintln!("[openocd] RTT stopped: restored CMSIS-DAP quirk disabled");
+                }
+            }
+        }
+        Ok(())
     }
 
     /// 注意：**本实现不做 probe-rs 那样的 `memory_regions()` 越界预检** ——
@@ -398,7 +443,11 @@ impl DebugBackend for OpenOcdBackend {
         }
         if addr.is_multiple_of(4) && len.is_multiple_of(4) {
             let words = len / 4;
-            if let Ok(resp) = self.tcl(&format!("read_memory 0x{addr:x} 32 {words}")) {
+            let response = self.tcl(&format!("read_memory 0x{addr:x} 32 {words}"));
+            if let Err(e) = &response {
+                if e.is_fatal() { return Err(response.unwrap_err()); }
+            }
+            if let Ok(resp) = response {
                 let lower = resp.to_lowercase();
                 if !lower.contains("error") && !lower.contains("failed") && !lower.contains("invalid command") {
                     let u32s = parse_u32_tokens(&resp);
@@ -1130,6 +1179,72 @@ mod tests {
         assert!(error.is_fatal());
         assert!(!backend.is_connected());
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn aligned_read_preserves_the_original_transport_failure() {
+        let (mut backend, worker) = failing_tcl_backend(true);
+        let error = backend.read_bytes(0x20000000, 256).unwrap_err();
+        assert!(error.is_fatal());
+        assert!(error.to_string().contains("command=read_memory 0x20000000 32 64"));
+        assert!(!backend.is_connected());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn shared_disconnect_sends_neither_exit_nor_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut commands = Vec::new();
+            stream.read_to_end(&mut commands).unwrap();
+            assert!(commands.is_empty());
+        });
+        let mut backend = super::OpenOcdBackend::new("unused".into(), "".into(), None, 4_000_000);
+        backend.stream = Some(BufReader::new(TcpStream::connect(address).unwrap()));
+        backend.disconnect();
+        assert!(!backend.is_connected());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rtt_quirk_is_temporary_idempotent_and_preserves_other_adapter_settings() {
+        for initial in ["disabled", "enabled", "unsupported"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut commands = Vec::new();
+                loop {
+                    let mut request = Vec::new();
+                    if reader.read_until(super::FRAME, &mut request).unwrap_or(0) == 0 { break; }
+                    request.pop();
+                    let command = String::from_utf8(request).unwrap();
+                    let response = if command.contains("catch {cmsis-dap quirk}") { initial } else { "" };
+                    stream.write_all(format!("{response}\x1a").as_bytes()).unwrap();
+                    commands.push(command);
+                }
+                commands
+            });
+            let mut backend = super::OpenOcdBackend::new("unused".into(), "".into(), None, 4_000_000);
+            backend.stream = Some(BufReader::new(TcpStream::connect(address).unwrap()));
+            backend.configure_buffered_scope(true).unwrap();
+            backend.configure_buffered_scope(true).unwrap();
+            backend.configure_buffered_scope(false).unwrap();
+            backend.disconnect();
+            let commands = worker.join().unwrap();
+            assert_eq!(commands.iter().filter(|s| s.contains("catch")).count(), 1);
+            if initial == "disabled" {
+                assert_eq!(commands.len(), 3);
+                assert_eq!(&commands[1..], &["cmsis-dap quirk enable", "cmsis-dap quirk disable"]);
+            } else {
+                assert_eq!(commands.len(), 1, "originally enabled or other adapter must stay unchanged");
+            }
+        }
     }
 
     #[test]

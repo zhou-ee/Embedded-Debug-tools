@@ -12,6 +12,10 @@ struct RecordedState {
     halted: bool,
     burst: BurstFrames,
     watch_burst: Vec<Vec<Vec<u8>>>,
+    reads: Vec<(u64, usize)>,
+    short_read_at: Option<u64>,
+    fail_write_at: Option<u64>,
+    scope_stops: usize,
 }
 
 struct RecordingBackend {
@@ -35,9 +39,18 @@ impl DebugBackend for RecordingBackend {
     fn supports_watch_interleave(&self) -> bool {
         true
     }
+    fn scope_stream_stop(&mut self) {
+        self.state.lock().unwrap().scope_stops += 1;
+    }
     fn read_bytes(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, BackendError> {
-        let state = self.state.lock().unwrap();
-        Ok((0..len)
+        let mut state = self.state.lock().unwrap();
+        state.reads.push((addr, len));
+        let n = if state.short_read_at == Some(addr) {
+            len.saturating_sub(1)
+        } else {
+            len
+        };
+        Ok((0..n)
             .map(|i| {
                 let address = addr + i as u64;
                 let word = state.words.get(&(address & !3)).copied().unwrap_or(0);
@@ -46,10 +59,15 @@ impl DebugBackend for RecordingBackend {
             .collect())
     }
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), BackendError> {
-        assert_eq!(data.len(), 4);
-        let value = u32::from_le_bytes(data.try_into().unwrap());
         let mut state = self.state.lock().unwrap();
-        state.words.insert(addr, value);
+        if state.fail_write_at == Some(addr) {
+            return Err(BackendError::Transfer("deliberate write failure".into()));
+        }
+        put_bytes(&mut state, addr, data);
+        let mut first = [0u8; 4];
+        let count = data.len().min(4);
+        first[..count].copy_from_slice(&data[..count]);
+        let value = u32::from_le_bytes(first);
         state.writes.push((addr, value));
         Ok(())
     }
@@ -197,7 +215,12 @@ fn externally_replaced_owned_comparator_is_preserved_when_clearing() {
 #[test]
 fn watchpoint_allocation_uses_only_free_slots_and_reports_shortage() {
     let (mut engine, state, events) = engine(true);
-    set_comparator(&mut state.lock().unwrap(), 0, 0x20001000, dwt::DWT_FN_DATA_RW_4B);
+    set_comparator(
+        &mut state.lock().unwrap(),
+        0,
+        0x20001000,
+        dwt::DWT_FN_DATA_RW_4B,
+    );
     engine.program_watchpoints(&[0x20002000, 0x20002004, 0x20002008, 0x2000200c]);
     assert_eq!(
         engine.owned_watchpoints,
@@ -342,7 +365,10 @@ fn drain_commands_budget_caps_per_round_and_reports_pending() {
     }
     // 首轮预算（32 条）耗尽 → 报告仍有积压；次轮消费剩余 8 条 → 队列已空
     assert!(eng.drain_commands(), "首轮预算耗尽应返回 true（仍有积压）");
-    assert!(!eng.drain_commands(), "次轮消费剩余后应返回 false（队列空）");
+    assert!(
+        !eng.drain_commands(),
+        "次轮消费剩余后应返回 false（队列空）"
+    );
     assert!(
         !eng.shutdown,
         "命令应被真实消费（SetSymbolRefs 已生效）且不触发关机"
@@ -367,8 +393,14 @@ fn watch_interleave_emits_latest_watch_data_and_sets_flag() {
     // 插帧监视数据：块 [0x20000004+4B] 一帧有效一帧失败（空字节）
     *state.lock().unwrap() = RecordedState {
         burst: vec![
-            (Duration::from_millis(1), vec![2.5f32.to_le_bytes().to_vec()]),
-            (Duration::from_millis(2), vec![3.5f32.to_le_bytes().to_vec()]),
+            (
+                Duration::from_millis(1),
+                vec![2.5f32.to_le_bytes().to_vec()],
+            ),
+            (
+                Duration::from_millis(2),
+                vec![3.5f32.to_le_bytes().to_vec()],
+            ),
         ],
         watch_burst: vec![
             vec![1.0f32.to_le_bytes().to_vec()],
@@ -378,13 +410,20 @@ fn watch_interleave_emits_latest_watch_data_and_sets_flag() {
         ..Default::default()
     };
     engine.sample_scope();
-    assert!(engine.watch_interleave_active, "示波 1kHz > 监视 5Hz 应插帧");
+    assert!(
+        engine.watch_interleave_active,
+        "示波 1kHz > 监视 5Hz 应插帧"
+    );
     let mut saw_watch = false;
     for event in events.try_iter() {
         if let Event::WatchData { values, halted } = event {
             saw_watch = true;
             assert!(!halted);
-            assert_eq!(values["live_val"], 2.0f32.to_le_bytes(), "只推最后一帧监视值");
+            assert_eq!(
+                values["live_val"],
+                2.0f32.to_le_bytes(),
+                "只推最后一帧监视值"
+            );
         }
     }
     assert!(saw_watch, "插帧监视读应产生 WatchData");
@@ -410,4 +449,710 @@ fn repeated_targets_and_frequency_do_not_restart_warmup_or_drop_frames() {
     engine.handle_command(Command::SetScopeFreq(200.0));
     assert!(engine.scope_discard_until.is_none());
     assert_eq!(engine.scope_buffer.len(), 1);
+}
+
+// RTT transport regressions: bounded ring offsets, wrap and failed ACKs.
+fn put_bytes(state: &mut RecordedState, addr: u64, bytes: &[u8]) {
+    for (i, byte) in bytes.iter().enumerate() {
+        let a = addr + i as u64;
+        let shift = (a & 3) * 8;
+        let word = state.words.entry(a & !3).or_default();
+        *word = (*word & !(0xff << shift)) | (u32::from(*byte) << shift);
+    }
+}
+fn edt_frame(kind: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
+    let mut f = vec![
+        0xa5,
+        0x5a,
+        kind,
+        seq,
+        payload.len() as u8,
+        (payload.len() >> 8) as u8,
+    ];
+    f.extend(payload);
+    let mut crc = 0xffffu16;
+    for &b in &f[2..] {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    f.extend(crc.to_le_bytes());
+    f
+}
+fn rtt_fixture(rd: u32, data: &[u8]) -> (RecordingBackend, Arc<Mutex<RecordedState>>) {
+    let state = Arc::new(Mutex::new(RecordedState::default()));
+    {
+        let mut s = state.lock().unwrap();
+        put_bytes(&mut s, 0x20000000, b"SEGGER RTT\0\0\0\0\0\0");
+        s.words.insert(0x20000010, 3);
+        s.words.insert(0x20000014, 2);
+        s.words.insert(0x2000001c, 0x20001000);
+        s.words.insert(0x20000020, 1024);
+        s.words.insert(0x20000024, (rd + data.len() as u32) % 1024);
+        s.words.insert(0x20000028, rd);
+        for (i, b) in data.iter().enumerate() {
+            put_bytes(
+                &mut s,
+                0x20001000 + (u64::from(rd) + i as u64) % 1024,
+                &[*b],
+            );
+        }
+    }
+    (
+        RecordingBackend {
+            shared: true,
+            state: state.clone(),
+        },
+        state,
+    )
+}
+#[test]
+fn rtt_wrap_preserves_config_scope_and_log_with_one_consumer() {
+    let mut data = edt_frame(2, 254, &[3, 0xe8, 3, 0, 0, 0, 0, 0]);
+    data.extend(edt_frame(4, 255, b"alive"));
+    data.extend(edt_frame(1, 0, &[0; 12]));
+    let (mut b, state) = rtt_fixture(1010, &data);
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    assert_eq!(
+        p.scope.rd_off, 1010,
+        "attach must preserve queued bytes, including CONFIG"
+    );
+    let (frames, lines) = p.poll(&mut b).unwrap();
+    assert_eq!(
+        frames.iter().map(|f| f.kind).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    assert_eq!(lines, vec!["alive"]);
+    assert_eq!(p.scope.frames_lost, 0);
+    assert_eq!(p.bad_frames(), 0);
+    assert_eq!(
+        state.lock().unwrap().writes,
+        vec![
+            (0x20000028, 0),
+            (0x20000028, (1010 + data.len() as u32) % 1024)
+        ]
+    );
+    assert!(p.poll(&mut b).unwrap().0.is_empty());
+    assert_eq!(
+        state.lock().unwrap().writes.len(),
+        2,
+        "mixed buffer has only one consumer"
+    );
+}
+#[test]
+fn rtt_multi_chunk_wrap_does_not_skip_bytes() {
+    let payload = vec![b'x'; 800];
+    let (mut b, _) = rtt_fixture(900, &edt_frame(4, 1, &payload));
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    let (_, lines) = p.poll(&mut b).unwrap();
+    assert_eq!(lines, vec!["x".repeat(800)]);
+    assert_eq!(p.bad_frames(), 0);
+}
+#[test]
+fn named_scope_survives_log_failure_and_does_not_consume_terminal() {
+    let data = edt_frame(5, 1, &[0; 16]);
+    let log = edt_frame(4, 1, b"message");
+    let (mut b, state) = rtt_fixture(0, &edt_frame(4, 1, b"terminal"));
+    {
+        let mut s = state.lock().unwrap();
+        for (desc, name, buffer, bytes) in [
+            (0x20000030, 0x08000100, 0x20002000, data.as_slice()),
+            (0x20000048, 0x08000120, 0x20003000, log.as_slice()),
+        ] {
+            for (offset, value) in [
+                (0, name),
+                (4, buffer),
+                (8, 1024),
+                (12, bytes.len() as u32),
+                (16, 0),
+            ] {
+                s.words.insert(desc + offset, value);
+            }
+            put_bytes(&mut s, u64::from(buffer), bytes);
+        }
+        put_bytes(&mut s, 0x08000100, b"EDT_SCOPE\0");
+        put_bytes(&mut s, 0x08000120, b"EDT_LOG\0");
+    }
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    assert_eq!(p.scope.name, "EDT_SCOPE");
+    {
+        let mut s = state.lock().unwrap();
+        s.reads.clear();
+        s.short_read_at = Some(0x20003000);
+    }
+    let (frames, lines) = p.poll(&mut b).unwrap();
+    assert_eq!(
+        frames.len(),
+        1,
+        "ACKed scope frames must survive a separate log failure"
+    );
+    assert!(lines.is_empty());
+    assert!(p.log_error.take().unwrap().contains("short read"));
+    let s = state.lock().unwrap();
+    assert_eq!(s.writes, vec![(0x20000040, data.len() as u32)]);
+    assert!(!s
+        .reads
+        .iter()
+        .any(|(a, _)| *a == 0x20000024 || *a == 0x20001000));
+    drop(s);
+    state.lock().unwrap().reads.clear();
+    assert!(p.poll(&mut b).unwrap().0.is_empty());
+    assert_eq!(
+        state.lock().unwrap().reads,
+        vec![(0x2000003c, 4)],
+        "empty log channel must not be polled on every scope tick"
+    );
+}
+#[test]
+fn rtt_short_read_and_failed_ack_leave_cursor_uncommitted() {
+    let data = edt_frame(1, 1, &[0; 12]);
+    let (mut b, state) = rtt_fixture(0, &data);
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    state.lock().unwrap().short_read_at = Some(0x20001000);
+    assert!(p.poll(&mut b).unwrap().0.is_empty());
+    assert!(p.scope.read_error.take().unwrap().contains("short read"));
+    assert_eq!(p.scope.rd_off, 0);
+    assert!(state.lock().unwrap().writes.is_empty());
+    {
+        let mut s = state.lock().unwrap();
+        s.short_read_at = None;
+        s.fail_write_at = Some(0x20000028);
+    }
+    assert!(p.poll(&mut b).unwrap().0.is_empty());
+    assert!(p.scope.read_error.take().unwrap().contains("ACK failed"));
+    assert_eq!(p.scope.rd_off, 0);
+    state.lock().unwrap().fail_write_at = None;
+    assert_eq!(p.poll(&mut b).unwrap().0.len(), 1);
+    assert_eq!(p.bad_frames(), 0);
+}
+#[test]
+fn wrapped_partial_frame_survives_a_later_read_failure() {
+    let data = edt_frame(1, 1, &[0; 12]);
+    let (mut b, state) = rtt_fixture(1010, &data);
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    state.lock().unwrap().short_read_at = Some(0x20001000);
+    assert!(p.poll(&mut b).unwrap().0.is_empty());
+    assert_eq!(
+        p.scope.rd_off, 0,
+        "successful prefix must release ring capacity"
+    );
+    assert!(p.scope.read_error.take().unwrap().contains("short read"));
+    assert_eq!(state.lock().unwrap().writes, vec![(0x20000028, 0)]);
+    state.lock().unwrap().short_read_at = None;
+    assert_eq!(
+        p.poll(&mut b).unwrap().0.len(),
+        1,
+        "prefix must remain in decoder after later block fails"
+    );
+    assert_eq!(p.scope.rd_off, 6);
+    assert_eq!(p.bad_frames(), 0);
+}
+#[test]
+fn rtt_invalid_offsets_are_rejected_before_allocating_or_reading_ring() {
+    let (mut b, state) = rtt_fixture(0, &[]);
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    {
+        let mut s = state.lock().unwrap();
+        s.words.insert(0x20000024, u32::MAX);
+        s.reads.clear();
+    }
+    assert!(p.poll(&mut b).is_err());
+    let s = state.lock().unwrap();
+    assert_eq!(s.reads, vec![(0x20000024, 4)]);
+    assert!(s.writes.is_empty());
+}
+#[test]
+fn decoder_preserves_sync_split_and_counts_exact_seq_loss() {
+    let frame = edt_frame(1, 4, &[0; 12]);
+    let mut d = edt_source::FrameDecoder::new();
+    assert!(d.feed(&[0, 9, 0xa5]).is_empty());
+    assert_eq!(d.feed(&frame[1..]).len(), 1);
+    let mut bytes = edt_frame(1, 254, &[0; 12]);
+    bytes.extend(edt_frame(1, 1, &[0; 12])); // missing 255 and 0
+    let (mut b, _) = rtt_fixture(0, &bytes);
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    assert_eq!(p.poll(&mut b).unwrap().0.len(), 2);
+    assert_eq!(p.scope.frames_lost, 2);
+}
+#[test]
+fn rtt_signature_can_cross_scan_chunk_boundary() {
+    let (mut b, state) = rtt_fixture(0, &[]);
+    {
+        let mut s = state.lock().unwrap();
+        put_bytes(&mut s, 0x20000000, &[0; 16]);
+        put_bytes(&mut s, 0x200000fc, b"SEGGER RTT\0\0\0\0\0\0");
+    }
+    assert_eq!(
+        edt_source::find_control_block(&mut b, 0x20000000, 1024),
+        Some(0x200000fc)
+    );
+}
+#[test]
+fn indexed_samples_expose_target_loss_without_host_delay_gaps_and_use_config_rate() {
+    let (mut e, _, events) = engine(true);
+    e.scope_source_kind = 1;
+    e.scope_freq = 1000.0;
+    e.scope_targets = vec![ScopeTarget {
+        addr: 0x20002000,
+        size: 4,
+    }];
+    let mut frames = vec![edt_source::Frame {
+        kind: 2,
+        seq: 0,
+        payload: edt_config(200, &[0x20002000]),
+    }];
+    for (seq, index) in [100u32, 101, 104, 104].iter().enumerate() {
+        let mut payload = index.to_le_bytes().to_vec();
+        payload.extend(1.25f32.to_le_bytes());
+        frames.push(edt_source::Frame {
+            kind: 5,
+            seq: seq as u8 + 1,
+            payload,
+        });
+    }
+    e.ingest_scope_edt(frames);
+    assert_eq!(e.scope_buffer.len(), 3);
+    assert_eq!(e.rtt_clock.samples_lost, 2);
+    assert!(((e.scope_buffer[1].t - e.scope_buffer[0].t) - 0.005).abs() < 1e-9);
+    assert!(((e.scope_buffer[2].t - e.scope_buffer[1].t) - 0.015).abs() < 1e-9);
+    e.flush_scope();
+    assert!(events.try_iter().any(|v| matches!(v, Event::ScopeData { interval_us: 5000, seq0: 0, samples } if samples.len() == 3)));
+    let mut c = edt_source::SampleClock::default();
+    assert_eq!(c.sample(2.0, 1000.0, Some(u32::MAX)), Some(2.0));
+    assert_eq!(c.sample(3.0, 1000.0, Some(0)), Some(2.001));
+    assert_eq!(c.samples_lost, 0);
+}
+
+#[test]
+fn switching_scope_source_stops_old_pipeline_and_resets_edt_clock() {
+    let (mut e, state, _) = engine(true);
+    e.stream_started = true;
+    e.watch_interleave_active = true;
+    e.rtt_clock.sample(1.0, 200.0, Some(100));
+    e.rtt_clock.sample(2.0, 200.0, Some(110));
+    e.rtt_rate_hz = 200.0;
+    e.scope_buffer.push(ScopeSample {
+        t: 3.0,
+        values: HashMap::new(),
+    });
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 921600,
+    });
+    assert_eq!(state.lock().unwrap().scope_stops, 1);
+    assert!(!e.stream_started);
+    assert!(!e.watch_interleave_active);
+    assert!(e.stream_dirty);
+    assert!(e.scope_buffer.is_empty());
+    assert_eq!(e.rtt_clock.samples_lost, 0);
+    assert_eq!(e.rtt_rate_hz, 1000.0);
+    assert_eq!(e.rtt_clock.sample(5.0, 1000.0, Some(110)), Some(5.0));
+}
+
+#[test]
+fn edt_startup_drains_stale_samples_but_preserves_config_and_active_loss() {
+    let (mut e, _, _) = engine(true);
+    e.scope_source_kind = 1;
+    e.scope_targets = vec![ScopeTarget {
+        addr: 0x20002000,
+        size: 4,
+    }];
+    e.scope_discard_until = Some(Instant::now() + Duration::from_millis(150));
+    let sample = |index: u32| {
+        let mut payload = index.to_le_bytes().to_vec();
+        payload.extend(1.25f32.to_le_bytes());
+        edt_source::Frame {
+            kind: 5,
+            seq: 1,
+            payload,
+        }
+    };
+    e.ingest_scope_edt(vec![
+        edt_source::Frame {
+            kind: 2,
+            seq: 0,
+            payload: edt_config(200, &[0x20002000]),
+        },
+        sample(10),
+    ]);
+    assert_eq!(e.rtt_rate_hz, 200.0);
+    assert!(e.scope_buffer.is_empty());
+    assert!(!e.rtt_clock.is_started());
+    e.scope_discard_until = None;
+    e.ingest_scope_edt(vec![sample(100000), sample(100003)]);
+    assert_eq!(e.scope_buffer.len(), 2);
+    assert_eq!(
+        e.rtt_clock.samples_lost, 2,
+        "warmup must not mask loss after recording starts"
+    );
+    assert!((e.scope_buffer[1].t - e.scope_buffer[0].t - 0.015).abs() < 1e-9);
+}
+
+fn edt_config(rate_hz: u32, addresses: &[u32]) -> Vec<u8> {
+    let mut bytes = vec![addresses.len() as u8];
+    bytes.extend(rate_hz.to_le_bytes());
+    bytes.extend([1, 4, 0]);
+    for addr in addresses {
+        bytes.extend(addr.to_le_bytes());
+    }
+    bytes
+}
+
+fn edt_sample(index: u32, values: &[f32]) -> edt_source::Frame {
+    let mut payload = index.to_le_bytes().to_vec();
+    for value in values {
+        payload.extend(value.to_le_bytes());
+    }
+    edt_source::Frame {
+        kind: 5,
+        seq: 1,
+        payload,
+    }
+}
+
+#[test]
+fn edt_four_channels_are_bound_by_address_across_remove_reorder_and_add() {
+    let (mut e, _, _) = engine(true);
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    let target = |addr| ScopeTarget { addr, size: 4 };
+    let addresses = [0x20002000, 0x20002004, 0x20002008, 0x2000200c];
+    // Start with the fourth firmware channel first in the UI.
+    e.handle_command(Command::UpdateScopeTargets(vec![
+        target(addresses[3].into()),
+        target(addresses[0].into()),
+        target(addresses[1].into()),
+        target(addresses[2].into()),
+    ]));
+    e.ingest_scope_edt(vec![
+        edt_source::Frame {
+            kind: 2,
+            seq: 0,
+            payload: edt_config(1000, &addresses),
+        },
+        edt_sample(1, &[1.0, 2.0, 3.0, 4.0]),
+    ]);
+    let value = |e: &Engine, addr: u32| {
+        f32::from_le_bytes(
+            e.scope_buffer.last().unwrap().values[&format!("0x{addr:08x}")]
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        )
+    };
+    assert_eq!(value(&e, addresses[3]), 4.0);
+    assert_eq!(value(&e, addresses[0]), 1.0);
+    e.handle_command(Command::UpdateScopeTargets(vec![
+        target(addresses[2].into()),
+        target(addresses[3].into()),
+    ]));
+    e.ingest_scope_edt(vec![edt_sample(2, &[10.0, 20.0, 30.0, 40.0])]);
+    assert_eq!(value(&e, addresses[2]), 30.0);
+    assert_eq!(value(&e, addresses[3]), 40.0);
+    e.handle_command(Command::UpdateScopeTargets(vec![
+        target(addresses[3].into()),
+        target(addresses[1].into()),
+        target(0x20002010),
+    ]));
+    e.ingest_scope_edt(vec![edt_sample(3, &[100.0, 200.0, 300.0, 400.0])]);
+    assert_eq!(value(&e, addresses[3]), 400.0);
+    assert_eq!(value(&e, addresses[1]), 200.0);
+    assert!(e.scope_buffer.last().unwrap().values["0x20002010"].is_empty());
+    assert!(e
+        .rtt_mapping_warning
+        .as_ref()
+        .unwrap()
+        .contains("0x20002010"));
+}
+
+#[test]
+fn edt_legacy_or_missing_address_map_cannot_mislabel_other_variables() {
+    let (mut e, _, events) = engine(true);
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: 0x20002000,
+        size: 4,
+    }]));
+    e.ingest_scope_edt(vec![edt_sample(1, &[77.0])]);
+    assert!(
+        e.scope_buffer.is_empty(),
+        "wait for CONFIG rather than assume a mapping"
+    );
+    e.ingest_scope_edt(vec![
+        edt_source::Frame {
+            kind: 2,
+            seq: 0,
+            payload: vec![1, 232, 3, 0, 0, 0, 0, 0],
+        },
+        edt_sample(2, &[77.0]),
+    ]);
+    assert!(e.scope_buffer[0].values["0x20002000"].is_empty());
+    assert!(events
+        .try_iter()
+        .any(|v| matches!(v, Event::Log { message } if message.contains("未声明变量地址"))));
+}
+
+#[test]
+fn edt_eight_channels_and_config_changes_are_validated() {
+    let (mut e, _, _) = engine(true);
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    let addresses: Vec<u32> = (0..8).map(|i| 0x20002000 + i * 4).collect();
+    e.handle_command(Command::UpdateScopeTargets(
+        addresses
+            .iter()
+            .rev()
+            .map(|a| ScopeTarget {
+                addr: u64::from(*a),
+                size: 4,
+            })
+            .collect(),
+    ));
+    e.ingest_scope_edt(vec![
+        edt_source::Frame {
+            kind: 2,
+            seq: 0,
+            payload: edt_config(1000, &addresses),
+        },
+        edt_sample(1, &[1., 2., 3., 4., 5., 6., 7., 8.]),
+    ]);
+    assert_eq!(e.scope_buffer[0].values["0x2000201c"], 8f32.to_le_bytes());
+    let before = e.scope_buffer.len();
+    e.ingest_scope_edt(vec![edt_sample(2, &[1., 2., 3.])]);
+    assert_eq!(
+        e.scope_buffer.len(),
+        before,
+        "frame channel count must match CONFIG"
+    );
+    e.ingest_scope_edt(vec![
+        edt_source::Frame {
+            kind: 2,
+            seq: 0,
+            payload: edt_config(200, &[addresses[7]]),
+        },
+        edt_sample(3, &[99.]),
+    ]);
+    assert_eq!(e.scope_buffer[0].values["0x2000201c"], 99f32.to_le_bytes());
+    assert!(e.scope_buffer[0].values["0x20002000"].is_empty());
+    // A truncated new CONFIG invalidates the previous map.
+    let mut bad = edt_config(200, &[addresses[0]]);
+    bad.pop();
+    e.ingest_scope_edt(vec![
+        edt_source::Frame {
+            kind: 2,
+            seq: 0,
+            payload: bad,
+        },
+        edt_sample(4, &[123.]),
+    ]);
+    assert!(e.rtt_config.is_none());
+    assert_eq!(e.scope_buffer.len(), 1);
+    for count in [0u8, 9] {
+        let mut bytes = edt_config(1000, &[addresses[0]]);
+        bytes[0] = count;
+        assert!(edt_source::StreamConfig::parse(&bytes).is_err());
+    }
+}
+
+fn control_fixture(wr: u32, rd: u32) -> (RecordingBackend, Arc<Mutex<RecordedState>>) {
+    let (b, state) = rtt_fixture(0, &[]);
+    {
+        let mut s = state.lock().unwrap();
+        for (offset, value) in [
+            (0, 0x08000180),
+            (4, 0x20004000),
+            (8, 256),
+            (12, wr),
+            (16, rd),
+        ] {
+            s.words.insert(0x20000078 + offset, value);
+        }
+        put_bytes(&mut s, 0x08000180, b"EDT_CTRL\0");
+    }
+    (b, state)
+}
+
+fn raw_config(generation: u32, rate: u32, targets: &[(u32, u32)]) -> edt_source::Frame {
+    let mut payload = vec![targets.len() as u8];
+    payload.extend(rate.to_le_bytes());
+    payload.extend([2, 8, 0]);
+    payload.extend(generation.to_le_bytes());
+    for (addr, size) in targets {
+        payload.extend(addr.to_le_bytes());
+        payload.extend(size.to_le_bytes());
+    }
+    edt_source::Frame {
+        kind: 2,
+        seq: 0,
+        payload,
+    }
+}
+
+fn raw_sample(generation: u32, index: u32, data: &[u8]) -> edt_source::Frame {
+    let mut payload = index.to_le_bytes().to_vec();
+    payload.extend(generation.to_le_bytes());
+    payload.extend(data);
+    edt_source::Frame {
+        kind: edt_source::TYPE_SCOPE_RAW,
+        seq: 1,
+        payload,
+    }
+}
+
+#[test]
+fn rtt_control_wrap_is_atomic_and_does_not_publish_partial_write() {
+    let (mut b, state) = control_fixture(240, 220);
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    assert_eq!(p.control.as_ref().unwrap().name, "EDT_CTRL");
+    let frame = edt_source::selection_frame(42, 1000, &[(0x20005000, 4); 4]);
+    state.lock().unwrap().fail_write_at = Some(0x20004000);
+    assert!(p.send_selection(&mut b, &frame).is_err());
+    assert_eq!(
+        state.lock().unwrap().words[&0x20000084],
+        240,
+        "WrOff must stay unpublished"
+    );
+    state.lock().unwrap().fail_write_at = None;
+    assert!(p.send_selection(&mut b, &frame).unwrap());
+    let mut bytes = b.read_bytes(0x200040f0, 16).unwrap();
+    bytes.extend(b.read_bytes(0x20004000, frame.len() - 16).unwrap());
+    assert_eq!(bytes, frame);
+    assert_eq!(
+        state.lock().unwrap().words[&0x20000084],
+        (240 + frame.len() as u32) % 256
+    );
+    let decoded = edt_source::FrameDecoder::new().feed(&bytes);
+    assert_eq!(decoded[0].kind, edt_source::TYPE_SELECT);
+    assert_eq!(decoded[0].payload[1], 4);
+    state
+        .lock()
+        .unwrap()
+        .words
+        .insert(0x20000088, (240 + frame.len() as u32 + 1) % 256);
+    state.lock().unwrap().writes.clear();
+    assert!(!p.send_selection(&mut b, &frame).unwrap());
+    assert!(
+        state.lock().unwrap().writes.is_empty(),
+        "full control ring is retried without overwrite"
+    );
+}
+
+#[test]
+fn dynamic_edt_selects_fourth_variable_and_rejects_stale_generation() {
+    let (mut b, _) = control_fixture(0, 0);
+    let p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    let (mut e, _, _) = engine(true);
+    e.backend = Some(Box::new(b));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.rtt_poller = Some(p);
+    let targets = [
+        (0x20005000, 4),
+        (0x20005004, 4),
+        (0x20005008, 4),
+        (0x2000500c, 4),
+    ];
+    e.handle_command(Command::UpdateScopeTargets(
+        targets
+            .iter()
+            .map(|(addr, size)| ScopeTarget {
+                addr: u64::from(*addr),
+                size: *size,
+            })
+            .collect(),
+    ));
+    let generation = e.rtt_request_generation;
+    e.ingest_scope_edt(vec![raw_config(generation.wrapping_sub(1), 1000, &targets)]);
+    assert!(e.rtt_config.is_none());
+    assert!(e.rtt_selection_dirty);
+    e.ingest_scope_edt(vec![raw_config(generation, 1000, &targets)]);
+    assert!(!e.rtt_selection_dirty);
+    let mut data = Vec::new();
+    for v in [1f32, 2., 3., 4.] {
+        data.extend(v.to_le_bytes());
+    }
+    e.ingest_scope_edt(vec![
+        raw_sample(generation.wrapping_sub(1), 1, &data),
+        raw_sample(generation, 1, &data),
+    ]);
+    assert_eq!(e.scope_buffer.len(), 1);
+    assert_eq!(e.scope_buffer[0].values["0x2000500c"], 4f32.to_le_bytes());
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: 0x2000500c,
+        size: 4,
+    }]));
+    assert!(e.scope_buffer.is_empty());
+    e.ingest_scope_edt(vec![raw_sample(generation, 2, &data)]);
+    assert!(
+        e.scope_buffer.is_empty(),
+        "queued old samples must not become the new selection"
+    );
+    let newer = e.rtt_request_generation;
+    e.ingest_scope_edt(vec![
+        raw_config(newer, 200, &targets[3..]),
+        raw_sample(newer, 1, &9f32.to_le_bytes()),
+    ]);
+    assert_eq!(e.scope_buffer[0].values["0x2000500c"], 9f32.to_le_bytes());
+    assert_eq!(e.rtt_rate_hz, 200.0);
+}
+
+#[test]
+fn dynamic_edt_preserves_raw_integer_and_float_widths() {
+    let (mut e, _, _) = engine(true);
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    let targets = [
+        (0x20005000, 1),
+        (0x20005008, 2),
+        (0x20005010, 4),
+        (0x20005018, 8),
+    ];
+    e.handle_command(Command::UpdateScopeTargets(
+        targets
+            .iter()
+            .rev()
+            .map(|(addr, size)| ScopeTarget {
+                addr: u64::from(*addr),
+                size: *size,
+            })
+            .collect(),
+    ));
+    let mut data = vec![127u8];
+    data.extend((-123i16).to_le_bytes());
+    data.extend(2.5f32.to_le_bytes());
+    data.extend(0x0123456789abcdefu64.to_le_bytes());
+    e.ingest_scope_edt(vec![
+        raw_config(42, 1000, &targets),
+        raw_sample(42, 1, &data),
+    ]);
+    let sample = &e.scope_buffer[0];
+    assert_eq!(sample.values["0x20005000"], vec![127]);
+    assert_eq!(sample.values["0x20005008"], (-123i16).to_le_bytes());
+    assert_eq!(sample.values["0x20005010"], 2.5f32.to_le_bytes());
+    assert_eq!(
+        sample.values["0x20005018"],
+        0x0123456789abcdefu64.to_le_bytes()
+    );
 }

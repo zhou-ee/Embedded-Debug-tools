@@ -20,11 +20,9 @@ impl UartSource {
     /// 打开串口并配置波特率（8N1）。失败返回错误描述。
     pub fn open(port: &str, baud: u32) -> Result<Self, String> {
         use windows_sys::Win32::Devices::Communication::{
-            BuildCommDCBW, SetCommState, SetCommTimeouts, DCB, COMMTIMEOUTS,
+            BuildCommDCBW, SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB,
         };
-        use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, OPEN_EXISTING,
-        };
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
         const GENERIC_READ: u32 = 0x8000_0000;
         const GENERIC_WRITE: u32 = 0x4000_0000;
         // COM 口大于 9 需 \\.\ 前缀；统一加前缀最稳妥
@@ -45,6 +43,15 @@ impl UartSource {
         if handle.is_null() || handle as usize == usize::MAX {
             return Err(format!("串口 {port} 打开失败（被占用或不存在）"));
         }
+        // 先取得所有权，配置任一步失败也由 Drop 释放串口。
+        let source = Self {
+            handle,
+            port: port.to_string(),
+            baud,
+            decoder: edt_source::FrameDecoder::new(),
+            frames_lost: 0,
+            last_seq: None,
+        };
         let dcb_str: Vec<u16> = format!("baud={baud} parity=n data=8 stop=1")
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -66,14 +73,7 @@ impl UartSource {
                 return Err("SetCommTimeouts 失败".into());
             }
         }
-        Ok(Self {
-            handle,
-            port: port.to_string(),
-            baud,
-            decoder: edt_source::FrameDecoder::new(),
-            frames_lost: 0,
-            last_seq: None,
-        })
+        Ok(source)
     }
 
     /// 非阻塞读取当前可用的全部字节并解帧（引擎循环驱动）。
@@ -81,21 +81,40 @@ impl UartSource {
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
         let mut buf = [0u8; 4096];
         let mut read: u32 = 0;
-        let got = unsafe { ReadFile(self.handle as _, buf.as_mut_ptr(), buf.len() as u32, &mut read, std::ptr::null_mut()) };
+        let got = unsafe {
+            ReadFile(
+                self.handle as _,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
         if got == 0 || read == 0 {
             return Vec::new();
         }
         let mut frames = self.decoder.feed(&buf[..read as usize]);
         for f in &frames {
-            match self.last_seq {
-                Some(prev) if f.seq != prev.wrapping_add(1) => {
-                    self.frames_lost += f.seq.wrapping_sub(prev) as u32;
+            if f.kind != edt_source::TYPE_CONFIG {
+                if let Some(prev) = self.last_seq {
+                    self.frames_lost = self
+                        .frames_lost
+                        .saturating_add(u32::from(f.seq.wrapping_sub(prev.wrapping_add(1))));
                 }
-                _ => {}
             }
             self.last_seq = Some(f.seq);
         }
-        frames.retain(|f| f.kind == edt_source::TYPE_SCOPE || f.kind == edt_source::TYPE_LOG);
+        frames.retain(|f| {
+            matches!(
+                f.kind,
+                edt_source::TYPE_SCOPE
+                    | edt_source::TYPE_SCOPE_INDEXED
+                    | edt_source::TYPE_SCOPE_RAW
+                    | edt_source::TYPE_CONFIG
+                    | edt_source::TYPE_LOG
+                    | edt_source::TYPE_CONTROL_ERROR
+            )
+        });
         frames
     }
 }

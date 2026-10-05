@@ -91,6 +91,16 @@ class Agent:
             ev, self.events = self.events, []
         return ev
 
+    def close(self):
+        # makefile() in the reader retains the descriptor after sock.close().
+        # shutdown sends EOF now, so the Agent can join its engine normally.
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+        self.proc.wait(timeout=12)
+
 
 def collect(agent, seconds):
     ts = []
@@ -176,14 +186,9 @@ def main():
         if agent is not None:
             try:
                 agent.call("set_scope_targets", {"targets": []})
-                agent.sock.close()
             except Exception:
                 pass
-            time.sleep(1.5)
-            if agent.proc.poll() is None:
-                agent.proc.terminate()
-                time.sleep(1)
-                agent.proc.kill()
+            agent.close()
         graceful_openocd_shutdown(16666, ocd)
 
 

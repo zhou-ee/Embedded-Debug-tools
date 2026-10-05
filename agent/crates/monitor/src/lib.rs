@@ -71,14 +71,20 @@ pub enum Command {
     Step,
     /// Step Over：优先下一源码行临时断点（frontend 由 ELF 行表计算），
     /// 无行表信息时按 Thumb 调用指令决定（call → 落点临时断点，否则单步）。
-    StepOver { next_line_addr: Option<u64> },
+    StepOver {
+        next_line_addr: Option<u64>,
+    },
     /// Step Out：LR 位置临时断点。
     StepOut,
     Reset,
     /// 设置数据观察点（DWT 比较器，读/写访问时停机；最多 4 个）
     SetWatchpoints(Vec<u64>),
     /// 切换示波数据源：0 = SWD 轮询，1 = RTT 推送，2 = UART 串口
-    SetScopeSource { kind: u8, port: String, baud: u32 },
+    SetScopeSource {
+        kind: u8,
+        port: String,
+        baud: u32,
+    },
     /// 读回**硬件里实际武装着**的观察点地址（DWT_COMPn + FUNCTIONn 真值）。
     /// 用于让 UI 状态与硬件对齐 —— UI 自己记的列表可能与硬件脱节
     /// （下发失败、外部改寄存器、会话重建），只看本地状态会出现"取消了却还在停"
@@ -101,14 +107,22 @@ pub enum Command {
     },
     RequestRegsAndStack,
     /// 示波分段耗时诊断（scope_perf 协议暴露）
-    ScopePerf { reply: Sender<Result<serde_json::Value, String>> },
+    ScopePerf {
+        reply: Sender<Result<serde_json::Value, String>>,
+    },
     /// 调试会话期间挂起状态轮询（停/走由 CLion 调试会话事件即时感知）
-    SetPollSuppression { enabled: bool },
+    SetPollSuppression {
+        enabled: bool,
+    },
     Shutdown,
 }
 
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
 pub enum Event {
     Connected {
         description: String,
@@ -164,7 +178,12 @@ fn serialize_values_b64<S: serde::Serializer>(
     use base64::Engine as _;
     let mapped: HashMap<&str, String> = values
         .iter()
-        .map(|(k, v)| (k.as_str(), base64::engine::general_purpose::STANDARD.encode(v)))
+        .map(|(k, v)| {
+            (
+                k.as_str(),
+                base64::engine::general_purpose::STANDARD.encode(v),
+            )
+        })
         .collect();
     serde::Serialize::serialize(&mapped, s)
 }
@@ -309,11 +328,16 @@ struct Engine {
     uart_baud: u32,
     /// CONFIG 帧声明的标称采样率（默认 1kHz），用于 RTT 批内时间戳铺排
     rtt_rate_hz: f64,
+    rtt_config: Option<edt_source::StreamConfig>,
+    /// 与 scope_targets 平行；未由目标固件推送的变量没有通道。
+    rtt_target_channels: Vec<Option<usize>>,
+    rtt_mapping_warning: Option<String>,
+    rtt_request_generation: u32,
+    rtt_selection_dirty: bool,
+    rtt_control_sent_at: Option<Instant>,
     rtt_scan_fail_streak: u32,
-    /// RTT 帧计数（时间轴铺排锚：t = anchor + count/rate——与到达时刻
-    /// 解耦，引擎轮询抖动不再产生时间线空档；帧丢失由 SEQ 检测分列）
-    rtt_frame_count: u64,
-    rtt_anchor_t: f64,
+    /// 目标采样计数驱动时间轴；主机轮询延迟与真实缺样分别统计。
+    rtt_clock: edt_source::SampleClock,
     next_scope_flush: Instant,
     /// 示波读块缓存（targets/freq 变化时重建，避免每次采样重算合并）
     scope_blocks: Vec<bandwidth::MemBlock>,
@@ -395,9 +419,17 @@ impl Engine {
             uart_port: String::new(),
             uart_baud: 921600,
             rtt_rate_hz: 1000.0,
+            rtt_config: None,
+            rtt_target_channels: Vec::new(),
+            rtt_mapping_warning: None,
+            rtt_request_generation: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u32,
+            rtt_selection_dirty: true,
+            rtt_control_sent_at: None,
             rtt_scan_fail_streak: 0,
-            rtt_frame_count: 0,
-            rtt_anchor_t: 0.0,
+            rtt_clock: edt_source::SampleClock::default(),
             next_scope_flush: now,
             scope_blocks: Vec::new(),
             scope_keys: Vec::new(),
@@ -456,6 +488,10 @@ impl Engine {
             if self.backend.is_none() && self.params.is_some() {
                 self.try_reconnect();
             }
+            // A stop command may need retrying even after the last curve is removed.
+            if self.scope_targets.is_empty() {
+                self.service_edt_control();
+            }
 
             let mut next_due: Option<Instant> = None;
             let track = |t: Instant, cond: bool, due: &mut Option<Instant>| {
@@ -466,14 +502,18 @@ impl Engine {
 
             let stream_running = self.stream_started
                 && !self.scope_targets.is_empty()
-                && self.backend.as_ref().is_some_and(|b| b.scope_stream_active());
+                && self
+                    .backend
+                    .as_ref()
+                    .is_some_and(|b| b.scope_stream_active());
             if self.backend.is_some() {
                 let scope_active = !self.scope_targets.is_empty();
 
                 // 1. 变量监视（2/5/10/15Hz）：单次读取开销极小（~1-2ms），优先按时执行，
                 //    避免被 20~40ms 的示波突发阻塞窗口抢先占用导致监视节拍被强制推迟数十毫秒。
                 let now = Instant::now();
-                let watch_interval = Duration::from_secs_f64(1.0 / self.watch_freq.clamp(1.0, 50.0));
+                let watch_interval =
+                    Duration::from_secs_f64(1.0 / self.watch_freq.clamp(1.0, 50.0));
                 let cooldown_margin = (watch_interval / 5).max(Duration::from_millis(5));
                 let min_cooldown = watch_interval.saturating_sub(cooldown_margin);
                 let cooled_down = match self.last_watch_sample {
@@ -486,6 +526,7 @@ impl Engine {
                 // 接管——真机实证（2026-10-02）probe-rs 读与流水线首帧命令
                 // 紧邻时 AP 会 FAULT，插帧接管后独立采样不再与流水线交错
                 let stream_covers_watch = scope_active
+                    && self.scope_source_kind == 0
                     && self
                         .backend
                         .as_ref()
@@ -513,13 +554,14 @@ impl Engine {
                 //    poll 兜底，调试会话另有 set_poll_suppression 完全挂起
                 let now = Instant::now();
                 if now >= self.next_state_poll {
-                    self.next_state_poll = now + if stream_running {
-                        STREAMING_POLL_INTERVAL
-                    } else if scope_active {
-                        SCOPE_ACTIVE_POLL_INTERVAL
-                    } else {
-                        STATE_POLL_INTERVAL
-                    };
+                    self.next_state_poll = now
+                        + if stream_running {
+                            STREAMING_POLL_INTERVAL
+                        } else if scope_active {
+                            SCOPE_ACTIVE_POLL_INTERVAL
+                        } else {
+                            STATE_POLL_INTERVAL
+                        };
                     if !self.poll_suppressed {
                         self.poll_state();
                     }
@@ -549,7 +591,11 @@ impl Engine {
                     self.flush_scope();
                 }
 
-                track(self.next_scope, scope_active && !stream_running, &mut next_due);
+                track(
+                    self.next_scope,
+                    scope_active && !stream_running,
+                    &mut next_due,
+                );
                 track(self.next_pump, stream_running, &mut next_due);
                 track(self.next_scope_flush, scope_flush_active, &mut next_due);
                 track(self.next_state_poll, true, &mut next_due);
@@ -557,9 +603,11 @@ impl Engine {
                 // 不纳入调度——否则过期截止让 next_due 永远在过去，
                 // 主循环等待分支整体失效 → 满速空转（2026-10-02 复测实锤：
                 // 48s 烧穿 40 万条事件缓冲）
-                track(self.next_watch,
+                track(
+                    self.next_watch,
                     !self.watch_targets.is_empty() && !self.watch_interleave_active,
-                    &mut next_due);
+                    &mut next_due,
+                );
             }
 
             // 4. 自适应等待：粗睡到临近，活跃采样（示波或变量监视）忙等收尾保证采样精度
@@ -579,7 +627,11 @@ impl Engine {
                             wait_cap
                         };
                         let remain = (due - now).min(cap);
-                        if remain > Duration::from_micros(2500) {
+                        if self.scope_source_kind != 0 && !self.scope_targets.is_empty() {
+                            // RTT/UART samples are produced on the target. A
+                            // short host sleep is covered by the target buffer.
+                            std::thread::sleep(remain);
+                        } else if remain > Duration::from_micros(2500) {
                             std::thread::sleep(remain - Duration::from_micros(1800));
                         } else if active_sampling || commands_pending || stream_running {
                             // 等到**截断后的截止**（now + remain），不是原始 due——
@@ -614,11 +666,22 @@ impl Engine {
 
     /// 显式断开、换连接和退出共用清理路径，只清理本会话拥有的资源。
     fn disconnect_backend(&mut self) {
+        self.stop_edt_target();
         // 停流式采样（幂等；probe-rs detach 前必须释放共享端点）
         if let Some(b) = self.backend.as_mut() {
             b.scope_stream_stop();
+            let _ = b.configure_buffered_scope(false);
         }
         self.stream_started = false;
+        self.rtt_poller = None;
+        self.uart_source = None;
+        self.rtt_clock = edt_source::SampleClock::default();
+        self.rtt_rate_hz = 1000.0;
+        self.rtt_config = None;
+        self.rtt_target_channels.clear();
+        self.rtt_mapping_warning = None;
+        self.mark_edt_selection_changed();
+        self.rtt_scan_fail_streak = 0;
         self.clear_owned_watchpoints();
         let leftover_bps: Vec<u64> = self
             .applied_bps
@@ -703,9 +766,23 @@ impl Engine {
             Command::UpdateScopeTargets(targets) => {
                 self.stream_dirty = true;
                 if self.scope_targets != targets {
+                    if self.scope_source_kind != 0
+                        && self.scope_targets.is_empty()
+                        && !targets.is_empty()
+                    {
+                        self.rtt_clock = edt_source::SampleClock::default();
+                    }
                     self.scope_targets = targets;
+                    self.mark_edt_selection_changed();
+                    self.service_edt_control();
+                    if self.scope_targets.is_empty() {
+                        if let Some(b) = self.backend.as_mut() {
+                            let _ = b.configure_buffered_scope(false);
+                        }
+                    }
                     self.scope_buffer.clear();
                     self.rebuild_scope_blocks();
+                    self.rebuild_edt_channel_map();
                     self.next_scope = Instant::now();
                 }
             }
@@ -719,6 +796,7 @@ impl Engine {
                 };
                 if self.scope_freq != clamped {
                     self.scope_freq = clamped;
+                    self.mark_edt_selection_changed();
                     self.rebuild_scope_blocks();
                     self.next_scope = Instant::now();
                 }
@@ -737,7 +815,11 @@ impl Engine {
                 let now = Instant::now();
                 if let Some(last) = self.last_watch_sample {
                     let next_allowed = last + watch_interval;
-                    self.next_watch = if next_allowed > now { next_allowed } else { now };
+                    self.next_watch = if next_allowed > now {
+                        next_allowed
+                    } else {
+                        now
+                    };
                 } else {
                     self.next_watch = now;
                 }
@@ -747,12 +829,28 @@ impl Engine {
                 self.apply_breakpoints();
             }
             Command::SetScopeSource { kind, port, baud } => {
+                self.stop_edt_target();
+                if let Some(b) = self.backend.as_mut() {
+                    b.scope_stream_stop();
+                    let _ = b.configure_buffered_scope(false);
+                }
+                self.stream_started = false;
+                self.stream_dirty = true;
+                self.watch_interleave_active = false;
+                self.scope_buffer.clear();
+                self.rtt_clock = edt_source::SampleClock::default();
+                self.rtt_rate_hz = 1000.0;
+                self.rtt_config = None;
+                self.rtt_target_channels.clear();
+                self.rtt_mapping_warning = None;
+                self.mark_edt_selection_changed();
                 self.scope_source_kind = kind;
                 self.rtt_poller = None;
                 self.uart_source = None;
                 self.uart_port = port;
                 self.uart_baud = baud;
                 self.rtt_scan_fail_streak = 0;
+                self.rebuild_edt_channel_map();
                 self.next_scope = Instant::now();
             }
             Command::SetWatchpoints(addrs) => {
@@ -824,10 +922,9 @@ impl Engine {
                 self.with_backend(|b| b.reset_and_halt());
                 self.applied_bps.clear();
                 self.apply_breakpoints();
-                if self.backend.is_some()
-                    && self.with_backend(|b| b.resume()).is_some() {
-                        self.mark_running();
-                    }
+                if self.backend.is_some() && self.with_backend(|b| b.resume()).is_some() {
+                    self.mark_running();
+                }
                 self.poll_state();
             }
             Command::WriteMemSync { addr, data, reply } => {
@@ -879,6 +976,17 @@ impl Engine {
                         .as_ref()
                         .map(|p| p.scope.frames_lost)
                         .unwrap_or(0),
+                    "edtSamplesLost": self.rtt_clock.samples_lost,
+                    "edtBadFrames": self.rtt_poller.as_ref().map(|p| p.bad_frames()).unwrap_or(0),
+                    "edtRateHz": self.rtt_rate_hz,
+                    "edtChannelCount": self.rtt_config.as_ref().map(|c| c.channel_count),
+                    "edtChannelAddresses": self.rtt_config.as_ref().and_then(|c| c.addresses.as_ref()),
+                    "edtChannelSizes": self.rtt_config.as_ref().map(|c| &c.sizes),
+                    "edtGeneration": self.rtt_config.as_ref().and_then(|c| c.generation),
+                    "edtRequestedGeneration": self.rtt_request_generation,
+                    "edtControlPending": self.rtt_selection_dirty,
+                    "edtUnmappedTargets": self.scope_targets.iter().zip(&self.rtt_target_channels)
+                        .filter_map(|(target, channel)| channel.is_none().then_some(target.addr)).collect::<Vec<_>>(),
                     "extractUs": self.perf_extract_us,
                     "probeRead32Retries": debug_core::probers_backend::SCOPE_READ32_RETRIES.load(std::sync::atomic::Ordering::Relaxed),
                     "probeBlocksDegraded": debug_core::probers_backend::SCOPE_BLOCKS_DEGRADED.load(std::sync::atomic::Ordering::Relaxed),
@@ -903,18 +1011,20 @@ impl Engine {
             return;
         }
         self.next_reconnect = now + RECONNECT_INTERVAL;
-        let Some(params) = self.params.clone() else { return };
+        let Some(params) = self.params.clone() else {
+            return;
+        };
 
         let mut backend: Box<dyn DebugBackend> = match params.kind {
             BackendKind::ProbeRs => Box::new(
-                ProbeRsBackend::new(
-                    params.target.clone().unwrap_or_default(),
-                    params.speed_hz,
-                )
-                .with_serial(params.probe_serial.clone()),
+                ProbeRsBackend::new(params.target.clone().unwrap_or_default(), params.speed_hz)
+                    .with_serial(params.probe_serial.clone()),
             ),
             BackendKind::Openocd => {
-                let openocd = params.openocd_path.clone().unwrap_or_else(|| "openocd".into());
+                let openocd = params
+                    .openocd_path
+                    .clone()
+                    .unwrap_or_else(|| "openocd".into());
                 let cfg = params.cfg_file.clone().unwrap_or_default();
                 let scripts = params.scripts_dir.clone().map(std::path::PathBuf::from);
                 Box::new(
@@ -941,11 +1051,13 @@ impl Engine {
                             params.speed_hz / 1000
                         ),
                         BackendKind::Openocd => {
-                            format!("OpenOCD 已连接 (Tcl {}) @{}kHz", params.tcl_port, params.speed_hz / 1000)
+                            format!(
+                                "OpenOCD 已连接 (Tcl {}) @{}kHz",
+                                params.tcl_port,
+                                params.speed_hz / 1000
+                            )
                         }
-                        BackendKind::Sim => {
-                            "仿真后端已连接（信号区 0x20000000-0x200000FF）".into()
-                        }
+                        BackendKind::Sim => "仿真后端已连接（信号区 0x20000000-0x200000FF）".into(),
                     },
                 });
                 self.apply_breakpoints();
@@ -994,8 +1106,7 @@ impl Engine {
             // 不限流会刷爆事件通道和前端控制台渲染
             let message = err.to_string();
             let now = Instant::now();
-            if message != self.last_error_text
-                || now >= self.last_error_at + Duration::from_secs(1)
+            if message != self.last_error_text || now >= self.last_error_at + Duration::from_secs(1)
             {
                 self.last_error_text = message.clone();
                 self.last_error_at = now;
@@ -1087,7 +1198,9 @@ impl Engine {
                 self.pending_dwt = Some(fresh);
             }
         }
-        let Some(halted) = self.with_backend(|b| b.is_halted()) else { return };
+        let Some(halted) = self.with_backend(|b| b.is_halted()) else {
+            return;
+        };
         let changed = self.last_state != Some(halted);
         if changed {
             self.last_state = Some(halted);
@@ -1228,8 +1341,10 @@ impl Engine {
             let dwt_trap = dfsr & (1 << 2) != 0;
             for &(n, addr) in &watchpoints {
                 let func = dwt::DWT_FUNCTION + 0x10 * n as u64;
-                if fns.get(n).is_some_and(|fv| fv & (1 << 24) != 0) &&
-                    self.with_backend(|b| Self::watchpoint_is_ours(b.as_mut(), n, addr)) == Some(true) {
+                if fns.get(n).is_some_and(|fv| fv & (1 << 24) != 0)
+                    && self.with_backend(|b| Self::watchpoint_is_ours(b.as_mut(), n, addr))
+                        == Some(true)
+                {
                     watch_hit = Some(format!("{addr:#010x}"));
                     self.with_backend(|b| b.write_u32(func, 0));
                     self.with_backend(|b| b.write_u32(func, dwt::DWT_FN_DATA_RW_4B));
@@ -1285,9 +1400,10 @@ impl Engine {
             if watch_hit.is_some() && !self.watch_hint_shown {
                 self.watch_hint_shown = true;
                 self.emit(Event::Log {
-                    message: "说明：数据观察点按地址匹配（值不变也会停），且停止位置会落在触发访问之后\
+                    message:
+                        "说明：数据观察点按地址匹配（值不变也会停），且停止位置会落在触发访问之后\
                               若干条指令（Cortex-M 非精确调试事件）—— 本条仅提示一次"
-                        .to_string(),
+                            .to_string(),
                 });
             }
             self.send_regs_and_stack();
@@ -1339,8 +1455,8 @@ impl Engine {
         let mut ctx: HashMap<String, f64> = HashMap::new();
         // 寄存器上下文
         for reg in [
-            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12",
-            "sp", "lr", "pc", "xpsr",
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp",
+            "lr", "pc", "xpsr",
         ] {
             if let Some(v) = self.with_backend(|b| b.read_core_register(reg)) {
                 ctx.insert(reg.to_string(), v as f64);
@@ -1377,7 +1493,9 @@ impl Engine {
 
     /// Step Over：临时断点在下一源码行（或调用指令落点），resume 后停住。
     fn step_over(&mut self, next_line_addr: Option<u64>) {
-        let Some(pc) = self.with_backend(|b| b.read_core_register("pc")) else { return };
+        let Some(pc) = self.with_backend(|b| b.read_core_register("pc")) else {
+            return;
+        };
         let pc = pc & !1;
 
         // 目标临时断点地址
@@ -1422,7 +1540,9 @@ impl Engine {
 
     /// Step Out：LR 临时断点后 resume。
     fn step_out(&mut self) {
-        let Some(lr) = self.with_backend(|b| b.read_core_register("lr")) else { return };
+        let Some(lr) = self.with_backend(|b| b.read_core_register("lr")) else {
+            return;
+        };
         let lr = lr & !1;
         if lr < 0x100 {
             self.emit(Event::Log {
@@ -1477,9 +1597,8 @@ impl Engine {
             return false;
         };
         let pc = pc & !1;
-        let on_bp = extra == Some(pc)
-            || self.applied_bps.contains(&pc)
-            || self.temp_bps.contains(&pc);
+        let on_bp =
+            extra == Some(pc) || self.applied_bps.contains(&pc) || self.temp_bps.contains(&pc);
         if on_bp {
             self.last_state = Some(false);
         }
@@ -1551,8 +1670,11 @@ impl Engine {
     }
 
     fn rebuild_scope_blocks(&mut self) {
-        // 目标/频率变更：丢弃重建后 150ms 内的预热帧（见字段注释）
-        self.scope_discard_until = Some(Instant::now() + Duration::from_millis(150));
+        // SWD restarts its host sampling pipeline. RTT configuration changes
+        // use generation-tagged frames and must not discard 150 ms of live data.
+        if self.scope_source_kind == 0 {
+            self.scope_discard_until = Some(Instant::now() + Duration::from_millis(150));
+        }
 
         let pairs: Vec<(u64, u64)> = self
             .scope_targets
@@ -1592,8 +1714,7 @@ impl Engine {
                 .collect();
             let watch_blocks: Vec<(u64, usize)> =
                 watch.iter().map(|t| (t.addr, t.size as usize)).collect();
-            let watch_every =
-                (self.scope_freq / self.watch_freq).round().max(1.0) as u64;
+            let watch_every = (self.scope_freq / self.watch_freq).round().max(1.0) as u64;
             let plan = debug_core::ScopeStreamPlan {
                 blocks,
                 watch_blocks,
@@ -1617,9 +1738,12 @@ impl Engine {
             }
         }
         // 泵式消费
-        let pump = match self.backend.as_mut().unwrap().scope_stream_pump(
-            Duration::from_millis(2),
-        ) {
+        let pump = match self
+            .backend
+            .as_mut()
+            .unwrap()
+            .scope_stream_pump(Duration::from_millis(2))
+        {
             Ok(p) => p,
             Err(e) => {
                 // 致命错误：pump 内部已停流；回落同步路径（streak 累计禁用）
@@ -1689,14 +1813,13 @@ impl Engine {
 
     /// EDT Scope Stream 推送源采样：轮询 RTT 控制块 → 解帧 → SCOPE 帧
     /// 按通道顺序映射到 scope_targets，转为与 SWD 路径相同的 ScopeSample 流。
-    /// 时间戳 = 到达时刻（批内按 1/rate 铺排）；帧级丢失体现在时间线空档上。
+    /// 时间戳按目标采样计数与 CONFIG 采样率铺排。
     fn sample_scope_edt(&mut self) {
         if self.scope_targets.is_empty() {
             return;
         }
-        // **进程崩溃防护**：RTT 轮询涉及的 openocd Tcl 批量读在异常状态下
-        // 可能触发底层 abort（用户实测探针 USB 锁死）。catch_unwind 确保
-        // 引擎线程存活，agent 不退出，端口不锁死。
+        // 仅捕获 unwinding panic；abort/OOM/进程被强杀不会执行这里。
+        // 通道描述符校验限制分配规模，进程退出由 OpenOCD guardian 清理。
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.sample_scope_edt_inner();
         }));
@@ -1708,14 +1831,22 @@ impl Engine {
                     message: "EDT Scope Stream：内部异常已捕获，将重试".into(),
                 });
             }
-            self.next_scope = Instant::now()
-                + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
+            self.next_scope = Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
         }
     }
 
     fn sample_scope_edt_inner(&mut self) {
         if self.scope_targets.is_empty() {
             return;
+        }
+        if self.scope_source_kind == 1 {
+            if let Some(backend) = self.backend.as_mut() {
+                if let Err(error) = backend.configure_buffered_scope(true) {
+                    self.on_backend_error(error);
+                    self.next_scope = Instant::now() + Duration::from_millis(50);
+                    return;
+                }
+            }
         }
         if self.scope_source_kind == 2 && self.uart_source.is_none() {
             match edt_uart::UartSource::open(&self.uart_port, self.uart_baud) {
@@ -1746,12 +1877,10 @@ impl Engine {
                     self.rtt_scan_fail_streak += 1;
                     return;
                 }
-                Some(b) => {
-                    match edt_source::find_control_block(b.as_mut(), 0x2000_0000, 0x8000) {
-                        Some(a) => edt_source::RttPoller::attach(b.as_mut(), a).map(Some),
-                        None => Ok(None),
-                    }
-                }
+                Some(b) => match edt_source::find_control_block(b.as_mut(), 0x2000_0000, 0x8000) {
+                    Some(a) => edt_source::RttPoller::attach(b.as_mut(), a).map(Some),
+                    None => Ok(None),
+                },
             };
             match result {
                 Ok(Some(p)) => {
@@ -1762,6 +1891,19 @@ impl Engine {
                         ),
                     });
                     self.rtt_poller = Some(p);
+                    // A new attachment may be a different firmware instance.
+                    // Wait for its own CONFIG instead of reusing stale addresses.
+                    self.rtt_config = None;
+                    self.rtt_selection_dirty = true;
+                    self.rtt_control_sent_at = None;
+                    self.rebuild_edt_channel_map();
+                    if !self.rtt_clock.is_started() {
+                        // Drain bytes queued before recording began while still
+                        // decoding CONFIG. They must not become new live samples
+                        // followed by a false-looking startup gap after overflow.
+                        self.scope_discard_until =
+                            Some(Instant::now() + Duration::from_millis(150));
+                    }
                     self.rtt_scan_fail_streak = 0;
                 }
                 ok_failed => {
@@ -1772,101 +1914,350 @@ impl Engine {
                     self.rtt_scan_fail_streak += 1;
                     if self.rtt_scan_fail_streak == 3 {
                         self.emit(Event::Log {
-                            message: format!("EDT Scope Stream：RTT 控制块定位失败——{e}（持续重试）"),
+                            message: format!(
+                                "EDT Scope Stream：RTT 控制块定位失败——{e}（持续重试）"
+                            ),
                         });
                     }
-                    self.next_scope = Instant::now()
-                        + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
+                    self.next_scope =
+                        Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
                     return;
                 }
             }
         }
-        let poll_out: (Vec<edt_source::Frame>, Vec<String>) = {
-            let backend = match self.backend.as_mut() {
-                Some(b) => b,
-                None => return,
-            };
-            let poller = match self.rtt_poller.as_mut() {
-                Some(p) => p,
-                None => return,
-            };
-            match poller.poll(backend.as_mut()) {
-                Ok((sf, ll)) => (sf, ll),
-                Err(e) => {
-                    self.rtt_poller = None; // 下轮重新定位/重建
-                    if self.rtt_scan_fail_streak == 0 {
-                        self.emit(Event::Log {
-                            message: format!("EDT Scope Stream 轮询失败，将重建：{e}"),
-                        });
-                    }
-                    self.rtt_scan_fail_streak += 1;
-                    return;
-                }
+        self.service_edt_control();
+        let poll_started = Instant::now();
+        let poll_out = if self.scope_source_kind == 2 {
+            let frames = self.uart_source.as_mut().unwrap().poll();
+            let lines = frames
+                .iter()
+                .filter(|f| f.kind == edt_source::TYPE_LOG)
+                .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
+                .collect();
+            Ok((frames, lines))
+        } else {
+            match (self.backend.as_mut(), self.rtt_poller.as_mut()) {
+                (Some(backend), Some(poller)) => poller.poll(backend.as_mut()),
+                _ => return,
             }
         };
-        for line in &poll_out.1 {
+        self.perf_bursts += 1;
+        self.perf_burst_wall_us += poll_started.elapsed().as_micros() as u64;
+        let (mut frames, lines) = match poll_out {
+            Ok(out) => {
+                self.rtt_scan_fail_streak = 0;
+                out
+            }
+            Err(e) => {
+                self.rtt_poller = None;
+                if self.backend.as_ref().is_some_and(|b| !b.is_connected()) {
+                    self.on_backend_error(BackendError::ConnectionLost(e));
+                    return;
+                }
+                if self.rtt_scan_fail_streak == 0 {
+                    self.emit(Event::Log {
+                        message: format!("EDT Scope Stream 轮询失败，将重建：{e}"),
+                    });
+                }
+                self.rtt_scan_fail_streak = self.rtt_scan_fail_streak.saturating_add(1);
+                self.next_scope =
+                    Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
+                return;
+            }
+        };
+        for line in lines {
             if !line.is_empty() {
-                self.emit(Event::Log { message: format!("[RTT] {line}") });
+                self.emit(Event::Log {
+                    message: format!("[EDT] {line}"),
+                });
             }
         }
-        let frames = poll_out.0;
-        let targets: Vec<(u64, usize)> = self
+        if self
+            .scope_discard_until
+            .is_some_and(|until| poll_started < until)
+        {
+            frames.retain(|f| f.kind == edt_source::TYPE_CONFIG);
+        }
+        self.ingest_scope_edt(frames);
+        if let Some(error) = self
+            .rtt_poller
+            .as_mut()
+            .and_then(|p| p.scope.read_error.take().or_else(|| p.log_error.take()))
+        {
+            self.emit(Event::Log {
+                message: format!("EDT RTT 读取失败，将重试：{error}"),
+            });
+            if self.backend.as_ref().is_some_and(|b| !b.is_connected()) {
+                self.flush_scope();
+                self.on_backend_error(BackendError::ConnectionLost(error));
+                return;
+            }
+        }
+        self.next_scope = Instant::now() + Duration::from_millis(2);
+    }
+
+    fn mark_edt_selection_changed(&mut self) {
+        self.rtt_request_generation = self.rtt_request_generation.wrapping_add(1).max(1);
+        self.rtt_selection_dirty = true;
+        self.rtt_control_sent_at = None;
+    }
+
+    fn edt_requested_targets(&self) -> Vec<(u32, u32)> {
+        self.scope_targets
+            .iter()
+            .filter_map(|target| {
+                let addr = u32::try_from(target.addr).ok()?;
+                (addr >= 0x1000
+                    && matches!(target.size, 1 | 2 | 4 | 8)
+                    && addr.checked_add(target.size).is_some())
+                .then_some((addr, target.size))
+            })
+            .take(8)
+            .collect()
+    }
+
+    fn stop_edt_target(&mut self) {
+        if self.scope_source_kind != 1 {
+            return;
+        }
+        let frame =
+            edt_source::selection_frame(self.rtt_request_generation.wrapping_add(1), 1000, &[]);
+        if let (Some(p), Some(b)) = (&mut self.rtt_poller, &mut self.backend) {
+            let _ = p.send_selection(b.as_mut(), &frame);
+        }
+    }
+
+    fn service_edt_control(&mut self) {
+        if self.scope_source_kind != 1
+            || !self.rtt_selection_dirty
+            || !self
+                .rtt_poller
+                .as_ref()
+                .is_some_and(|p| p.control.is_some())
+            || self
+                .rtt_control_sent_at
+                .is_some_and(|last| last.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        let frame = edt_source::selection_frame(
+            self.rtt_request_generation,
+            self.scope_freq.round().clamp(1.0, 5000.0) as u32,
+            &self.edt_requested_targets(),
+        );
+        self.rtt_control_sent_at = Some(Instant::now());
+        if let (Some(p), Some(b)) = (&mut self.rtt_poller, &mut self.backend) {
+            match p.send_selection(b.as_mut(), &frame) {
+                Ok(true) if self.scope_targets.is_empty() => self.rtt_selection_dirty = false,
+                Ok(_) => {}
+                Err(error) => self.emit(Event::Log {
+                    message: format!("EDT Scope Stream：下行配置写入失败，将重试：{error}"),
+                }),
+            }
+        }
+    }
+
+    fn rebuild_edt_channel_map(&mut self) {
+        self.rtt_target_channels = self
             .scope_targets
             .iter()
-            .map(|t| (t.addr, t.size as usize))
+            .map(|target| {
+                let config = self.rtt_config.as_ref()?;
+                config
+                    .addresses
+                    .as_ref()?
+                    .iter()
+                    .enumerate()
+                    .position(|(ci, addr)| {
+                        *addr != 0
+                            && u64::from(*addr) == target.addr
+                            && config.sizes[ci] == target.size
+                    })
+            })
             .collect();
-        let now_epoch = self.epoch.elapsed().as_secs_f64();
-        let frame_dt = 1.0 / self.rtt_rate_hz.max(1.0);
-        if self.rtt_frame_count == 0 && frames.iter().any(|f| f.kind == edt_source::TYPE_SCOPE) {
-            self.rtt_anchor_t = now_epoch; // 首帧锚定
+        let warning = if self.scope_source_kind == 0 || self.scope_targets.is_empty() {
+            None
+        } else if let Some(config) = &self.rtt_config {
+            if config.addresses.is_none() {
+                Some(format!("EDT Scope Stream：固件推送 {} 个通道，但 CONFIG 未声明变量地址；请升级通用 RTT 固件以接收 Agent 的地址配置。", config.channel_count))
+            } else {
+                let missing = self
+                    .scope_targets
+                    .iter()
+                    .zip(&self.rtt_target_channels)
+                    .filter_map(|(target, channel)| {
+                        channel.is_none().then(|| format!("0x{:08x}", target.addr))
+                    })
+                    .collect::<Vec<_>>();
+                (!missing.is_empty()).then(|| format!("EDT Scope Stream：以下变量尚未匹配目标配置：{}；动态示波支持最多 8 个变量，单个大小为 1/2/4/8 字节。", missing.join(", ")))
+            }
+        } else {
+            Some(
+                if self
+                    .rtt_poller
+                    .as_ref()
+                    .is_some_and(|p| p.control.is_none())
+                {
+                    "EDT Scope Stream：固件未提供 EDT_CTRL 下行通道；请升级通用 RTT 采样模块。"
+                } else {
+                    "EDT Scope Stream：等待固件确认 Agent 下发的变量地址配置。"
+                }
+                .to_string(),
+            )
+        };
+        if warning != self.rtt_mapping_warning {
+            if let Some(message) = &warning {
+                self.emit(Event::Log {
+                    message: message.clone(),
+                });
+            }
+            self.rtt_mapping_warning = warning;
         }
-        let mut pending_samples: Vec<ScopeSample> = Vec::new();
-        for f in frames.iter() {
+    }
+
+    fn ingest_scope_edt(&mut self, frames: Vec<edt_source::Frame>) {
+        let now_epoch = self.epoch.elapsed().as_secs_f64();
+        for f in frames {
             match f.kind {
                 edt_source::TYPE_CONFIG => {
-                    if f.payload.len() >= 5 {
-                        let m = f.payload[0] as usize;
-                        let hz = u32::from_le_bytes([
-                            f.payload[1], f.payload[2], f.payload[3], f.payload[4],
-                        ]) as f64;
-                        if hz > 0.0 {
-                            self.rtt_rate_hz = hz;
-                        }
-                        self.emit(Event::Log {
-                            message: format!("EDT Scope Stream：CONFIG 通道数={m} 采样率={hz}Hz"),
-                        });
-                    }
-                }
-                edt_source::TYPE_SCOPE => {
-                    let m = f.payload.len() / 4;
-                    if m == 0 {
-                        continue;
-                    }
-                    // 计数铺排：t = 锚点 + 帧序/rate——时间线均匀，轮询抖动
-                    // 与批间间隔不再产生空档；帧丢失由 SEQ 计数分列
-                    let t = self.rtt_anchor_t
-                        + (self.rtt_frame_count as f64) * frame_dt;
-                    self.rtt_frame_count += 1;
-                    let mut values = HashMap::with_capacity(targets.len());
-                    for (ci, (a, sz)) in targets.iter().enumerate() {
-                        if *sz != 4 || ci * 4 + 4 > f.payload.len() {
-                            values.insert(format!("0x{a:08x}"), Vec::new());
+                    let config = match edt_source::StreamConfig::parse(&f.payload) {
+                        Ok(config) => config,
+                        Err(error) => {
+                            self.rtt_config = None;
+                            self.rebuild_edt_channel_map();
+                            self.emit(Event::Log {
+                                message: format!("EDT Scope Stream：无效 CONFIG：{error}"),
+                            });
                             continue;
                         }
-                        values.insert(
-                            format!("0x{a:08x}"),
-                            f.payload[ci * 4..ci * 4 + 4].to_vec(),
-                        );
+                    };
+                    if self.scope_source_kind == 1
+                        && self
+                            .rtt_poller
+                            .as_ref()
+                            .is_some_and(|p| p.control.is_some())
+                    {
+                        if config.generation != Some(self.rtt_request_generation) {
+                            continue;
+                        }
+                        let selected: Vec<_> = config
+                            .addresses
+                            .as_ref()
+                            .unwrap()
+                            .iter()
+                            .copied()
+                            .zip(config.sizes.iter().copied())
+                            .collect();
+                        if selected != self.edt_requested_targets() {
+                            continue;
+                        }
+                        self.rtt_selection_dirty = false;
+                    }
+                    if self.rtt_config.as_ref() != Some(&config) {
+                        // Keep old batches under their original rate/layout.
+                        self.flush_scope();
+                        self.rtt_rate_hz = f64::from(config.rate_hz);
+                        if self
+                            .rtt_config
+                            .as_ref()
+                            .is_some_and(|old| old.generation != config.generation)
+                        {
+                            self.rtt_clock.reconfigure(now_epoch);
+                        }
+                        self.emit(Event::Log {
+                            message: format!(
+                                "EDT Scope Stream：CONFIG 通道数={} 采样率={}Hz 地址映射={}",
+                                config.channel_count,
+                                config.rate_hz,
+                                config.addresses.is_some()
+                            ),
+                        });
+                        self.rtt_config = Some(config);
+                        self.rebuild_edt_channel_map();
+                    }
+                }
+                edt_source::TYPE_SCOPE
+                | edt_source::TYPE_SCOPE_INDEXED
+                | edt_source::TYPE_SCOPE_RAW => {
+                    if self
+                        .scope_discard_until
+                        .is_some_and(|until| Instant::now() < until)
+                    {
+                        continue;
+                    }
+                    let Some(config) = &self.rtt_config else {
+                        continue;
+                    };
+                    let (index, data) = if f.kind == edt_source::TYPE_SCOPE_RAW {
+                        if f.payload.len() < 9 {
+                            continue;
+                        }
+                        let generation = u32::from_le_bytes(f.payload[4..8].try_into().unwrap());
+                        if config.generation != Some(generation)
+                            || (self.scope_source_kind == 1
+                                && self
+                                    .rtt_poller
+                                    .as_ref()
+                                    .is_some_and(|p| p.control.is_some())
+                                && generation != self.rtt_request_generation)
+                        {
+                            continue;
+                        }
+                        (
+                            Some(u32::from_le_bytes(f.payload[..4].try_into().unwrap())),
+                            &f.payload[8..],
+                        )
+                    } else if f.kind == edt_source::TYPE_SCOPE_INDEXED {
+                        if f.payload.len() < 8 {
+                            continue;
+                        }
+                        if config.generation.is_some() {
+                            continue;
+                        }
+                        (
+                            Some(u32::from_le_bytes(f.payload[..4].try_into().unwrap())),
+                            &f.payload[4..],
+                        )
+                    } else {
+                        if config.generation.is_some() {
+                            continue;
+                        }
+                        (None, f.payload.as_slice())
+                    };
+                    if data.is_empty() || data.len() != config.sizes.iter().sum::<u32>() as usize {
+                        continue;
+                    }
+                    let Some(t) = self.rtt_clock.sample(now_epoch, self.rtt_rate_hz, index) else {
+                        continue;
+                    };
+                    let mut values = HashMap::with_capacity(self.scope_targets.len());
+                    for (target, channel) in
+                        self.scope_targets.iter().zip(&self.rtt_target_channels)
+                    {
+                        let value = channel
+                            .map(|ci| {
+                                let offset = config.sizes[..ci].iter().sum::<u32>() as usize;
+                                data[offset..offset + config.sizes[ci] as usize].to_vec()
+                            })
+                            .unwrap_or_default();
+                        values.insert(format!("0x{:08x}", target.addr), value);
                     }
                     self.scope_seq += 1;
-                    pending_samples.push(ScopeSample { t, values });
+                    self.perf_frames += 1;
+                    self.scope_buffer.push(ScopeSample { t, values });
+                }
+                edt_source::TYPE_CONTROL_ERROR if f.payload.len() == 5 => {
+                    let generation = u32::from_le_bytes(f.payload[..4].try_into().unwrap());
+                    if generation == self.rtt_request_generation {
+                        self.rtt_selection_dirty = false;
+                        self.rtt_config = None;
+                        self.rebuild_edt_channel_map();
+                        self.emit(Event::Log { message: format!("EDT Scope Stream：下位机拒绝地址配置（错误码 {}：1=格式，2=内存范围，3=变量大小）", f.payload[4]) });
+                    }
                 }
                 _ => {}
             }
         }
-        self.scope_buffer.extend(pending_samples);
-        // 推送源按循环节奏连续轮询（引擎其他阶段天然限速 ~1-2ms/轮）
-        self.next_scope = Instant::now();
     }
 
     fn sample_scope(&mut self) {
@@ -1881,7 +2272,11 @@ impl Engine {
             return;
         }
         // ===== 连续流式路径（probe-rs + CMSIS-DAP v2）=====
-        if self.backend.as_ref().is_some_and(|b| b.uses_sampling_pipeline()) {
+        if self
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.uses_sampling_pipeline())
+        {
             self.sample_scope_stream();
             return;
         }
@@ -1905,9 +2300,8 @@ impl Engine {
         let burst_target_us = 60_000u64;
         // 帧数上限 48→512：高频（≥2kHz）时 48 帧（16ms@3kHz）批间开销占比过高
         // （3kHz 实测仅 ~911Hz），放大突发长度摊薄批间成本；低频不受影响
-        let count = (burst_target_us
-            .div_ceil(interval.as_micros().max(1) as u64))
-        .clamp(1, 512) as usize;
+        let count =
+            (burst_target_us.div_ceil(interval.as_micros().max(1) as u64)).clamp(1, 512) as usize;
 
         // 监视读插帧参数：仅在示波快于监视且后端真正支持插帧时启用（否则监视
         // 节拍被示波拖慢或断流，不如独立采样）；目标过滤与 sample_watch 一致
@@ -1929,13 +2323,13 @@ impl Engine {
         {
             (Vec::new(), Vec::new(), 0usize)
         } else {
-            let pairs: Vec<(u64, u64)> =
-                watch_targets.iter().map(|t| (t.addr, t.size as u64)).collect();
-            let merged = bandwidth::merge_blocks(&pairs, self.watch_freq);
-            let pairs_usize: Vec<(u64, usize)> = merged
+            let pairs: Vec<(u64, u64)> = watch_targets
                 .iter()
-                .map(|b| (b.start, b.size as usize))
+                .map(|t| (t.addr, t.size as u64))
                 .collect();
+            let merged = bandwidth::merge_blocks(&pairs, self.watch_freq);
+            let pairs_usize: Vec<(u64, usize)> =
+                merged.iter().map(|b| (b.start, b.size as usize)).collect();
             let every = (self.scope_freq / self.watch_freq).round().max(1.0) as usize;
             (merged, pairs_usize, every)
         };
@@ -1973,8 +2367,10 @@ impl Engine {
                         self.emit(Event::WatchData { values, halted });
                     }
                 }
-                let all_failed = !frames.is_empty() && frames.iter()
-                    .all(|(_, frame)| frame.iter().all(Vec::is_empty));
+                let all_failed = !frames.is_empty()
+                    && frames
+                        .iter()
+                        .all(|(_, frame)| frame.iter().all(Vec::is_empty));
                 for (offset, frame) in frames {
                     if let Some(until) = discard_until {
                         if burst_start + offset < until {
@@ -1995,8 +2391,9 @@ impl Engine {
                     }
                     let mut values = HashMap::with_capacity(self.scope_targets.len());
                     for (i, target) in self.scope_targets.iter().enumerate() {
-                        let bytes = extract_from_blocks(&block_data, target.addr, target.size as usize)
-                            .unwrap_or_default();
+                        let bytes =
+                            extract_from_blocks(&block_data, target.addr, target.size as usize)
+                                .unwrap_or_default();
                         values.insert(self.scope_keys[i].clone(), bytes);
                     }
                     self.scope_seq += 1;
@@ -2006,7 +2403,9 @@ impl Engine {
                 // 一批覆盖 count 拍且批内节拍精确：下一批在 burst_span 之后或立即开始
                 if all_failed {
                     self.scope_fail_streak = self.scope_fail_streak.saturating_add(1);
-                    self.on_backend_error(BackendError::Transfer("示波突发全部块读取失败，已记录缺样".into()));
+                    self.on_backend_error(BackendError::Transfer(
+                        "示波突发全部块读取失败，已记录缺样".into(),
+                    ));
                     self.next_scope = Instant::now() + Self::fail_backoff(self.scope_fail_streak);
                 } else {
                     self.scope_fail_streak = 0;
@@ -2040,9 +2439,18 @@ impl Engine {
             return;
         }
         let samples = std::mem::take(&mut self.scope_buffer);
-        let interval_us = (1e6 / self.scope_freq.max(1.0)) as u64;
+        let rate = if self.scope_source_kind == 0 {
+            self.scope_freq
+        } else {
+            self.rtt_rate_hz
+        };
+        let interval_us = (1e6 / rate.max(1.0)) as u64;
         let seq0 = self.scope_seq - samples.len() as u64;
-        self.emit(Event::ScopeData { samples, interval_us, seq0 });
+        self.emit(Event::ScopeData {
+            samples,
+            interval_us,
+            seq0,
+        });
     }
 
     fn send_regs_and_stack(&mut self) {
@@ -2051,8 +2459,8 @@ impl Engine {
         }
         let mut regs = HashMap::new();
         for reg in [
-            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12",
-            "sp", "lr", "pc", "xpsr",
+            "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp",
+            "lr", "pc", "xpsr",
         ] {
             if let Some(v) = self.with_backend(|b| b.read_core_register(reg)) {
                 regs.insert(reg.to_string(), v);
