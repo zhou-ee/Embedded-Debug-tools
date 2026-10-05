@@ -1,0 +1,106 @@
+//! EDT Scope Stream 的 UART 数据源（Windows Win32 COM 文件 API，零新依赖）。
+//!
+//! 串口帧与 RTT 帧同协议（docs/protocol-scope-stream.md v1），复用
+//! FrameDecoder。UART 可能噪声/半帧/断线——CRC 校验 + SYNC 重扫描兜底。
+//! 同步打开 + 读超时 1ms：引擎循环驱动的非阻塞语义，与 RTT 源同一
+//! 通道映射路径。
+
+use crate::edt_source::{self, Frame};
+
+pub struct UartSource {
+    handle: isize, // HANDLE（同步打开，无 OVERLAPPED）
+    pub port: String,
+    pub baud: u32,
+    decoder: edt_source::FrameDecoder,
+    pub frames_lost: u32,
+    pub last_seq: Option<u8>,
+}
+
+impl UartSource {
+    /// 打开串口并配置波特率（8N1）。失败返回错误描述。
+    pub fn open(port: &str, baud: u32) -> Result<Self, String> {
+        use windows_sys::Win32::Devices::Communication::{
+            BuildCommDCBW, SetCommState, SetCommTimeouts, DCB, COMMTIMEOUTS,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, OPEN_EXISTING, GENERIC_READ, GENERIC_WRITE,
+        };
+        // COM 口大于 9 需 \\.\ 前缀；统一加前缀最稳妥
+        let mut full: Vec<u16> = vec![b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
+        full.extend(port.replace("\\\\.\\", "").chars().map(|c| c as u16));
+        full.push(0);
+        let handle = unsafe {
+            CreateFileW(
+                full.as_ptr(),
+                (GENERIC_READ | GENERIC_WRITE) as u32,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0, // 同步模式：读行为由 COMMTIMEOUTS 控制，避免 OVERLAPPED 复杂度
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == -1isize || handle.is_null() {
+            return Err(format!("串口 {port} 打开失败（被占用或不存在）"));
+        }
+        let dcb_str: Vec<u16> = format!("baud={baud} parity=n data=8 stop=1")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let mut dcb: DCB = std::mem::zeroed();
+            dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
+            if BuildCommDCBW(dcb_str.as_ptr(), &mut dcb) == 0 {
+                return Err("BuildCommDCBW 失败".into());
+            }
+            if SetCommState(handle, &dcb) == 0 {
+                return Err("SetCommState 失败".into());
+            }
+            let mut to: COMMTIMEOUTS = std::mem::zeroed();
+            to.ReadIntervalTimeout = 1;
+            to.ReadTotalTimeoutMultiplier = 0;
+            to.ReadTotalTimeoutConstant = 1; // 无数据时 ~1ms 返回
+            if SetCommTimeouts(handle, &to) == 0 {
+                return Err("SetCommTimeouts 失败".into());
+            }
+        }
+        Ok(Self {
+            handle,
+            port: port.to_string(),
+            baud,
+            decoder: edt_source::FrameDecoder::new(),
+            frames_lost: 0,
+            last_seq: None,
+        })
+    }
+
+    /// 非阻塞读取当前可用的全部字节并解帧（引擎循环驱动）。
+    pub fn poll(&mut self) -> Vec<Frame> {
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        let mut buf = [0u8; 4096];
+        let mut read: u32 = 0;
+        let got = unsafe { ReadFile(self.handle as _, buf.as_mut_ptr(), buf.len() as u32, &mut read, std::ptr::null_mut()) };
+        if got == 0 || read == 0 {
+            return Vec::new();
+        }
+        let mut frames = self.decoder.feed(&buf[..read as usize]);
+        for f in &frames {
+            match self.last_seq {
+                Some(prev) if f.seq != prev.wrapping_add(1) => {
+                    self.frames_lost += f.seq.wrapping_sub(prev) as u32;
+                }
+                _ => {}
+            }
+            self.last_seq = Some(f.seq);
+        }
+        frames.retain(|f| f.kind == edt_source::TYPE_SCOPE || f.kind == edt_source::TYPE_LOG);
+        frames
+    }
+}
+
+impl Drop for UartSource {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        unsafe { CloseHandle(self.handle as _) };
+    }
+}

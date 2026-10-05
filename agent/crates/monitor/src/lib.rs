@@ -5,6 +5,7 @@ pub mod bandwidth;
 pub mod conditions;
 pub mod dwt;
 pub mod edt_source;
+pub mod edt_uart;
 pub mod thumb;
 
 use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
@@ -76,8 +77,8 @@ pub enum Command {
     Reset,
     /// 设置数据观察点（DWT 比较器，读/写访问时停机；最多 4 个）
     SetWatchpoints(Vec<u64>),
-    /// 切换示波数据源：0 = SWD 轮询，1 = EDT Scope Stream 推送（RTT/串口）
-    SetScopeSource { kind: u8 },
+    /// 切换示波数据源：0 = SWD 轮询，1 = RTT 推送，2 = UART 串口
+    SetScopeSource { kind: u8, port: String, baud: u32 },
     /// 读回**硬件里实际武装着**的观察点地址（DWT_COMPn + FUNCTIONn 真值）。
     /// 用于让 UI 状态与硬件对齐 —— UI 自己记的列表可能与硬件脱节
     /// （下发失败、外部改寄存器、会话重建），只看本地状态会出现"取消了却还在停"
@@ -300,9 +301,12 @@ struct Engine {
     scope_buffer: Vec<ScopeSample>,
     /// 已发出样本的连续序号计数器（下一 push 用 seq）——传输丢帧检测用
     scope_seq: u64,
-    /// 示波数据源：0 = SWD 轮询（默认），1 = EDT Scope Stream（RTT/串口推送）
+    /// 示波数据源：0 = SWD 轮询（默认），1 = RTT 推送，2 = UART 串口
     scope_source_kind: u8,
     rtt_poller: Option<edt_source::RttPoller>,
+    uart_source: Option<edt_uart::UartSource>,
+    uart_port: String,
+    uart_baud: u32,
     /// CONFIG 帧声明的标称采样率（默认 1kHz），用于 RTT 批内时间戳铺排
     rtt_rate_hz: f64,
     rtt_scan_fail_streak: u32,
@@ -383,6 +387,9 @@ impl Engine {
             scope_seq: 0,
             scope_source_kind: 0,
             rtt_poller: None,
+            uart_source: None,
+            uart_port: String::new(),
+            uart_baud: 921600,
             rtt_rate_hz: 1000.0,
             rtt_scan_fail_streak: 0,
             next_scope_flush: now,
@@ -733,9 +740,12 @@ impl Engine {
                 self.breakpoints = bps;
                 self.apply_breakpoints();
             }
-            Command::SetScopeSource { kind } => {
+            Command::SetScopeSource { kind, port, baud } => {
                 self.scope_source_kind = kind;
                 self.rtt_poller = None;
+                self.uart_source = None;
+                self.uart_port = port;
+                self.uart_baud = baud;
                 self.rtt_scan_fail_streak = 0;
                 self.next_scope = Instant::now();
             }
@@ -1678,7 +1688,28 @@ impl Engine {
         if self.scope_targets.is_empty() {
             return;
         }
-        if self.rtt_poller.is_none() {
+        if self.scope_source_kind == 2 && self.uart_source.is_none() {
+            match edt_uart::UartSource::open(&self.uart_port, self.uart_baud) {
+                Ok(u) => {
+                    self.emit(Event::Log {
+                        message: format!("EDT Scope Stream：UART {} @{} 已打开", u.port, u.baud),
+                    });
+                    self.uart_source = Some(u);
+                }
+                Err(e) => {
+                    if self.rtt_scan_fail_streak == 0 {
+                        self.emit(Event::Log {
+                            message: format!("EDT Scope Stream：串口打开失败——{e}（持续重试）"),
+                        });
+                    }
+                    self.rtt_scan_fail_streak += 1;
+                    self.next_scope =
+                        Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
+                    return;
+                }
+            }
+        }
+        if self.scope_source_kind == 1 && self.rtt_poller.is_none() {
             // 扫描 RAM 定位控制块（G431: 0x20000000-0x20007FFF 32KB），
             // 失败按指数退避重试，成功后清 streak
             let result = match self.backend.as_mut() {
@@ -1809,7 +1840,9 @@ impl Engine {
             return;
         }
         // ===== EDT Scope Stream 推送源（RTT/串口解帧）=====
-        if self.scope_source_kind == 1 {
+        // kind: 0 = SWD 轮询（走 SWD/RTT 网格路径），1 = RTT，2 = UART——
+        // 实时变量监视始终走 DAP 链路，与此处无关
+        if self.scope_source_kind == 1 || self.scope_source_kind == 2 {
             self.sample_scope_edt();
             return;
         }
