@@ -173,11 +173,20 @@ impl RttChannel {
 
     /// 拉取本通道新数据并解帧（对齐读 → 环形分段；每段 ≤4KB）。
     fn poll(&mut self, backend: &mut dyn DebugBackend, wr_addr: u64) -> Result<Vec<Frame>, String> {
+        if self.buf_addr == 0 || self.buf_size == 0 {
+            return Ok(Vec::new()); // 缓冲未配置（官方 Config 未传 pBuffer）——不读
+        }
         let wr = backend
             .read_u32(wr_addr)
             .map_err(|e| format!("读 WrOff 失败: {e:?}"))?;
         if wr == self.rd_off {
             return Ok(Vec::new());
+        }
+        // 环形溢出防护：WrOff 落后宿主 rd 超过一整圈时丢弃全部陈旧数据
+        let behind = if wr >= self.rd_off { wr - self.rd_off } else { self.buf_size - self.rd_off + wr };
+        if behind > self.buf_size - 1 {
+            self.rd_off = wr.wrapping_sub(self.buf_size / 2) % self.buf_size;
+            self.frames_lost += behind - (self.buf_size / 2);
         }
         let size = self.buf_size;
         let mut avail = if wr >= self.rd_off {

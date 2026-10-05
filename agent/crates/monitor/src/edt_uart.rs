@@ -8,7 +8,7 @@
 use crate::edt_source::{self, Frame};
 
 pub struct UartSource {
-    handle: isize, // HANDLE（同步打开，无 OVERLAPPED）
+    handle: *mut core::ffi::c_void, // HANDLE（同步打开，无 OVERLAPPED）
     pub port: String,
     pub baud: u32,
     decoder: edt_source::FrameDecoder,
@@ -23,8 +23,10 @@ impl UartSource {
             BuildCommDCBW, SetCommState, SetCommTimeouts, DCB, COMMTIMEOUTS,
         };
         use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, OPEN_EXISTING, GENERIC_READ, GENERIC_WRITE,
+            CreateFileW, OPEN_EXISTING,
         };
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
         // COM 口大于 9 需 \\.\ 前缀；统一加前缀最稳妥
         let mut full: Vec<u16> = vec![b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
         full.extend(port.replace("\\\\.\\", "").chars().map(|c| c as u16));
@@ -32,7 +34,7 @@ impl UartSource {
         let handle = unsafe {
             CreateFileW(
                 full.as_ptr(),
-                (GENERIC_READ | GENERIC_WRITE) as u32,
+                GENERIC_READ | GENERIC_WRITE,
                 0,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -40,7 +42,7 @@ impl UartSource {
                 std::ptr::null_mut(),
             )
         };
-        if handle == -1isize || handle.is_null() {
+        if handle.is_null() || handle as usize == usize::MAX {
             return Err(format!("串口 {port} 打开失败（被占用或不存在）"));
         }
         let dcb_str: Vec<u16> = format!("baud={baud} parity=n data=8 stop=1")

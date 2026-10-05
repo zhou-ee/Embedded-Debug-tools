@@ -121,7 +121,7 @@ impl Session {
         }
         let src_kind = *self.scope_source.lock();
         if src_kind != 0 {
-            let _ = cmd_tx.send(Command::SetScopeSource { kind: src_kind });
+            let _ = cmd_tx.send(Command::SetScopeSource { kind: src_kind, port: String::new(), baud: 921600 });
         }
         let _ = cmd_tx.send(Command::Connect(params));
         Ok(())
@@ -325,7 +325,9 @@ impl Session {
                     other => return Err(format!("未知数据源: {other}（swd / rtt）")),
                 };
                 *self.scope_source.lock() = k;
-                let _ = self.send_cmd(Command::SetScopeSource { kind: k });
+                let port = String::new();
+                let baud = 921600u32;
+                let _ = self.send_cmd(Command::SetScopeSource { kind: k, port, baud });
                 self.send(response_ok(id, Value::Null));
             }
             "set_watchpoints" => {

@@ -310,6 +310,10 @@ struct Engine {
     /// CONFIG 帧声明的标称采样率（默认 1kHz），用于 RTT 批内时间戳铺排
     rtt_rate_hz: f64,
     rtt_scan_fail_streak: u32,
+    /// RTT 帧计数（时间轴铺排锚：t = anchor + count/rate——与到达时刻
+    /// 解耦，引擎轮询抖动不再产生时间线空档；帧丢失由 SEQ 检测分列）
+    rtt_frame_count: u64,
+    rtt_anchor_t: f64,
     next_scope_flush: Instant,
     /// 示波读块缓存（targets/freq 变化时重建，避免每次采样重算合并）
     scope_blocks: Vec<bandwidth::MemBlock>,
@@ -392,6 +396,8 @@ impl Engine {
             uart_baud: 921600,
             rtt_rate_hz: 1000.0,
             rtt_scan_fail_streak: 0,
+            rtt_frame_count: 0,
+            rtt_anchor_t: 0.0,
             next_scope_flush: now,
             scope_blocks: Vec::new(),
             scope_keys: Vec::new(),
@@ -1788,9 +1794,11 @@ impl Engine {
             .collect();
         let now_epoch = self.epoch.elapsed().as_secs_f64();
         let frame_dt = 1.0 / self.rtt_rate_hz.max(1.0);
-        let n_frames = frames.len() as f64;
+        if self.rtt_frame_count == 0 && frames.iter().any(|f| f.kind == edt_source::TYPE_SCOPE) {
+            self.rtt_anchor_t = now_epoch; // 首帧锚定
+        }
         let mut pending_samples: Vec<ScopeSample> = Vec::new();
-        for (fi, f) in frames.iter().enumerate() {
+        for f in frames.iter() {
             match f.kind {
                 edt_source::TYPE_CONFIG => {
                     if f.payload.len() >= 5 {
@@ -1811,8 +1819,11 @@ impl Engine {
                     if m == 0 {
                         continue;
                     }
-                    // 批内时间戳：最后一帧 = 到达时刻，向前按 1/rate 铺排
-                    let t = now_epoch - (n_frames - 1.0 - fi as f64) * frame_dt;
+                    // 计数铺排：t = 锚点 + 帧序/rate——时间线均匀，轮询抖动
+                    // 与批间间隔不再产生空档；帧丢失由 SEQ 计数分列
+                    let t = self.rtt_anchor_t
+                        + (self.rtt_frame_count as f64) * frame_dt;
+                    self.rtt_frame_count += 1;
                     let mut values = HashMap::with_capacity(targets.len());
                     for (ci, (a, sz)) in targets.iter().enumerate() {
                         if *sz != 4 || ci * 4 + 4 > f.payload.len() {
