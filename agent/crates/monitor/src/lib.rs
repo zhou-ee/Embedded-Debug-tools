@@ -858,6 +858,11 @@ impl Engine {
                     "frames": self.perf_frames,
                     "burstWallUs": self.perf_burst_wall_us,
                     "framesDegraded": self.perf_frames_degraded,
+                    "edtFramesLost": self
+                        .rtt_poller
+                        .as_ref()
+                        .map(|p| p.scope.frames_lost)
+                        .unwrap_or(0),
                     "extractUs": self.perf_extract_us,
                     "probeRead32Retries": debug_core::probers_backend::SCOPE_READ32_RETRIES.load(std::sync::atomic::Ordering::Relaxed),
                     "probeBlocksDegraded": debug_core::probers_backend::SCOPE_BLOCKS_DEGRADED.load(std::sync::atomic::Ordering::Relaxed),
@@ -1693,7 +1698,7 @@ impl Engine {
                     self.emit(Event::Log {
                         message: format!(
                             "EDT Scope Stream：RTT 控制块已定位 @0x{:08x}（通道 {}）",
-                            p.cb_addr, p.channel_name
+                            p.cb_addr, p.scope.name
                         ),
                     });
                     self.rtt_poller = Some(p);
@@ -1716,7 +1721,7 @@ impl Engine {
                 }
             }
         }
-        let frames = {
+        let poll_out: (Vec<edt_source::Frame>, Vec<String>) = {
             let backend = match self.backend.as_mut() {
                 Some(b) => b,
                 None => return,
@@ -1726,7 +1731,7 @@ impl Engine {
                 None => return,
             };
             match poller.poll(backend.as_mut()) {
-                Ok(f) => f,
+                Ok((sf, ll)) => (sf, ll),
                 Err(e) => {
                     self.rtt_poller = None; // 下轮重新定位/重建
                     if self.rtt_scan_fail_streak == 0 {
@@ -1739,6 +1744,12 @@ impl Engine {
                 }
             }
         };
+        for line in &poll_out.1 {
+            if !line.is_empty() {
+                self.emit(Event::Log { message: format!("[RTT] {line}") });
+            }
+        }
+        let frames = poll_out.0;
         let targets: Vec<(u64, usize)> = self
             .scope_targets
             .iter()
