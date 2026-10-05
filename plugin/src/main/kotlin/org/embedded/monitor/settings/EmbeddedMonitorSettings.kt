@@ -73,6 +73,12 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
         var watchRefreshFreq: Int = 5,
         var watchItems: MutableList<PersistedWatchItem> = mutableListOf(),
         var scopeChannels: MutableList<PersistedScopeChannel> = mutableListOf(),
+        /** 示波数据源：swd（SWD 轮询）/ rtt（RTT 推送）/ uart（串口，待硬件） */
+        var scopeSource: String = "swd",
+        /** UART 数据源串口号（如 COM5）；空 = 未配置 */
+        var scopeSerialPort: String = "",
+        /** UART 波特率 */
+        var scopeSerialBaud: Int = 921600,
     )
 
     private var state = State()
@@ -93,6 +99,12 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
     val autoStartWithDebug: Boolean get() = state.autoStartWithDebug
     val autoSwitchBackendOnDebug: Boolean get() = state.autoSwitchBackendOnDebug
     val pausePollingOnBreakpoint: Boolean get() = state.pausePollingOnBreakpoint
+    val scopeSource: String get() = state.scopeSource
+    val scopeSerialPort: String get() = state.scopeSerialPort
+    val scopeSerialBaud: Int get() = state.scopeSerialBaud
+    fun setScopeSource(v: String) { state.scopeSource = v }
+    fun setScopeSerialPort(v: String) { state.scopeSerialPort = v }
+    fun setScopeSerialBaud(v: Int) { state.scopeSerialBaud = v }
     val speedHz: Int get() = state.speedHz
     val scopeFreqHz: Double get() = state.scopeFreqHz
     val elfOverride: String get() = state.elfOverride

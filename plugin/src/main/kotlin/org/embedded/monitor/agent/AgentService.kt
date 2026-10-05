@@ -382,6 +382,23 @@ class AgentService(private val project: Project) : Disposable {
         if (it) dwtLabels.clear()
     }
 
+    /** 引擎日志事件监听器（实时日志面板等订阅） */
+    val logListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
+
+    /** 切换示波数据源（swd / rtt；uart 待硬件接入后由 agent 支持并在此透传） */
+    fun setScopeSource(kind: String): Boolean {
+        val client = clientRef.get() ?: return false
+        val resp = runCatching {
+            client.requestSync("set_scope_source", JsonObject().apply { addProperty("kind", kind) }, 4000)
+        }.getOrNull() ?: return false
+        val ok = resp.get("ok")?.asBoolean ?: false
+        if (ok) runCatching { settings.setScopeSource(kind) }
+        return ok
+    }
+
+    /** 最近引擎日志（面板初始化时回填） */
+    fun recentAgentLogs(): List<String> = synchronized(agentLogs) { agentLogs.toList() }
+
     /** 继续运行（观察点命中/手动暂停后恢复目标机）。 */
     fun resumeTarget(): Boolean {
         val client = clientRef.get() ?: return false
@@ -1846,6 +1863,7 @@ class AgentService(private val project: Project) : Disposable {
                     )
                 }
                 logLine("[引擎] ${ev.message}")
+                logListeners.forEach { runCatching { it(ev.message) } }
                 val isOpenOcdDebugExited = isOpenOcdDebugExited()
                 if (isOpenOcdDebugExited || !desiredRunning.get()) {
                     lastEngineError = null

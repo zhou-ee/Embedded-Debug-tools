@@ -54,6 +54,8 @@ pub struct Session {
     scope_targets: Mutex<Option<Vec<ScopeTarget>>>,
     /// 用户武装的 DWT 数据观察点（跨引擎重启持久，engine_connect 重发）
     watchpoints: Mutex<Vec<u64>>,
+    /// 示波数据源（0=swd 1=rtt；跨引擎重启持久，engine_connect 重发）
+    scope_source: Mutex<u8>,
     /// 收尾超时未能退出的旧泵线程句柄：engine_connect 拉起新引擎前再等，
     /// 此前超时即 detach 后照常 spawn，新旧引擎并存抢占同一 USB probe，
     /// 且旧引擎"清 DWT/断点并 resume"的收尾被整段丢弃
@@ -76,6 +78,7 @@ impl Session {
             watch_targets: Mutex::new(None),
             scope_targets: Mutex::new(None),
             watchpoints: Mutex::new(Vec::new()),
+            scope_source: Mutex::new(0),
             zombie_pumps: Mutex::new(Vec::new()),
         }
     }
@@ -115,6 +118,10 @@ impl Session {
         let wps = self.watchpoints.lock().clone();
         if !wps.is_empty() {
             let _ = cmd_tx.send(Command::SetWatchpoints(wps));
+        }
+        let src_kind = *self.scope_source.lock();
+        if src_kind != 0 {
+            let _ = cmd_tx.send(Command::SetScopeSource { kind: src_kind });
         }
         let _ = cmd_tx.send(Command::Connect(params));
         Ok(())
@@ -317,6 +324,7 @@ impl Session {
                     "rtt" => 1u8,
                     other => return Err(format!("未知数据源: {other}（swd / rtt）")),
                 };
+                *self.scope_source.lock() = k;
                 let _ = self.send_cmd(Command::SetScopeSource { kind: k });
                 self.send(response_ok(id, Value::Null));
             }

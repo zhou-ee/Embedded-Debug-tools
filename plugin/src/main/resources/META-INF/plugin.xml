@@ -27,6 +27,8 @@
                     icon="AllIcons.Debugger.VariablesTab"/>
         <toolWindow id="EmbeddedScope" anchor="bottom" factoryClass="org.embedded.monitor.scope.ScopeToolWindowFactory"
                     icon="AllIcons.Toolwindows.ToolWindowPalette"/>
+        <toolWindow id="EmbeddedLog" anchor="bottom" factoryClass="org.embedded.monitor.log.LogToolWindowFactory"
+                    icon="AllIcons.Toolwindows.ToolWindowConsole"/>
         <projectService serviceImplementation="org.embedded.monitor.agent.AgentService"/>
         <projectService serviceImplementation="org.embedded.monitor.settings.EmbeddedMonitorSettings"/>
         <projectConfigurable parentId="tools" instance="org.embedded.monitor.settings.EmbeddedMonitorConfigurable"

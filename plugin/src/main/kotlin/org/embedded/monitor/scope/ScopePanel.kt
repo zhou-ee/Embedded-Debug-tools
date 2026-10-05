@@ -130,6 +130,21 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private val table = JBTable(tableModel)
 
     /** 曲线显示策略：连线/散点/阶梯/平滑（独立前端选择，仅影响渲染） */
+    /** 示波数据源：SWD 轮询 / RTT 推送 / UART（待硬件） */
+    private val scopeSourceCombo = JComboBox(arrayOf("SWD 轮询", "RTT 推送", "UART (待接入)")).apply {
+        preferredSize = Dimension(JBUI.scale(96), JBUI.scale(22))
+        font = JBFont.label().deriveFont(10.5f)
+        toolTipText = "示波数据来源：SWD 轮询（默认）/ RTT（目标机经调试通道推送）/ UART（需连接串口）"
+        addActionListener {
+            val kind = when (selectedIndex) {
+                1 -> "rtt"; 2 -> "uart"; else -> "swd"
+            }
+            val ok = service.setScopeSource(kind)
+            if (!ok && kind != "swd") {
+                service.notify("数据源切换失败（引擎未连接或源暂不可用）", com.intellij.notification.NotificationType.WARNING)
+            }
+        }
+    }
     private val displayModeCombo = JComboBox(arrayOf("连线", "散点", "阶梯", "平滑")).apply {
         preferredSize = Dimension(JBUI.scale(72), JBUI.scale(22))
         font = JBFont.label().deriveFont(10.5f)
@@ -157,6 +172,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     init {
         border = BorderFactory.createEmptyBorder(2, 2, 2, 2)
+        scopeSourceCombo.selectedIndex = when (settings.scopeSource) {
+            "rtt" -> 1; "uart" -> 2; else -> 0
+        }
         val numEditor = JSpinner.NumberEditor(freqSpinner, "#")
         freqSpinner.editor = numEditor
         numEditor.textField.columns = 5
@@ -316,6 +334,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar.add(separator())
         bar.add(exportButton)
 
+        bar2.add(JBLabel("数据源").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+        bar2.add(scopeSourceCombo)
         bar2.add(JBLabel("显示").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar2.add(displayModeCombo)
         bar2.add(JBLabel("时间轴").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
