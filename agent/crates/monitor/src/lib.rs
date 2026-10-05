@@ -2081,7 +2081,9 @@ impl Engine {
             if config.addresses.is_none() {
                 Some(format!("EDT Scope Stream：固件推送 {} 个通道，但 CONFIG 未声明变量地址；请升级通用 RTT 固件以接收 Agent 的地址配置。", config.channel_count))
             } else {
-                let missing = self
+                let missing = {
+                    #[allow(clippy::unnecessary_filter_map)]
+                    let missing = self
                     .scope_targets
                     .iter()
                     .zip(&self.rtt_target_channels)
@@ -2089,7 +2091,8 @@ impl Engine {
                         channel.is_none().then(|| format!("0x{:08x}", target.addr))
                     })
                     .collect::<Vec<_>>();
-                (!missing.is_empty()).then(|| format!("EDT Scope Stream：以下变量尚未匹配目标配置：{}；动态示波支持最多 8 个变量，单个大小为 1/2/4/8 字节。", missing.join(", ")))
+                missing
+                };                (!missing.is_empty()).then(|| format!("EDT Scope Stream：以下变量尚未匹配目标配置：{}；动态示波支持最多 8 个变量，单个大小为 1/2/4/8 字节。", missing.join(", ")))
             }
         } else {
             Some(

@@ -26,7 +26,8 @@ pub fn ensure_cleanup_finished() -> std::io::Result<()> {
     let mut i = 0;
     while i < pending.len() {
         if pending[i].try_wait()?.is_some() {
-            pending.swap_remove(i);
+            let mut proc = pending.swap_remove(i);
+            let _ = proc.wait();
         } else {
             i += 1;
         }
