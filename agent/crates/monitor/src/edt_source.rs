@@ -111,7 +111,7 @@ fn find_sync(buf: &[u8]) -> Option<usize> {
 /// 在 RAM 中扫描 "SEGGER RTT" 签名（批量读，限制扫描预算）。
 pub fn find_control_block(backend: &mut dyn DebugBackend, base: u64, size: u64) -> Option<u64> {
     let sig = b"SEGGER RTT";
-    let chunk = 4096usize;
+    let chunk = 256usize;
     let mut addr = base;
     let end = base + size;
     while addr < end {
@@ -196,7 +196,7 @@ impl RttChannel {
         };
         let mut out = Vec::new();
         while avail > 0 {
-            let take = avail.min(4096);
+            let take = avail.min(512);
             let start = self.rd_off % size;
             let seg = take.min(size - start);
             let bytes = backend

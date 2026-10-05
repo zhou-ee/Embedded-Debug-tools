@@ -1694,6 +1694,29 @@ impl Engine {
         if self.scope_targets.is_empty() {
             return;
         }
+        // **进程崩溃防护**：RTT 轮询涉及的 openocd Tcl 批量读在异常状态下
+        // 可能触发底层 abort（用户实测探针 USB 锁死）。catch_unwind 确保
+        // 引擎线程存活，agent 不退出，端口不锁死。
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.sample_scope_edt_inner();
+        }));
+        if result.is_err() {
+            self.rtt_poller = None;
+            self.rtt_scan_fail_streak += 1;
+            if self.rtt_scan_fail_streak <= 2 {
+                self.emit(Event::Log {
+                    message: "EDT Scope Stream：内部异常已捕获，将重试".into(),
+                });
+            }
+            self.next_scope = Instant::now()
+                + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
+        }
+    }
+
+    fn sample_scope_edt_inner(&mut self) {
+        if self.scope_targets.is_empty() {
+            return;
+        }
         if self.scope_source_kind == 2 && self.uart_source.is_none() {
             match edt_uart::UartSource::open(&self.uart_port, self.uart_baud) {
                 Ok(u) => {
