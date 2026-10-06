@@ -101,7 +101,7 @@ impl Session {
         // 先等旧引擎完全收尾（shutdown_engine 内 join 泵线程），避免新旧引擎
         // 短暂并存抢占同一 USB probe
         self.shutdown_engine();
-        self.reap_zombie_pumps()?;
+        self.reap_zombie_pumps(params.attach_only)?;
         let handle = monitor::spawn_engine();
         let cmd_tx = handle.cmd_tx.clone();
         *self.cmd_slot.lock() = Some(cmd_tx.clone());
@@ -146,11 +146,32 @@ impl Session {
     }
 
     /// 等待僵尸泵线程退出；宽限期内仍活着则报错（本次 connect 拒绝执行）。
-    fn reap_zombie_pumps(&self) -> Result<(), String> {
+    /// attach_only=true 时允许共存：旧引擎不拥有探针（共享 OpenOCD），
+    /// 楔死也不该永久阻塞新会话——分离后自愈（writer 断开使其退出）或
+    /// 随进程退出收尾。
+    fn reap_zombie_pumps(&self, allow_overlap: bool) -> Result<(), String> {
         let mut zombies = self.zombie_pumps.lock();
+        // 已退出的就地 join 收割（引擎 panic 已被 catch_unwind，join 不会炸）
+        let (finished, running): (Vec<_>, Vec<_>) =
+            zombies.drain(..).partition(|h| h.is_finished());
+        for h in finished {
+            let _ = h.join();
+        }
+        *zombies = running;
+        if allow_overlap {
+            if !zombies.is_empty() {
+                debug_core::log_line(format!(
+                    "[agent] attach-only 模式：{} 个旧引擎尚未退出（不拥有探针），分离后继续新会话",
+                    zombies.len()
+                ));
+                // 分离：不再 join（JoinHandle 被丢弃），旧引擎在 writer 断开或
+                // 自身慢操作结束后自然退出；进程退出时随进程终止
+                zombies.clear();
+            }
+            return Ok(());
+        }
         let deadline = std::time::Instant::now() + ZOMBIE_REAP_TIMEOUT;
         while !zombies.is_empty() {
-            // 已退出的就地 join 收割（引擎 panic 已被 catch_unwind，join 不会炸）；
             // JoinHandle::join 按值消费，用 partition 而非 retain
             let (finished, running): (Vec<_>, Vec<_>) =
                 zombies.drain(..).partition(|h| h.is_finished());

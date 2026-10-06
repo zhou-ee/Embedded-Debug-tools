@@ -1647,6 +1647,10 @@ class AgentService(private val project: Project) : Disposable {
                 lastEngineError = null
                 logLine("已连接: ${ev.description}" + if (isDebuggerPaused) "（目标当前处于暂停态）" else "")
                 isNewEngineSession = true
+                // 数据源必须显式重发：新 Agent 会话的引擎默认 SWD（kind=0），
+                // 用户持久化的 RTT/UART 选择若不下发，冷启动会以 SWD 源采样
+                //（慢+大量空档），直到手动切换数据源才恢复
+                setScopeSource(settings.scopeSource)
                 pushWatchTargets()
                 pushScopeTargets()
                 setScopeFreq(settings.scopeFreqHz)
