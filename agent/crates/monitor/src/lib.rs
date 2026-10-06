@@ -490,12 +490,16 @@ impl Engine {
             if self.backend.is_none() && self.params.is_some() {
                 self.try_reconnect();
             }
-            // A stop command may need retrying even after the last curve is removed.
             if self.scope_targets.is_empty() {
                 self.service_edt_control();
-            if self.edt_stop_pending {
-                self.stop_edt_target();
             }
+            // 停止重试独立于变量列表和当前数据源——poller 被清除后仍有
+            // backend 可以写下行命令
+            if self.edt_stop_pending && self.scope_source_kind != 1 {
+                // 已切走数据源：不再需要停止 RTT（poller 已销毁 = 已停止）
+                self.edt_stop_pending = false;
+            } else if self.edt_stop_pending {
+                self.stop_edt_target();
             }
 
             let mut next_due: Option<Instant> = None;
@@ -923,6 +927,7 @@ impl Engine {
                 self.rtt_request_generation =
                     self.rtt_request_generation.wrapping_add(1).max(1);
                 self.rtt_config = None;
+                self.rtt_clock = edt_source::SampleClock::default();
                 self.rtt_selection_dirty = true;
                 self.held_break_addr = None;
                 self.clear_temp_bps();
@@ -2158,7 +2163,11 @@ impl Engine {
                             .is_some_and(|p| p.control.is_some())
                     {
                         if config.generation != Some(self.rtt_request_generation) {
-                            // 目标重启（generation=0）或配置不匹配 → 需重发
+                            // 目标自行重启（generation=0）或配置不匹配：
+                            // 递增 generation 使旧 ACK 失效 + 清旧配置 + 强制重发
+                            self.rtt_request_generation =
+                                self.rtt_request_generation.wrapping_add(1).max(1);
+                            self.rtt_config = None;
                             self.rtt_selection_dirty = true;
                             continue;
                         }
