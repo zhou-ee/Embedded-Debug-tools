@@ -50,7 +50,11 @@ __attribute__((weak)) int edt_scope_address_valid(uint32_t addr, uint32_t size) 
       || (addr >= 0x08000000u && end <= 0x08020000u);
 }
 __attribute__((weak)) int edt_scope_read_target(uint32_t addr, uint8_t* data, uint32_t size) {
-  /* 对齐地址使用原子宽度读取防止撕裂；未对齐或非常规大小退回逐字节 */
+  /* 对齐地址使用原子宽度读取防止撕裂；未对齐或非常规大小退回逐字节。
+   * 注意：32 位机上没有无写方配合的原子 64 位读（LDREXD 不在
+   * ARMv7-M 中，裸双读也无法保证一致），8 字节变量当前可能读到
+   * 撕裂值——依赖 64 位防撕裂的场合请覆写本函数（如屏蔽中断或
+   * 双缓冲+序号）。1/2/4 字节对齐读取不受影响 */
   if (size == 4 && (addr & 3u) == 0u) {
     const volatile uint32_t* w = (const volatile uint32_t*)(uintptr_t)addr;
     uint32_t v = *w;
@@ -62,16 +66,6 @@ __attribute__((weak)) int edt_scope_read_target(uint32_t addr, uint8_t* data, ui
     const volatile uint16_t* h = (const volatile uint16_t*)(uintptr_t)addr;
     uint16_t v = *h;
     data[0] = (uint8_t)v; data[1] = (uint8_t)(v >> 8);
-    return 1;
-  }
-  if (size == 8 && (addr & 7u) == 0u) {
-    /* 两个对齐 32 位读 + 高位回读校验：高位稳定才采信组合。无法完全
-     * 消除撕裂（严格原子需 LDREXD），但把窗口从 8 次访问收窄到 2 次 */
-    const volatile uint32_t* w = (const volatile uint32_t*)(uintptr_t)addr;
-    uint32_t lo = w[0], hi = w[1];
-    if (hi != w[1]) { lo = w[0]; hi = w[1]; }
-    put_u32(data, lo);
-    put_u32(data + 4, hi);
     return 1;
   }
   const volatile uint8_t* source = (const volatile uint8_t*)(uintptr_t)addr;

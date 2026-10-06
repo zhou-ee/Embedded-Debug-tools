@@ -30,7 +30,7 @@ channel 1 `EDT_SCOPE` 为 8192 字节，channel 2 `EDT_LOG` 为 512 字节；cha
 
 ## 地址校验与变量读取
 
-`edt_scope_address_valid` 的 weak 默认实现只放行 STM32G431 的主 SRAM（0x20000000..0x20008000，32KB）与内部 FLASH。换板或使用 CCM SRAM（G4 为 0x10000000 起）时必须按目标内存映射覆写该函数，否则变量会被固件以 CONTROL_ERROR 2（内存范围）拒绝。`edt_scope_read_target` 对对齐的 1/2/4/8 字节使用原子宽度（8 字节为高位回读校验的双 32 位读）读取防止撕裂；未对齐地址退回逐字节读，不保证跨字访问原子。
+`edt_scope_address_valid` 的 weak 默认实现只放行 STM32G431 的主 SRAM（0x20000000..0x20008000，32KB）与内部 FLASH。换板或使用 CCM SRAM（G4 为 0x10000000 起）时必须按目标内存映射覆写该函数，否则变量会被固件以 CONTROL_ERROR 2（内存范围）拒绝。`edt_scope_read_target` 对对齐的 1/2/4 字节使用原子宽度读取防止撕裂；32 位机不存在无写方配合的原子 64 位读，8 字节变量当前可能读到撕裂值，依赖防撕裂的场合应覆写该函数（如屏蔽中断或双缓冲+序号）。修改本目录源码后建议运行 `python scripts/edt_arm_syntax_check.py` 用真实交叉工具链做语法检查——宿主 gcc 通过不代表目标工具链通过。
 
 ## OpenOCD 兼容配置
 

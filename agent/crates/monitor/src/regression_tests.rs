@@ -1175,7 +1175,7 @@ fn rtt_rdoff_rollback_detects_target_restart_before_touching_ring() {
     }
     let error = p.poll(&mut b).unwrap_err();
     assert!(error.contains("重启"), "restart must be named: {error}");
-    assert!(p.scope.restart);
+    assert!(p.restart);
     let s = state.lock().unwrap();
     // 只读了一次描述符快照：陈旧环数据未被读取，RdOff 未被 ACK——
     // 旧 ACK/旧 RAW 没有机会进入解码与交付
@@ -1197,7 +1197,7 @@ fn rtt_rdoff_advance_by_foreign_consumer_is_followed_without_rebuild() {
     assert!(frames.is_empty());
     // 先同步到外部游标 610，再把剩余 10 字节排空到 wr=620
     assert_eq!(p.scope.rd_off, 620);
-    assert!(!p.scope.restart);
+    assert!(!p.restart);
 }
 
 #[test]
@@ -1354,4 +1354,356 @@ fn edt_stop_pending_does_not_survive_disconnect() {
     assert!(events
         .try_iter()
         .any(|v| matches!(v, Event::Log { message } if message.contains("断开前停止命令未送达"))));
+}
+
+#[test]
+fn edt_confirmed_selection_revokes_pending_stop() {
+    let (mut b, state) = control_fixture(0, 0);
+    let p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    let (mut e, _, _) = engine(true);
+    e.backend = Some(Box::new(b));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.rtt_poller = Some(p);
+    // 直接设置目标（不经 UpdateScopeTargets 命令——那会先成功发送一次
+    // 选择帧，把下行环 wr 推过 fail_write_at 的地址）
+    e.scope_targets = vec![ScopeTarget {
+        addr: 0x20005000,
+        size: 4,
+    }];
+    e.mark_edt_selection_changed();
+    // 停止帧写入失败 → pending + 保存控制通道
+    state.lock().unwrap().fail_write_at = Some(0x20004000);
+    e.stop_edt_target();
+    assert!(e.edt_stop_pending);
+    // 切走再切回：poller 销毁，但停止事务保留（写入故障未解除仍失败）
+    e.handle_command(Command::SetScopeSource {
+        kind: 0,
+        port: String::new(),
+        baud: 0,
+    });
+    assert!(e.edt_stop_pending);
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    assert!(e.edt_stop_pending);
+    // 故障解除 + 新 poller：确认送达非空选择后，旧停止事务必须被撤销——
+    // 否则残留重试会在新采样恢复后再发一次空选择
+    state.lock().unwrap().fail_write_at = None;
+    e.rtt_poller = Some(
+        edt_source::RttPoller::attach(e.backend.as_mut().unwrap().as_mut(), 0x20000000).unwrap(),
+    );
+    e.rtt_selection_dirty = true;
+    e.rtt_control_sent_at = None;
+    e.service_edt_control();
+    assert!(
+        !e.edt_stop_pending && e.edt_stop_ctrl.is_none(),
+        "confirmed selection must revoke the stale stop"
+    );
+    // 下行环里选择帧已写入（1 目标：12+8 payload + 8 头尾 = 28B）
+    assert_eq!(state.lock().unwrap().words[&0x20000084], 28);
+}
+
+#[test]
+fn edt_restart_via_poll_path_resets_index_base() {
+    let (b, state) = control_fixture(0, 0);
+    let (mut e, _, events) = engine(true);
+    e.backend = Some(Box::new(b));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: 0x20005000,
+        size: 4,
+    }]));
+    let gen = e.rtt_request_generation;
+    let serialize = |frames: &[edt_source::Frame]| -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for f in frames {
+            bytes.extend(edt_frame(f.kind, f.seq, &f.payload));
+        }
+        bytes
+    };
+    // 旧会话：CONFIG(gen) + 样本 index=1，经真实 poll 路径消费
+    let old = serialize(&[
+        raw_config(gen, 1000, &[(0x20005000, 4)]),
+        raw_sample(gen, 1, &1f32.to_le_bytes()),
+    ]);
+    {
+        let mut s = state.lock().unwrap();
+        put_bytes(&mut s, 0x20001000, &old);
+        s.words.insert(0x20000024, old.len() as u32);
+    }
+    e.rtt_poller =
+        Some(edt_source::RttPoller::attach(e.backend.as_mut().unwrap().as_mut(), 0x20000000).unwrap());
+    e.next_scope = Instant::now();
+    e.sample_scope();
+    assert_eq!(e.scope_buffer.len(), 1);
+    // 目标重启：wr/rd 清零，新会话帧与旧基准同索引（index=1）
+    let fresh = serialize(&[
+        raw_config(gen, 1000, &[(0x20005000, 4)]),
+        raw_sample(gen, 1, &2f32.to_le_bytes()),
+    ]);
+    {
+        let mut s = state.lock().unwrap();
+        // 目标重启：上行 RdOff/WrOff 与下行 WrOff 全部清零（真实重启行为）
+        s.words.insert(0x20000024, 0);
+        s.words.insert(0x20000028, 0);
+        s.words.insert(0x20000084, 0);
+        put_bytes(&mut s, 0x20001000, &fresh);
+        s.words.insert(0x20000024, fresh.len() as u32);
+    }
+    e.next_scope = Instant::now();
+    e.sample_scope(); // poll 报重启 → poller 丢弃 + 索引基准作废
+    assert!(e.rtt_poller.is_none());
+    e.next_scope = Instant::now();
+    e.sample_scope(); // 重建 attach → 消费新会话帧
+    // 新 CONFIG 触发既有的"CONFIG 变更先 flush 旧批次"：旧样本经事件交付
+    assert!(
+        events.try_iter().any(|v| matches!(
+            v,
+            Event::ScopeData { samples, .. }
+            if samples.len() == 1 && samples[0].values["0x20005000"] == 1f32.to_le_bytes()
+        )),
+        "old session's last sample must be delivered before the rebuild"
+    );
+    assert_eq!(e.scope_buffer.len(), 1);
+    assert_eq!(
+        e.scope_buffer[0].values["0x20005000"],
+        2f32.to_le_bytes(),
+        "new session's index-1 sample must not be dropped as a duplicate"
+    );
+}
+
+#[test]
+fn edt_gen0_config_as_restart_evidence_resets_index_base() {
+    let (mut b, _) = control_fixture(0, 0);
+    let p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    let (mut e, _, _) = engine(true);
+    e.backend = Some(Box::new(b));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.rtt_poller = Some(p);
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: 0x20005000,
+        size: 4,
+    }]));
+    let gen = e.rtt_request_generation;
+    // 旧基准 last_index=1（经 ingest 建立游标仍为 0——重启检测盲区）
+    e.ingest_scope_edt(vec![
+        raw_config(gen, 1000, &[(0x20005000, 4)]),
+        raw_sample(gen, 1, &1f32.to_le_bytes()),
+    ]);
+    assert_eq!(e.scope_buffer.len(), 1);
+    // 重启但游标恰为 0：gen=0 CONFIG（宿主永不下发 0）→ 重发确认 → 新样本 index=1
+    e.ingest_scope_edt(vec![
+        raw_config(0, 1000, &[]),
+        raw_config(gen, 1000, &[(0x20005000, 4)]),
+        raw_sample(gen, 1, &2f32.to_le_bytes()),
+    ]);
+    assert_eq!(
+        e.scope_buffer.len(),
+        2,
+        "gen-0 CONFIG must invalidate the stale index base"
+    );
+    assert_eq!(e.scope_buffer[1].values["0x20005000"], 2f32.to_le_bytes());
+}
+
+#[test]
+fn rtt_foreign_consumer_wrapping_past_ring_end_is_not_a_restart() {
+    let data = edt_frame(1, 1, &[0; 12]);
+    let (mut b, state) = rtt_fixture(1000, &data);
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    assert_eq!(p.scope.rd_off, 1000);
+    {
+        let mut s = state.lock().unwrap();
+        // 外部消费者从 1000 消费到环尾回绕到 20；目标写到 30
+        s.words.insert(0x20000028, 20);
+        s.words.insert(0x20000024, 30);
+    }
+    let (frames, _) = p.poll(&mut b).unwrap();
+    assert!(!p.restart, "foreign wrap must not look like a restart");
+    assert_eq!(
+        p.scope.rd_off, 30,
+        "followed the foreign cursor then drained to wr"
+    );
+    assert!(frames.is_empty(), "20..30 holds no complete frame");
+}
+
+#[test]
+fn rtt_foreign_wrap_to_zero_with_intact_down_session_is_followed() {
+    // 下行 wr=28（宿主已发送过选择）→ attach 基线 28
+    let (mut b, state) = control_fixture(28, 0);
+    {
+        let mut s = state.lock().unwrap();
+        // 宿主游标在 1000（attach 前置）；外部消费者恰好消费到环尾归零；
+        // 目标写到 24；下行 wr 未动（外部消费者只读上行）
+        s.words.insert(0x20000028, 1000);
+        s.words.insert(0x20000024, 0);
+        let fresh = edt_frame(4, 1, b"fresh");
+        put_bytes(&mut s, 0x20001000, &fresh);
+        s.words.insert(0x20000024, fresh.len() as u32);
+    }
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    assert_eq!(p.scope.rd_off, 1000);
+    assert_eq!(p.control_last_wr, Some(28));
+    let (frames, lines) = p.poll(&mut b).unwrap();
+    assert!(
+        !p.restart,
+        "wrap to 0 with intact down session must not be a restart"
+    );
+    assert_eq!(p.scope.rd_off, 13, "followed foreign cursor then drained");
+    assert_eq!(
+        lines,
+        vec!["fresh"],
+        "fresh frames after the wrap are delivered"
+    );
+    assert!(frames.is_empty());
+}
+
+#[test]
+fn rtt_reboot_confirmed_by_down_session_evidence() {
+    let (mut b, state) = control_fixture(28, 0);
+    {
+        let mut s = state.lock().unwrap();
+        s.words.insert(0x20000028, 1000);
+    }
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    assert_eq!(p.control_last_wr, Some(28));
+    {
+        let mut s = state.lock().unwrap();
+        // 目标重启：上行 RdOff/WrOff 与下行 WrOff 全部清零（宿主独占写者）
+        s.words.insert(0x20000028, 0);
+        s.words.insert(0x20000024, 0);
+        s.words.insert(0x20000084, 0);
+        s.reads.clear();
+        s.writes.clear();
+    }
+    let error = p.poll(&mut b).unwrap_err();
+    assert!(error.contains("重启"), "restart must be named: {error}");
+    assert!(p.restart);
+    let s = state.lock().unwrap();
+    // 只读上行快照 + 下行证据各一次：环内陈旧数据未读、RdOff 未 ACK
+    assert_eq!(s.reads, vec![(0x20000024, 8), (0x20000084, 8)]);
+    assert!(s.writes.is_empty());
+}
+
+/// ch0 = 示波（未命名回退），ch1 = EDT_LOG，下行 idx1 = EDT_CTRL。
+/// scope 环内容在 rd=0；日志游标 log_rd，环内容 log_bytes 写在 1000。
+fn log_control_fixture(
+    scope_bytes: &[u8],
+    log_rd: u32,
+    down_wr: u32,
+) -> (RecordingBackend, Arc<Mutex<RecordedState>>) {
+    let (b, state) = control_fixture(down_wr, 0);
+    {
+        let mut s = state.lock().unwrap();
+        // ch1 = EDT_LOG：描述符 0x20000030（名称/缓冲/大小/wr/rd）
+        let log_buf = 0x20006000u32;
+        for (offset, value) in [
+            (0, 0x08000140u32),
+            (4, log_buf),
+            (8, 1024),
+            (12, log_rd),
+            (16, log_rd),
+        ] {
+            s.words.insert(0x20000030 + offset, value);
+        }
+        put_bytes(&mut s, 0x08000140, b"EDT_LOG\0");
+        put_bytes(&mut s, u64::from(log_buf) + u64::from(log_rd) % 1024, b"log\n");
+        // 示波环：rd=0，wr=len
+        s.words.insert(0x20000024, scope_bytes.len() as u32);
+        s.words.insert(0x20000028, 0);
+        put_bytes(&mut s, 0x20001000, scope_bytes);
+    }
+    (b, state)
+}
+
+#[test]
+fn rtt_log_evidence_read_failure_keeps_acked_scope_frames() {
+    let scope = {
+        let mut f = edt_frame(2, 1, &[1, 0xe8, 3, 0, 0, 0, 0, 0]);
+        f.extend(edt_frame(5, 2, &{
+            let mut p = 1u32.to_le_bytes().to_vec();
+            p.extend(1f32.to_le_bytes());
+            p
+        }));
+        f
+    };
+    let (mut b, state) = log_control_fixture(&scope, 1000, 28);
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    assert_eq!(p.control_last_wr, Some(28));
+    {
+        let mut s = state.lock().unwrap();
+        // 日志游标归零（重启表象），但下行会话证据读取损坏（短读）
+        s.words.insert(0x2000003c, 0);
+        s.words.insert(0x20000040, 0);
+        s.short_read_at = Some(0x20000084);
+    }
+    let (frames, _) = p.poll(&mut b).unwrap();
+    assert_eq!(
+        frames.iter().map(|f| f.kind).collect::<Vec<_>>(),
+        vec![2, 5],
+        "ACKed scope frames must survive a log-evidence read failure"
+    );
+    assert!(p.log_error.take().unwrap().contains("short read"));
+    assert!(!p.restart, "evidence failure is not a restart verdict");
+}
+
+#[test]
+fn rtt_log_confirmed_restart_delivers_scope_frames_then_rebuilds() {
+    let (mut b, state) = log_control_fixture(&[], 1000, 28);
+    let p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    let (mut e, _, events) = engine(true);
+    e.backend = Some(Box::new(b));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.rtt_poller = Some(p);
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: 0x20005000,
+        size: 4,
+    }]));
+    let gen = e.rtt_request_generation;
+    let frames = [
+        raw_config(gen, 1000, &[(0x20005000, 4)]),
+        raw_sample(gen, 1, &1f32.to_le_bytes()),
+    ];
+    let mut scope = Vec::new();
+    for f in &frames {
+        scope.extend(edt_frame(f.kind, f.seq, &f.payload));
+    }
+    {
+        let mut s = state.lock().unwrap();
+        // 示波环在快照时游标一致（rd=0），数据可确认交付
+        s.words.insert(0x20000024, scope.len() as u32);
+        s.words.insert(0x20000028, 0);
+        put_bytes(&mut s, 0x20001000, &scope);
+        // 重启发生在本轮示波快照之后、日志快照之前：日志游标与下行
+        // WrOff 同时清零
+        s.words.insert(0x2000003c, 0);
+        s.words.insert(0x20000040, 0);
+        s.words.insert(0x20000084, 0);
+    }
+    e.next_scope = Instant::now();
+    e.sample_scope();
+    // 本轮 CONFIG+样本已确认并交付，poller 随后重建、索引基准作废
+    assert!(e.rtt_poller.is_none());
+    assert_eq!(e.scope_buffer.len(), 1);
+    assert_eq!(e.scope_buffer[0].values["0x20005000"], 1f32.to_le_bytes());
+    assert!(events
+        .try_iter()
+        .any(|v| matches!(v, Event::Log { message } if message.contains("日志通道会话证据"))));
 }

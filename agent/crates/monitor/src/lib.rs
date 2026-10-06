@@ -2020,6 +2020,15 @@ impl Engine {
                 out
             }
         Err(e) => {
+            // 重启检测路径：旧会话的索引基准一并作废——否则新会话早期
+            // 索引与旧基准相同（如都从 1 开始）会被 delta==0 当重复丢弃
+            if self
+                .rtt_poller
+                .as_ref()
+                .is_some_and(|p| p.restart)
+            {
+                self.rtt_clock.reset_index_base();
+            }
             self.rtt_poller = None;
             // 死掉的串口句柄必须丢弃才能重新 open（RTT 路径此字段本为 None）
             self.uart_source = None;
@@ -2052,6 +2061,17 @@ impl Engine {
             frames.retain(|f| f.kind == edt_source::TYPE_CONFIG);
         }
         self.ingest_scope_edt(frames);
+        // 日志通道在示波数据确认后发现重启：本轮帧已交付，重建并作废
+        // 旧索引基准（不丢已 ACK 的示波帧）
+        if self.rtt_poller.as_ref().is_some_and(|p| p.restart) {
+            self.rtt_clock.reset_index_base();
+            self.rtt_poller = None;
+            self.emit(Event::Log {
+                message: "EDT Scope Stream：目标已重启（日志通道会话证据），将重建".into(),
+            });
+            self.next_scope = Instant::now() + Duration::from_millis(20);
+            return;
+        }
         if let Some(error) = self
             .rtt_poller
             .as_mut()
@@ -2108,11 +2128,16 @@ impl Engine {
         let frame =
             edt_source::selection_frame(self.rtt_request_generation.wrapping_add(1), 1000, &[]);
         match ctrl.send_down(b.as_mut(), &frame) {
-            Ok(true) => {
+            Ok(Some(published)) => {
                 self.edt_stop_ctrl = None;
+                // 脱离副本送达的停止帧也要同步活 poller 的下行基线——否则
+                // 下一次 RdOff 归零裁决会把外部回绕误判为目标重启
+                if let Some(p) = self.rtt_poller.as_mut() {
+                    p.control_last_wr = Some(published);
+                }
                 Ok(true)
             }
-            Ok(false) => Err("下行缓冲满（目标未消费）".into()),
+            Ok(None) => Err("下行缓冲满（目标未消费）".into()),
             Err(error) => Err(error),
         }
     }
@@ -2183,8 +2208,16 @@ impl Engine {
         self.rtt_control_sent_at = Some(Instant::now());
         if let (Some(p), Some(b)) = (&mut self.rtt_poller, &mut self.backend) {
             match p.send_selection(b.as_mut(), &frame) {
-                Ok(true) if self.scope_targets.is_empty() => self.rtt_selection_dirty = false,
-                Ok(_) => {}
+                Ok(true) => {
+                    if self.scope_targets.is_empty() {
+                        self.rtt_selection_dirty = false;
+                    }
+                    // 已送达的选择（无论空/非空）取代旧的停止意图——下行环
+                    // 后写的帧生效。否则切回 RTT、新配置确认后，残留重试仍
+                    // 会再发一次空选择把恢复的采样停掉。
+                    self.clear_edt_stop_state();
+                }
+                Ok(false) => {}
                 Err(error) => self.emit(Event::Log {
                     message: format!("EDT Scope Stream：下行配置写入失败，将重试：{error}"),
                 }),
@@ -2274,6 +2307,12 @@ impl Engine {
                         if config.generation != Some(self.rtt_request_generation) {
                             // 目标重启或配置不匹配 → 需重发（不递增 generation——
                             // 递增只用于显式 Reset 使旧 ACK 失效）
+                            if config.generation == Some(0) {
+                                // gen 0 只能来自开机后从未收到选择的目标（宿主
+                                // 永不下发 0）。重启若发生在游标恰为 0 时检测
+                                // 不到回退，以此兜底作废旧索引基准
+                                self.rtt_clock.reset_index_base();
+                            }
                             self.rtt_selection_dirty = true;
                             continue;
                         }

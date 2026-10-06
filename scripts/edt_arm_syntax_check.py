@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""用真实 ARM 交叉工具链对 EDT 固件源码做语法检查。
+
+背景：examples/edt-rtt/ 同时被宿主离线测试（本机 gcc）与目标固件
+（arm-none-eabi-gcc）编译——宿主通过不代表目标通过（如 __builtin_arm_ldrex
+这类仅部分工具链提供的内置函数）。本脚本复现目标工具链视角的编译。
+
+用法：
+  python scripts/edt_arm_syntax_check.py            # 从 PATH 找 arm-none-eabi-gcc
+  EDT_ARM_GCC=<路径> python scripts/edt_arm_syntax_check.py
+  python scripts/edt_arm_syntax_check.py <gcc 路径>
+
+退出码 0 = 目标工具链语法检查通过。
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(ROOT, "examples", "edt-rtt", "edt_scope.c")
+INC = os.path.join(ROOT, "examples", "edt-rtt")
+
+
+def find_gcc(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    env = os.environ.get("EDT_ARM_GCC")
+    if env and os.path.isfile(env):
+        return env
+    on_path = shutil.which("arm-none-eabi-gcc")
+    if on_path:
+        return on_path
+    print(
+        "未找到 arm-none-eabi-gcc：请安装后加入 PATH，"
+        "或用 EDT_ARM_GCC 环境变量/第一个参数指定完整路径"
+    )
+    sys.exit(2)
+
+
+def main() -> int:
+    gcc = find_gcc(sys.argv[1] if len(sys.argv) > 1 else None)
+    cmd = [
+        gcc,
+        "-mcpu=cortex-m4",
+        "-mthumb",
+        "-fsyntax-only",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I",
+        INC,
+        SRC,
+    ]
+    print(">", " ".join(cmd))
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    sys.stdout.write(done.stderr or "")
+    if done.returncode == 0:
+        print("ARM 目标语法检查通过")
+        return 0
+    print(f"ARM 目标语法检查失败（退出码 {done.returncode}）")
+    return done.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

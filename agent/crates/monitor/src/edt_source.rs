@@ -240,8 +240,10 @@ pub struct RttChannel {
     pub read_error: Option<String>,
     /// 单次排空超过 25ms 的次数（观测背压；不写 stderr——管道关闭会 panic）。
     pub slow_drains: u32,
-    /// RdOff 回退检测到目标重启。由 poller 消费后整体重建。
-    pub restart: bool,
+    /// RdOff 归零待裁决（poller 用下行会话证据判定后清除或判重启）。
+    pub rd_zero: bool,
+    /// 本轮快照的 WrOff（drain 使用）。
+    cur_wr: u32,
     descriptor: u64,
     decoder: FrameDecoder,
 }
@@ -297,19 +299,19 @@ impl RttChannel {
         }))
     }
 
-    fn poll(&mut self, backend: &mut dyn DebugBackend) -> Result<Vec<Frame>, String> {
+    /// 读快照并做游标一致性检查。RdOff 归零（宿主游标非零）有两种解释：
+    /// 目标重启（下行 WrOff 同时被清零）或外部消费者恰好消费到环尾回绕
+    /// （下行 WrOff 不受影响）——归零本身不足以裁决，置 rd_zero 交由
+    /// poller 用下行通道会话证据判定；期间不读环、不 ACK。
+    fn snapshot(&mut self, backend: &mut dyn DebugBackend) -> Result<(), String> {
         self.read_error = None;
-        let started = Instant::now();
-        // WrOff/RdOff 一次读出。宿主是 RdOff 的唯一写者：描述符中的 RdOff
-        // 落后于宿主游标只能是目标重启（RTT 整体清零），必须在读取任何
-        // 环内数据之前判定，否则一圈陈旧帧会被当作当前样本交付。
-        // rd=0 时宿主从环首读取、只会拿到重启后的新数据，天然无假样。
+        self.rd_zero = false;
         let offsets = match read_exact(backend, self.descriptor + 12, 8) {
             Ok(o) => o,
             Err(error) => {
-                // 读不到快照就无法判定重启，与块读取同级软失败，下轮重试
+                // 读不到快照就无法判定会话状态，与块读取同级软失败，下轮重试
                 self.read_error = Some(error);
-                return Ok(Vec::new());
+                return Ok(());
             }
         };
         let wr = u32::from_le_bytes(offsets[..4].try_into().unwrap());
@@ -320,21 +322,28 @@ impl RttChannel {
         if wr >= size || rd >= size {
             return Err(format!("RTT invalid offsets: wr={wr} rd={rd} size={size}"));
         }
+        self.cur_wr = wr;
         if rd != self.rd_off {
-            if rd < self.rd_off {
-                self.restart = true;
-                return Err(format!(
-                    "RTT 目标已重启（RdOff {} → {rd}），需重建会话",
-                    self.rd_off
-                ));
+            if rd == 0 && self.rd_off != 0 {
+                self.rd_zero = true;
+                return Ok(());
             }
-            // 前移 = 另一消费者在读（如 CLion 的 RTT 控制台）：跟随其游标，
+            // 前移或外部消费者跨环尾回绕（数值变小但非零）：跟随其游标，
             // 交叠部分交由 CRC 过滤，不做重建。
             self.rd_off = rd;
         }
+        Ok(())
+    }
+
+    /// 按快照排空环形缓冲（256 字节有界块 + 逐块 ACK + 解码）。
+    /// 硬错误已在 snapshot 报出；这里的读/ACK 失败均为软错误（read_error）。
+    fn drain(&mut self, backend: &mut dyn DebugBackend) -> Vec<Frame> {
+        let started = Instant::now();
+        let wr = self.cur_wr;
+        let size = self.buf_size;
         let mut avail = (wr + size - self.rd_off) % size;
         if avail == 0 {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let mut frames = Vec::new();
         while avail > 0 {
@@ -379,7 +388,7 @@ impl RttChannel {
             }
             self.last_seq = Some(frame.seq);
         }
-        Ok(frames)
+        frames
     }
 
     /// Write the complete control frame before publishing WrOff. Partial or
@@ -387,11 +396,12 @@ impl RttChannel {
     /// them. Usable with a detached channel copy (source switched away, poller
     /// destroyed): the descriptor is re-read on every attempt, so a live target
     /// consuming the ring concurrently stays consistent.
+    /// 返回 Some(发布后的 WrOff) = 已写入；None = 下行缓冲放不下。
     pub fn send_down(
         &mut self,
         backend: &mut dyn DebugBackend,
         frame: &[u8],
-    ) -> Result<bool, String> {
+    ) -> Result<Option<u32>, String> {
         let offsets = read_exact(backend, self.descriptor + 12, 8)?;
         let wr = u32::from_le_bytes(offsets[..4].try_into().unwrap());
         let rd = u32::from_le_bytes(offsets[4..].try_into().unwrap());
@@ -400,7 +410,7 @@ impl RttChannel {
         }
         let available = (rd + self.buf_size - wr - 1) % self.buf_size;
         if frame.len() > available as usize {
-            return Ok(false);
+            return Ok(None);
         }
         let first = frame.len().min((self.buf_size - wr) as usize);
         backend
@@ -411,10 +421,11 @@ impl RttChannel {
                 .write_bytes(u64::from(self.buf_addr), &frame[first..])
                 .map_err(|e| e.to_string())?;
         }
+        let published = (wr + frame.len() as u32) % self.buf_size;
         backend
-            .write_u32(self.descriptor + 12, (wr + frame.len() as u32) % self.buf_size)
+            .write_u32(self.descriptor + 12, published)
             .map_err(|e| e.to_string())?;
-        Ok(true)
+        Ok(Some(published))
     }
 }
 
@@ -423,8 +434,33 @@ pub struct RttPoller {
     pub scope: RttChannel,
     pub log: Option<RttChannel>,
     pub control: Option<RttChannel>,
+    /// 下行 EDT_CTRL WrOff 基线。下行通道由宿主独占写入，等于免费的
+    /// 会话代次计数器：目标重启清零它，外部消费者（只读上行）不影响它。
+    /// RdOff 归零时以此裁决"重启 vs 外部消费者回绕"。
+    pub control_last_wr: Option<u32>,
+    /// 裁决确认目标重启。scope 通道路径直接返回 Err 前置位；日志通道
+    /// 路径在示波数据已确认后置位——引擎交付完本轮帧再重建，不丢帧。
+    pub restart: bool,
     next_log_poll: Instant,
     pub log_error: Option<String>,
+}
+
+/// 下行通道 WrOff 是否仍与会话基线一致。true = 外部消费者回绕（跟随），
+/// false = 目标重启（重建）。基线缺失（attach 读失败）保守按重启。
+fn down_session_matches(
+    control: &RttChannel,
+    expected: Option<u32>,
+    backend: &mut dyn DebugBackend,
+) -> Result<bool, String> {
+    let Some(expected) = expected else {
+        return Ok(false);
+    };
+    let offsets = read_exact(backend, control.descriptor + 12, 8)?;
+    let wr = u32::from_le_bytes(offsets[..4].try_into().unwrap());
+    if wr >= control.buf_size {
+        return Err("RTT control offsets invalid".into());
+    }
+    Ok(wr == expected)
 }
 
 impl RttPoller {
@@ -469,11 +505,24 @@ impl RttPoller {
                 }
             }
         }
+        // 下行 WrOff 基线：目标此前若收到过选择（跨宿主重连的会话），该值
+        // 非零；重启清零后与本基线不一致即判重启
+        let mut control_last_wr = None;
+        if let Some(ctrl) = &control {
+            if let Ok(offsets) = read_exact(backend, ctrl.descriptor + 12, 8) {
+                let wr = u32::from_le_bytes(offsets[..4].try_into().unwrap());
+                if wr < ctrl.buf_size {
+                    control_last_wr = Some(wr);
+                }
+            }
+        }
         Ok(Self {
             cb_addr,
             scope,
             log,
             control,
+            control_last_wr,
+            restart: false,
             next_log_poll: Instant::now(),
             log_error: None,
         })
@@ -487,7 +536,13 @@ impl RttPoller {
         frame: &[u8],
     ) -> Result<bool, String> {
         match self.control.as_mut() {
-            Some(ch) => ch.send_down(backend, frame),
+            Some(ch) => {
+                let published = ch.send_down(backend, frame)?;
+                if let Some(wr) = published {
+                    self.control_last_wr = Some(wr);
+                }
+                Ok(published.is_some())
+            }
             None => Ok(false),
         }
     }
@@ -496,29 +551,76 @@ impl RttPoller {
         &mut self,
         backend: &mut dyn DebugBackend,
     ) -> Result<(Vec<Frame>, Vec<String>), String> {
-        let mut frames = self.scope.poll(backend)?;
+        self.scope.snapshot(backend)?;
+        if self.scope.rd_zero {
+            let session_ok = match self.control.as_ref() {
+                Some(ctrl) => down_session_matches(ctrl, self.control_last_wr, backend)?,
+                // 无下行通道（旧固件）：无会话证据可查，保守按重启——
+                // 旧协议无 generation 保护，误判为外部回绕会啃一圈陈旧帧
+                None => false,
+            };
+            if !session_ok {
+                // 裁决发生在任何环内读取之前，无已确认数据可丢
+                self.restart = true;
+                return Err("RTT 目标已重启（RdOff 归零且下行会话证据不符），需重建会话".into());
+            }
+            // 外部消费者恰好回绕到 0：跟随其游标，本轮照常排空
+            self.scope.rd_off = 0;
+            self.scope.rd_zero = false;
+        }
+        let mut frames = self.scope.drain(backend);
         if Instant::now() >= self.next_log_poll {
             self.next_log_poll = Instant::now() + Duration::from_millis(50);
+            let mut log_frames = Vec::new();
+            let mut log_failed = None;
             if let Some(log) = self.log.as_mut() {
-                match log.poll(backend) {
-                    Ok(log_frames) => {
-                        frames.extend(log_frames);
+                match log.snapshot(backend) {
+                    Err(error) => log_failed = Some(error),
+                    Ok(()) if log.rd_zero => {
+                        // 归零待裁决：本轮不排空（避免读到陈旧区），裁决后
+                        // 下一轮日志节拍再取
+                    }
+                    Ok(()) => {
+                        log_frames = log.drain(backend);
                         if let Some(error) = log.read_error.take() {
                             self.log_error = Some(error);
                             self.next_log_poll = Instant::now() + Duration::from_secs(1);
                         }
                     }
-                    Err(error) => {
-                        if log.restart {
-                            // 目标重启同样清零了日志游标：软重试永远追不回，
-                            // 必须整体重建（scope 通道此时多半也已报重启）。
-                            return Err(error);
+                }
+            }
+            if let Some(error) = log_failed {
+                self.log_error = Some(error);
+                self.next_log_poll = Instant::now() + Duration::from_secs(1);
+            }
+            if let Some(log) = self.log.as_mut() {
+                if log.rd_zero {
+                    let verdict = match self.control.as_ref() {
+                        Some(ctrl) => {
+                            down_session_matches(ctrl, self.control_last_wr, backend)
                         }
-                        // Scope has already been acknowledged. Return its frames
-                        // even if the separate log channel fails afterwards.
-                        self.log_error = Some(error);
-                        self.next_log_poll = Instant::now() + Duration::from_secs(1);
+                        None => Ok(false),
+                    };
+                    match verdict {
+                        // 证据读取失败：按日志通道软失败处理——本轮已 ACK
+                        // 的示波帧必须交付，裁决推迟到下一轮日志节拍
+                        Err(error) => {
+                            self.log_error = Some(error);
+                            self.next_log_poll = Instant::now() + Duration::from_secs(1);
+                        }
+                        Ok(true) => {
+                            log.rd_off = 0;
+                            log.rd_zero = false;
+                        }
+                        Ok(false) => {
+                            // 重启确认：示波数据已确认，不能丢——置位
+                            // poller 级标志，引擎交付完本轮再重建
+                            self.restart = true;
+                            log.rd_zero = false;
+                        }
                     }
+                } else {
+                    frames.append(&mut log_frames);
                 }
             }
         }
