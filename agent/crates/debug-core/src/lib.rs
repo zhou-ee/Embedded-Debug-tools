@@ -210,3 +210,42 @@ impl BackendError {
         matches!(self, BackendError::ConnectionLost(_) | BackendError::NotConnected)
     }
 }
+
+/// 永不阻塞的进程级 stderr 日志：stderr 是插件侧的管道，消费方停摆时
+/// 同步写会永久阻塞调用线程（会话读循环、引擎线程都因此被楔死过）——
+/// 有界队列 + 后台排水线程，写满即丢弃，绝不反压调用方。
+pub fn log_line(message: impl AsRef<str>) {
+    static CHANNEL: std::sync::OnceLock<std::sync::mpsc::SyncSender<String>> = std::sync::OnceLock::new();
+    let sender = CHANNEL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(256);
+        std::thread::Builder::new()
+            .name("syslog-drain".into())
+            .spawn(move || {
+                for line in rx {
+                    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+                }
+            })
+            .ok();
+        tx
+    });
+    let mut line = message.as_ref().to_string();
+    line.push('\n');
+    let _ = sender.try_send(line);
+}
+
+#[cfg(test)]
+mod log_line_tests {
+    /// 回归：stderr 管道塞满时 log_line 必须丢弃而不是阻塞调用线程——
+    /// 曾因此楔死会话读循环与引擎线程（调试界面"概率卡死"的根因）。
+    #[test]
+    fn log_line_never_blocks_or_panics() {
+        let t0 = std::time::Instant::now();
+        for i in 0..50_000 {
+            super::log_line(format!("spam {i} 楔死回归测试"));
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "log_line must drop on full queue instead of blocking"
+        );
+    }
+}

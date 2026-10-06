@@ -220,10 +220,10 @@ impl CmsisDapPipeline {
         pipeline.csw = (orig_csw & !0x37) | 0x12;
         pipeline.orig_csw = orig_csw;
         pipeline.write_dp_select(s0)?;
-        eprintln!(
+        crate::log_line(format!(
             "[pipeline] attach: s0={s0:#010x} orig_csw={orig_csw:#010x} csw={:#010x} count={} size={}",
             pipeline.csw, pipeline.packet_count, pipeline.packet_size
-        );
+        ));
         Ok(pipeline)
     }
 
@@ -732,13 +732,13 @@ impl CmsisDapPipeline {
             Err(_) => {
                 // 发送线程 panic：端点随线程栈释放，总线状态不确定
                 self.release_endpoints();
-                eprintln!("[pipeline] 发送线程 panic（端点已释放，流水线将禁用）");
+                crate::log_line("[pipeline] 发送线程 panic（端点已释放，流水线将禁用）");
                 return;
             }
         };
         self.out_ep = Some(out_ep);
         if let Err(msg) = sender_result {
-            eprintln!("[pipeline] 发送异常收尾: {msg}");
+            crate::log_line(format!("[pipeline] 发送异常收尾: {msg}"));
         }
         // 排空 IN 池（挂起未消费的缓冲 cancel），恢复 CSW，释放
         if self.in_ep.is_some() {

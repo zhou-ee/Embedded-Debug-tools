@@ -176,10 +176,10 @@ impl Session {
             } else {
                 // 超时不丢弃句柄：挂入僵尸表，engine_connect 拉起新引擎前再等一程，
                 // 仍不退出则拒绝新连接（探针还在旧引擎手里，新引擎开 probe 必失败）
-                eprintln!(
+                debug_core::log_line(format!(
                     "[agent] 引擎收尾等待超时（{:?}），转入僵尸表继续等待（可能遗留 DWT/断点配置）",
                     ENGINE_SHUTDOWN_TIMEOUT
-                );
+                ));
                 self.zombie_pumps.lock().push(handle);
             }
         }
@@ -194,7 +194,7 @@ impl Session {
             Ok(0) => return false,
             Ok(_) => {}
             Err(e) => {
-                eprintln!("[agent] 握手读取失败: {e}");
+                debug_core::log_line(format!("[agent] 握手读取失败: {e}"));
                 return false;
             }
         }
@@ -209,7 +209,7 @@ impl Session {
                 .map(|t| t == self.token)
         }) == Some(true);
         if !hello_ok {
-            eprintln!("[agent] 握手失败（缺少 hello 或 token 不匹配），断开连接");
+            debug_core::log_line("[agent] 握手失败（缺少 hello 或 token 不匹配），断开连接");
             // 回显请求 id，让调用方能把错误关联回 hello
             let id = parsed.as_ref().map(|r| r.id).unwrap_or(0);
             let _ = self.writer.send(response_err(
@@ -230,14 +230,10 @@ impl Session {
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!("[agent] 读取失败（{e}），断开连接");
+                    debug_core::log_line(format!("[agent] 读取失败（{e}），断开连接"));
                     break;
                 }
             }
-            eprintln!(
-                "[agent] recv: {}",
-                line.trim().chars().take(80).collect::<String>()
-            );
             let line = line.trim().to_string();
             if line.is_empty() {
                 continue;
@@ -815,7 +811,7 @@ pub fn serve_one(listener: &TcpListener, token: String) {
         let (stream, _peer) = match listener.accept() {
             Ok(pair) => pair,
             Err(e) => {
-                eprintln!("[agent] accept 失败（{e}），重试中…");
+                debug_core::log_line(format!("[agent] accept 失败（{e}），重试中…"));
                 if std::time::Instant::now() >= io_retry_deadline {
                     return;
                 }
@@ -827,7 +823,7 @@ pub fn serve_one(listener: &TcpListener, token: String) {
         let reader = BufReader::new(match stream.try_clone() {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("[agent] try_clone 失败: {e}");
+                debug_core::log_line(format!("[agent] try_clone 失败: {e}"));
                 continue;
             }
         });
@@ -848,10 +844,10 @@ pub fn serve_one(listener: &TcpListener, token: String) {
             })
             .expect("spawn writer");
 
-        eprintln!("[agent] 客户端已接入");
+        debug_core::log_line("[agent] 客户端已接入");
         let handshake_ok = session.run(reader);
         if handshake_ok {
-            eprintln!("[agent] 客户端断开，关闭引擎");
+            debug_core::log_line("[agent] 客户端断开，关闭引擎");
             session.shutdown_engine();
         }
         // 关键：给 writer 一个有界冲刷窗口。若不等待，进程退出会杀掉 writer 线程，
@@ -866,6 +862,6 @@ pub fn serve_one(listener: &TcpListener, token: String) {
         if handshake_ok {
             return;
         }
-        eprintln!("[agent] 握手失败的连接已断开，继续等待真实客户端");
+        debug_core::log_line("[agent] 握手失败的连接已断开，继续等待真实客户端");
     }
 }

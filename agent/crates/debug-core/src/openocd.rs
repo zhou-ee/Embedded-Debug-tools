@@ -180,7 +180,7 @@ impl OpenOcdBackend {
         self.tcl_send(cmd)?;
         let response = self.tcl_recv().map_err(|e| BackendError::ConnectionLost(format!("{e}; command={}", cmd.chars().take(160).collect::<String>())));
         if started.elapsed() >= Duration::from_millis(250) {
-            eprintln!("[openocd] slow Tcl {} ms: {}", started.elapsed().as_millis(), cmd.chars().take(160).collect::<String>());
+            crate::log_line(format!("[openocd] slow Tcl {} ms: {}", started.elapsed().as_millis(), cmd.chars().take(160).collect::<String>()));
         }
         response
     }
@@ -380,10 +380,10 @@ impl DebugBackend for OpenOcdBackend {
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
-                    Err(e) => { eprintln!("[openocd] 查询清理状态失败: {e}"); retain = true; break; }
+                    Err(e) => { crate::log_line(format!("[openocd] 查询清理状态失败: {e}")); retain = true; break; }
                     Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
                     _ => {
-                        eprintln!("[openocd] 正常关闭仍在等待（pid={}，guardian={}）；保留守护清理，禁止强杀 USB owner", child.id(), self.guarded_child);
+                        crate::log_line(format!("[openocd] 正常关闭仍在等待（pid={}，guardian={}）；保留守护清理，禁止强杀 USB owner", child.id(), self.guarded_child));
                         retain = true;
                         break;
                     }
@@ -417,7 +417,7 @@ impl DebugBackend for OpenOcdBackend {
             };
             if !original {
                 check_inband_error(&self.tcl("cmsis-dap quirk enable")?)?;
-                eprintln!("[openocd] RTT: CMSIS-DAP quirk enabled (one pending SWD packet)");
+                crate::log_line("[openocd] RTT: CMSIS-DAP quirk enabled (one pending SWD packet)");
             }
             self.rtt_quirk_original = Some(original);
             self.rtt_quirk_checked = true;
@@ -426,7 +426,7 @@ impl DebugBackend for OpenOcdBackend {
             if let Some(original) = self.rtt_quirk_original.take() {
                 if !original && self.stream.is_some() {
                     check_inband_error(&self.tcl("cmsis-dap quirk disable")?)?;
-                    eprintln!("[openocd] RTT stopped: restored CMSIS-DAP quirk disabled");
+                    crate::log_line("[openocd] RTT stopped: restored CMSIS-DAP quirk disabled");
                 }
             }
         }
@@ -775,7 +775,7 @@ impl DebugBackend for OpenOcdBackend {
             let now = Instant::now();
             if self.last_degrade_log.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1)) {
                 self.last_degrade_log = Some(now);
-                eprintln!("[openocd] scope 突发降级：{degraded}/{total_blocks} 块读取失败（该块目标本帧缺值，其它块不受影响）");
+                crate::log_line(format!("[openocd] scope 突发降级：{degraded}/{total_blocks} 块读取失败（该块目标本帧缺值，其它块不受影响）"));
             }
         }
         Ok((out, watch_out))

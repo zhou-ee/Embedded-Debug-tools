@@ -354,10 +354,10 @@ impl DebugBackend for ProbeRsBackend {
             Err(e) => {
                 self.pipeline_fail_streak += 1;
                 if self.pipeline_fail_streak >= 2 {
-                    eprintln!("[pipeline] 连续失败已禁用，回退同步路径: {e}");
+                    crate::log_line(format!("[pipeline] 连续失败已禁用，回退同步路径: {e}"));
                     self.pipeline = None;
                 } else {
-                    eprintln!("[pipeline] 启动失败: {e}");
+                    crate::log_line(format!("[pipeline] 启动失败: {e}"));
                 }
                 Err(e)
             }
@@ -675,7 +675,7 @@ impl ProbeRsBackend {
             let serial = self.probe_serial.clone().unwrap_or_default();
             let pipeline = CmsisDapPipeline::attach(&serial)
                 .map_err(|e| BackendError::Transfer(format!("流水线初始化失败: {e}")))?;
-            eprintln!("[pipeline] 就绪：depth={}", pipeline.depth());
+            crate::log_line(format!("[pipeline] 就绪：depth={}", pipeline.depth()));
             self.pipeline = Some(pipeline);
         }
         Ok(())

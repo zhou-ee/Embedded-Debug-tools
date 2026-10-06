@@ -26,7 +26,7 @@ fn main() {
         let mut args = std::env::args_os().skip(1);
         if args.next().as_deref() == Some(std::ffi::OsStr::new("--openocd-guardian")) {
             let code = debug_core::openocd_guardian::run(args).unwrap_or_else(|e| {
-                eprintln!("[openocd-guardian] {e}"); 2
+                debug_core::log_line(format!("[openocd-guardian] {e}")); 2
             });
             std::process::exit(code);
         }
@@ -53,7 +53,7 @@ fn main() {
                 return;
             }
             other => {
-                eprintln!("[agent] 未知参数 {other}（支持 --host/--port/--version）");
+                debug_core::log_line(format!("[agent] 未知参数 {other}（支持 --host/--port/--version）"));
             }
         }
     }
@@ -65,14 +65,14 @@ fn main() {
         || host == "127.0.0.1"
         || host.starts_with("127.");
     if !loopback {
-        eprintln!("[agent] 拒绝绑定非回环地址 {host}（agent 无鉴权加密，仅允许 127.0.0.1/localhost/::1）");
+        debug_core::log_line(format!("[agent] 拒绝绑定非回环地址 {host}（agent 无鉴权加密，仅允许 127.0.0.1/localhost/::1）"));
         std::process::exit(2);
     }
 
     let listener = match TcpListener::bind((host.as_str(), port)) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[agent] 绑定 {host}:{port} 失败: {e}");
+            debug_core::log_line(format!("[agent] 绑定 {host}:{port} 失败: {e}"));
             std::process::exit(2);
         }
     };
@@ -89,8 +89,8 @@ fn main() {
     );
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
-    eprintln!("[agent] 监听 {bound}，等待插件接入…");
+    debug_core::log_line(format!("[agent] 监听 {bound}，等待插件接入…"));
 
     session::serve_one(&listener, token);
-    eprintln!("[agent] 退出");
+    debug_core::log_line("[agent] 退出");
 }

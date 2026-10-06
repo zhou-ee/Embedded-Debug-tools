@@ -77,10 +77,17 @@ class AgentClient(
         agentPort = ready.port
         onLog("agent 已启动 port=${ready.port} pid=${proc.pid()} proto=${ready.proto}")
 
-        // agent 的 stderr 直接转发到 IDE 日志（debug 用）
+        // agent 的 stderr 直接转发到 IDE 日志（debug 用）。泵线程绝不能死：
+        // 它停摆会让 agent 的 stderr 管道塞满，agent 的会话线程同步写日志
+        // 时被永久阻塞（解码异常用 REPLACE 兜底，循环体异常不向上传播）
         Thread({
-            val err = BufferedReader(InputStreamReader(proc.errorStream, StandardCharsets.UTF_8))
-            err.forEachLine { line -> onLog("[agent] $line") }
+            runCatching {
+                val decoder = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+                val err = BufferedReader(InputStreamReader(proc.errorStream, decoder))
+                err.forEachLine { line -> onLog("[agent] $line") }
+            }
         }, "agent-stderr-pump").apply { isDaemon = true }.start()
 
         // 连接
