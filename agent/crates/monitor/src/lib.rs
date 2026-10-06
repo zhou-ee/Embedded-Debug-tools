@@ -2163,11 +2163,8 @@ impl Engine {
                             .is_some_and(|p| p.control.is_some())
                     {
                         if config.generation != Some(self.rtt_request_generation) {
-                            // 目标自行重启（generation=0）或配置不匹配：
-                            // 递增 generation 使旧 ACK 失效 + 清旧配置 + 强制重发
-                            self.rtt_request_generation =
-                                self.rtt_request_generation.wrapping_add(1).max(1);
-                            self.rtt_config = None;
+                            // 目标重启或配置不匹配 → 需重发（不递增 generation——
+                            // 递增只用于显式 Reset 使旧 ACK 失效）
                             self.rtt_selection_dirty = true;
                             continue;
                         }
