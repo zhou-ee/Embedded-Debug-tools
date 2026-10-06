@@ -2033,14 +2033,13 @@ impl Engine {
             edt_source::selection_frame(self.rtt_request_generation.wrapping_add(1), 1000, &[]);
         if let (Some(p), Some(b)) = (&mut self.rtt_poller, &mut self.backend) {
             match p.send_selection(b.as_mut(), &frame) {
-                Ok(true) => {}
+                Ok(true) => { self.edt_stop_pending = false; }
                 Ok(false) | Err(_) => {
                     self.edt_stop_pending = true;
                     self.emit(Event::Log {
                         message: "EDT Scope Stream：停止命令写入失败，将在引擎循环中重试".into(),
                     });
                 }
-                Ok(true) => { self.edt_stop_pending = false; }
             }
         }
     }
