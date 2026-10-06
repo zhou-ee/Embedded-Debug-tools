@@ -915,6 +915,7 @@ impl Engine {
                 self.step_out();
             }
             Command::Reset => {
+                self.rtt_selection_dirty = true;
                 self.held_break_addr = None;
                 self.clear_temp_bps();
                 // 标准调试器复位流程：reset halt → 已知停住状态下重下断点
@@ -2023,7 +2024,15 @@ impl Engine {
         let frame =
             edt_source::selection_frame(self.rtt_request_generation.wrapping_add(1), 1000, &[]);
         if let (Some(p), Some(b)) = (&mut self.rtt_poller, &mut self.backend) {
-            let _ = p.send_selection(b.as_mut(), &frame);
+            match p.send_selection(b.as_mut(), &frame) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    // 下行写入失败：不清 poller，下轮 service_edt_control 重试
+                    self.emit(Event::Log {
+                        message: "EDT Scope Stream：停止命令写入失败，将重试".into(),
+                    });
+                }
+            }
         }
     }
 
@@ -2057,6 +2066,7 @@ impl Engine {
         }
     }
 
+    #[allow(clippy::unnecessary_filter_map)]
     fn rebuild_edt_channel_map(&mut self) {
         self.rtt_target_channels = self
             .scope_targets
@@ -2087,9 +2097,8 @@ impl Engine {
                     .scope_targets
                     .iter()
                     .zip(&self.rtt_target_channels)
-                    .filter_map(|(target, channel)| {
-                        channel.is_none().then(|| format!("0x{:08x}", target.addr))
-                    })
+                    .filter(|(_, channel)| channel.is_none())
+                    .map(|(target, _)| format!("0x{:08x}", target.addr))
                     .collect::<Vec<_>>();
                 missing
                 };                (!missing.is_empty()).then(|| format!("EDT Scope Stream：以下变量尚未匹配目标配置：{}；动态示波支持最多 8 个变量，单个大小为 1/2/4/8 字节。", missing.join(", ")))
@@ -2141,6 +2150,8 @@ impl Engine {
                             .is_some_and(|p| p.control.is_some())
                     {
                         if config.generation != Some(self.rtt_request_generation) {
+                            // 目标重启（generation=0）或配置不匹配 → 需重发
+                            self.rtt_selection_dirty = true;
                             continue;
                         }
                         let selected: Vec<_> = config
