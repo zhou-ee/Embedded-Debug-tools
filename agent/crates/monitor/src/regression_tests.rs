@@ -128,7 +128,11 @@ fn engine(shared: bool) -> (Engine, Arc<Mutex<RecordedState>>, Receiver<Event>) 
     let (_, cmd_rx) = unbounded();
     let (event_tx, event_rx) = unbounded();
     let state = Arc::new(Mutex::new(RecordedState::default()));
-    let mut engine = Engine::new(cmd_rx, event_tx);
+    let mut engine = Engine::new(
+        cmd_rx,
+        event_tx,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
     engine.backend = Some(Box::new(RecordingBackend {
         shared,
         state: state.clone(),
@@ -359,7 +363,11 @@ fn fail_backoff_escalates_and_caps_at_50ms() {
 fn drain_commands_budget_caps_per_round_and_reports_pending() {
     let (cmd_tx, cmd_rx) = unbounded();
     let (event_tx, _events) = unbounded();
-    let mut eng = Engine::new(cmd_rx, event_tx);
+    let mut eng = Engine::new(
+        cmd_rx,
+        event_tx,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
     for _ in 0..40 {
         cmd_tx.send(Command::SetSymbolRefs(Vec::new())).unwrap();
     }
@@ -1546,7 +1554,7 @@ fn edt_target_drops_counter_flows_to_scope_perf() {
     // 供用户区分"缓冲溢出丢帧"与"任务速率低于配置速率"
     let (mut e, state, _) = engine(true);
     e.scope_source_kind = 1;
-    e.handle_command(Command::SetEdtTargetDropsAddr(0x20003000));
+    e.handle_command(Command::SetEdtTargetDropsAddr(Some(0x20003000)));
     put_bytes(&mut state.lock().unwrap(), 0x20003000, &[0x40, 0xe2, 0x01, 0x00]); // 123456
     e.next_edt_drops_poll = Instant::now() - Duration::from_millis(10);
     e.poll_edt_target_drops();

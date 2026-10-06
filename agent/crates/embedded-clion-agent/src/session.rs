@@ -37,7 +37,18 @@ const ZOMBIE_REAP_TIMEOUT: Duration = Duration::from_secs(3);
 /// dispatch 返回前同步——线程与调用方存在竞争，容忍一次延迟生效）
 static EDT_DROPS_ADDR_STAGING: parking_lot::Mutex<Option<u32>> = parking_lot::Mutex::new(None);
 
+/// 僵尸泵条目：JoinHandle + 是否拥有探针 + 弃养标志（弃养后收尾仅断连）
+pub struct ZombiePump {
+    pub join: std::thread::JoinHandle<()>,
+    pub owns_probe: bool,
+    pub abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 pub struct SharedState {
+    /// 引擎世代：engine_connect 递增；旧世代泵线程不得更新状态
+    /// （attach-only 共存模式下被分离的楔死引擎会延迟退出，
+    ///  其事件曾把新会话从 running 改写成 halted）
+    pub generation: std::sync::atomic::AtomicU64,
     /// 最近已知目标状态
     pub target_state: Mutex<TargetState>,
     pub elf_cache: ElfCache,
@@ -62,10 +73,12 @@ pub struct Session {
     scope_source: Mutex<u8>,
     /// 目标侧 edt_scope_dropped_frames 地址（ELF 提供符号时解析；跨引擎重启持久）
     edt_target_drops_addr: Mutex<Option<u32>>,
-    /// 收尾超时未能退出的旧泵线程句柄：engine_connect 拉起新引擎前再等，
-    /// 此前超时即 detach 后照常 spawn，新旧引擎并存抢占同一 USB probe，
-    /// 且旧引擎"清 DWT/断点并 resume"的收尾被整段丢弃
-    zombie_pumps: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// 收尾超时未能退出的旧泵线程：句柄 + 是否拥有探针 + 弃养标志。
+    /// attach-only 共存模式下分离弃养（旧引擎不拥有探针，收尾降级为
+    /// 仅断连）；owned 模式保持拒绝，避免新旧引擎抢占同一 USB probe
+    zombie_pumps: Mutex<Vec<ZombiePump>>,
+    /// 当前泵的 (是否拥有探针, 弃养标志)——shutdown_engine 超时转入僵尸表用
+    pump_meta: Mutex<Option<(bool, std::sync::Arc<std::sync::atomic::AtomicBool>)>>,
 }
 
 impl Session {
@@ -73,6 +86,7 @@ impl Session {
         Self {
             writer,
             shared: Arc::new(SharedState {
+                generation: std::sync::atomic::AtomicU64::new(0),
                 target_state: Mutex::new(TargetState::Disconnected),
                 elf_cache: ElfCache::default(),
             }),
@@ -87,6 +101,7 @@ impl Session {
             scope_source: Mutex::new(0),
             edt_target_drops_addr: Mutex::new(None),
             zombie_pumps: Mutex::new(Vec::new()),
+            pump_meta: Mutex::new(None),
         }
     }
 
@@ -94,15 +109,22 @@ impl Session {
     /// Err = 旧引擎尚未退出（被慢操作阻塞）——此时新引擎必然抢不到 probe，
     /// 明确报错由插件侧监督重连稍后重试，绝不带病双开。
     fn engine_connect(&self, params: ConnectParams) -> Result<(), String> {
-        // elf_load 线程解析的地址经 staging 同步进会话字段（供本次与重启重发）
-        if let Some(addr) = *EDT_DROPS_ADDR_STAGING.lock() {
-            *self.edt_target_drops_addr.lock() = Some(addr);
-        }
+        // elf_load 线程解析的地址经 staging 同步进会话字段；新 ELF 未提供
+        // 符号时同步 None——撤销旧地址（旧地址可能是新固件里的普通变量）
+        *self.edt_target_drops_addr.lock() = *EDT_DROPS_ADDR_STAGING.lock();
         // 先等旧引擎完全收尾（shutdown_engine 内 join 泵线程），避免新旧引擎
         // 短暂并存抢占同一 USB probe
         self.shutdown_engine();
-        self.reap_zombie_pumps(params.attach_only)?;
+        let owns_probe = params.kind == BackendKind::ProbeRs
+            || (params.kind == BackendKind::Openocd && !params.attach_only);
+        self.reap_zombie_pumps(!owns_probe)?;
+        let gen = self
+            .shared
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         let handle = monitor::spawn_engine();
+        let abandoned_flag = handle.abandoned.clone();
         let cmd_tx = handle.cmd_tx.clone();
         *self.cmd_slot.lock() = Some(cmd_tx.clone());
         let writer = self.writer.clone();
@@ -110,10 +132,11 @@ impl Session {
         let pump = std::thread::Builder::new()
             .name("agent-event-pump".into())
             .spawn(move || {
-                pump_loop(handle, &writer, &shared);
+                pump_loop(handle, &writer, &shared, gen);
             })
             .expect("spawn event pump");
         *self.pump_join.lock() = Some(pump);
+        *self.pump_meta.lock() = Some((owns_probe, abandoned_flag));
         if let Some(freq) = *self.watch_freq.lock() {
             let _ = cmd_tx.send(Command::SetWatchFreq(freq));
         }
@@ -138,9 +161,10 @@ impl Session {
                 baud: 921600,
             });
         }
-        if let Some(addr) = *self.edt_target_drops_addr.lock() {
-            let _ = cmd_tx.send(Command::SetEdtTargetDropsAddr(addr));
-        }
+        // Some=下发地址；None=新 ELF 未提供符号，撤销旧地址
+        let _ = cmd_tx.send(Command::SetEdtTargetDropsAddr(
+            *self.edt_target_drops_addr.lock(),
+        ));
         let _ = cmd_tx.send(Command::Connect(params));
         Ok(())
     }
@@ -153,19 +177,24 @@ impl Session {
         let mut zombies = self.zombie_pumps.lock();
         // 已退出的就地 join 收割（引擎 panic 已被 catch_unwind，join 不会炸）
         let (finished, running): (Vec<_>, Vec<_>) =
-            zombies.drain(..).partition(|h| h.is_finished());
-        for h in finished {
-            let _ = h.join();
+            zombies.drain(..).partition(|z| z.join.is_finished());
+        for z in finished {
+            let _ = z.join.join();
         }
         *zombies = running;
-        if allow_overlap {
+        // 共存前提：没有任何僵尸拥有探针——只看新连接的 attach_only 无法
+        // 证明旧引擎不拥有探针
+        if allow_overlap && !zombies.iter().any(|z| z.owns_probe) {
             if !zombies.is_empty() {
                 debug_core::log_line(format!(
-                    "[agent] attach-only 模式：{} 个旧引擎尚未退出（不拥有探针），分离后继续新会话",
+                    "[agent] attach-only 模式：{} 个旧引擎尚未退出（均不拥有探针），弃养后继续新会话",
                     zombies.len()
                 ));
-                // 分离：不再 join（JoinHandle 被丢弃），旧引擎在 writer 断开或
-                // 自身慢操作结束后自然退出；进程退出时随进程终止
+                for z in zombies.iter() {
+                    // 弃养：旧引擎收尾降级为仅断连（不发 RTT 停止、不清
+                    // DWT/断点、不 resume），避免干扰接管的新会话
+                    z.abandoned.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 zombies.clear();
             }
             return Ok(());
@@ -174,9 +203,9 @@ impl Session {
         while !zombies.is_empty() {
             // JoinHandle::join 按值消费，用 partition 而非 retain
             let (finished, running): (Vec<_>, Vec<_>) =
-                zombies.drain(..).partition(|h| h.is_finished());
-            for h in finished {
-                let _ = h.join();
+                zombies.drain(..).partition(|z| z.join.is_finished());
+            for z in finished {
+                let _ = z.join.join();
             }
             *zombies = running;
             if zombies.is_empty() {
@@ -215,7 +244,15 @@ impl Session {
                     "[agent] 引擎收尾等待超时（{:?}），转入僵尸表继续等待（可能遗留 DWT/断点配置）",
                     ENGINE_SHUTDOWN_TIMEOUT
                 ));
-                self.zombie_pumps.lock().push(handle);
+                let meta = self.pump_meta.lock().take();
+                self.zombie_pumps.lock().push(match meta {
+                    Some((owns, flag)) => ZombiePump { join: handle, owns_probe: owns, abandoned: flag },
+                    None => ZombiePump {
+                        join: handle,
+                        owns_probe: false,
+                        abandoned: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    },
+                });
             }
         }
     }
@@ -667,14 +704,16 @@ impl Session {
                     Ok(index) => {
                         // 目标侧丢弃计数地址：固件提供符号时下发引擎，每秒
                         // 读取供 perf 面板判别缺样来源（缓冲溢出 vs 任务饥饿）
-                        if let Some(node) = index.resolve_member_chain("edt_scope_dropped_frames") {
-                            if node.address >= 0x1000 && node.address <= 0xFFFF_FFFF {
-                                let addr = node.address as u32;
-                                *EDT_DROPS_ADDR_STAGING.lock() = Some(addr);
-                                if let Some(tx) = &cmd_tx {
-                                    let _ = tx.send(Command::SetEdtTargetDropsAddr(addr));
-                                }
-                            }
+                        let drops_addr = index
+                            .resolve_member_chain("edt_scope_dropped_frames")
+                            .map(|node| node.address)
+                            .filter(|a| *a >= 0x1000 && *a <= 0xFFFF_FFFF)
+                            .map(|a| a as u32);
+                        // 新 ELF 提供符号 → 下发地址；未提供 → 下发 None 撤销
+                        // （旧地址在新固件里可能是普通变量，误读会误判缓冲溢出）
+                        *EDT_DROPS_ADDR_STAGING.lock() = drops_addr;
+                        if let Some(tx) = &cmd_tx {
+                            let _ = tx.send(Command::SetEdtTargetDropsAddr(drops_addr));
                         }
                         response_ok(
                             id,
@@ -700,22 +739,41 @@ impl Session {
 
 /// 事件泵：消费引擎事件 → 更新状态缓存 → 转发到 writer。
 /// 引擎线程退出（Shutdown/命令通道关闭）后自然结束；MonitorHandle 在此 Drop。
-fn pump_loop(handle: MonitorHandle, writer: &Sender<String>, shared: &Arc<SharedState>) {
+fn pump_loop(
+    handle: MonitorHandle,
+    writer: &Sender<String>,
+    shared: &Arc<SharedState>,
+    generation: u64,
+) {
     let event_rx: &Receiver<Event> = &handle.event_rx;
     loop {
         match event_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(ev) => {
+                // 世代守卫：被分离的旧世代泵不得更新共享状态（其迟到的
+                // halted 事件曾把新会话从 running 改写掉）
+                let is_current = shared
+                    .generation
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == generation;
                 match &ev {
                     Event::Connected { .. } => {
-                        *shared.target_state.lock() = TargetState::Running;
+                        if is_current {
+                            *shared.target_state.lock() = TargetState::Running;
+                        }
                     }
                     Event::State { state } => {
-                        *shared.target_state.lock() = *state;
+                        if is_current {
+                            *shared.target_state.lock() = *state;
+                        }
                     }
-                    Event::Disconnected { .. } => {
+                    Event::Disconnected { .. } if is_current => {
                         *shared.target_state.lock() = TargetState::Disconnected;
                     }
                     _ => {}
+                }
+                if !is_current {
+                    // 旧世代：事件不转发（writer 也已更替），仅消费防积压
+                    continue;
                 }
                 let line = event("engine", serde_json::to_value(&ev).unwrap_or(Value::Null));
                 if writer.send(line).is_err() {

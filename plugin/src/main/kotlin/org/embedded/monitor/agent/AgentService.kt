@@ -706,8 +706,16 @@ class AgentService(private val project: Project) : Disposable {
                     val scopeWanted = desiredRunning.get() && currentEffectiveBackend.isNotBlank()
                     val paused = isHaltedByDebug || isScopePaused ||
                         org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
+                    // 全部示波变量被移除后本就没有样本流，不得视为楔死
+                    val hasScopeTargets = synchronized(scopeVariables) {
+                        scopeVariables.any { it.resolved }
+                    }
+                    // 调试重启窗口（openOcdExitPendingSince 非零）：烧录+复位
+                    // 期间本就无数据流，不得视为楔死
+                    val inRestartWindow = openOcdExitPendingSince != 0L
                     val idleMs = System.currentTimeMillis() - lastScopeDataAt
-                    if (scopeWanted && lastScopeDataAt > 0 && idleMs > 10_000 && !paused &&
+                    if (scopeWanted && hasScopeTargets && lastScopeDataAt > 0 &&
+                        idleMs > 10_000 && !paused && !inRestartWindow &&
                         lastScopeSeqNext >= 0) {
                         wedgeReconnects++
                         logLine("引擎 $idleMs ms 未产出任何示波样本且无断连事件——判定楔死，强制重建（第 $wedgeReconnects 次）")
@@ -1166,6 +1174,10 @@ class AgentService(private val project: Project) : Disposable {
      * 2) 外部/命令行 resume 恢复运行未触发 sessionResumed 事件的状态脱节；
      * 3) 调试会话结束时残留断点暂停态的问题。
      */
+    /** OpenOCD 调试退出判定的起始时刻：调试重启（烧录+复位）窗口内
+     *  isDebuggingActive 短暂变 false，须持续 ≥10s 才允许清空连接意图 */
+    @Volatile private var openOcdExitPendingSince: Long = 0L
+
     fun syncDebugAndEngineState() {
         val isDebugging = org.embedded.monitor.cmake.OpenOcdConfigReader.isDebuggingActive(project)
         val isDebuggerPaused = org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
@@ -1238,12 +1250,22 @@ class AgentService(private val project: Project) : Disposable {
             }
             if (currentEffectiveBackend == "openocd" && (currentEffectiveAttachOnly || isAttachedToDebugSession) &&
                 (engineState == "running" || engineState == "halted" || engineState == "connecting")) {
-                cancelConnectWatchdog()
-                desiredRunning.set(false)
-                hasConnectedOnce.set(false)
-                isAttachedToDebugSession = false
-                engineState = "disconnected"
-                lastEngineError = null
+                // 调试重启（烧录+复位）窗口内旧会话已停、新会话未注册，
+                // isDebuggingActive 短暂变 false——单拍命中即清空连接意图
+                // 会误杀自动恢复，须持续 ≥10s 才判定真退出
+                val now = System.currentTimeMillis()
+                if (openOcdExitPendingSince == 0L) openOcdExitPendingSince = now
+                if (now - openOcdExitPendingSince >= 10_000) {
+                    cancelConnectWatchdog()
+                    desiredRunning.set(false)
+                    hasConnectedOnce.set(false)
+                    isAttachedToDebugSession = false
+                    engineState = "disconnected"
+                    lastEngineError = null
+                    openOcdExitPendingSince = 0
+                }
+            } else {
+                openOcdExitPendingSince = 0
             }
         }
     }
@@ -1674,8 +1696,12 @@ class AgentService(private val project: Project) : Disposable {
                 lastScopeDataAt = System.currentTimeMillis()
                 // 数据源必须显式重发：新 Agent 会话的引擎默认 SWD（kind=0），
                 // 用户持久化的 RTT/UART 选择若不下发，冷启动会以 SWD 源采样
-                //（慢+大量空档），直到手动切换数据源才恢复
-                setScopeSource(settings.scopeSource)
+                //（慢+大量空档），直到手动切换数据源才恢复。
+                // 必须池化执行：本回调跑在事件接收线程上，requestSync 的
+                // 响应也由同一线程读取——同步调用会自锁到 4s 超时
+                ApplicationManager.getApplication().executeOnPooledThread {
+                    runCatching { setScopeSource(settings.scopeSource) }
+                }
                 pushWatchTargets()
                 pushScopeTargets()
                 setScopeFreq(settings.scopeFreqHz)

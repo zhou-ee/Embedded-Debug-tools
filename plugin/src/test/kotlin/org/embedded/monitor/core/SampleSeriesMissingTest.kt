@@ -39,6 +39,26 @@ class SampleSeriesMissingTest {
     }
 
     @Test
+    fun `short gaps count proportionally at high rate`() {
+        val series = SampleSeries(chunkSize = 4)
+        series.appendSample(0L, bytes(1f), variable, 1_000_000L, 100)
+        // 1kHz：2ms 间隔缺 1 点，3ms 间隔缺 2 点（曾因 isLongGap 门控漏计为 0）
+        val m2 = series.appendSample(2_000_000L, bytes(2f), variable, 1_000_000L, 100)
+        assertEquals(1, m2)
+        val m3 = series.appendSample(5_000_000L, bytes(5f), variable, 1_000_000L, 100)
+        assertEquals(2, m3)
+    }
+
+    @Test
+    fun `nan at end of long gap counts the gap plus itself`() {
+        val series = SampleSeries(chunkSize = 4)
+        series.appendSample(0L, bytes(1f), variable, 1_000_000L, 100)
+        // 4ms 跳档 + 末端是 NaN：跳档 3 点 + NaN 本身 1 点 = 4
+        val missed = series.appendSample(4_000_000L, null, variable, 1_000_000L, 100)
+        assertEquals(4, missed)
+    }
+
+    @Test
     fun `engine nan marker counts as one missing period`() {
         val series = SampleSeries(chunkSize = 4)
         series.appendSample(0L, bytes(1f), variable, 1_000_000L, 100)

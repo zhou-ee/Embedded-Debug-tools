@@ -117,7 +117,7 @@ pub enum Command {
     /// 目标侧 edt_scope_dropped_frames 的地址（会话从 ELF 解析后下发）；
     /// 引擎每秒读一次 4 字节，供 perf 面板区分"缓冲溢出丢帧"与"任务速率
     /// 低于配置速率"——两者在主机侧都表现为缺样递增
-    SetEdtTargetDropsAddr(u32),
+    SetEdtTargetDropsAddr(Option<u32>),
     Shutdown,
 }
 
@@ -205,10 +205,19 @@ pub struct ScopeSample {
 pub struct MonitorHandle {
     pub cmd_tx: Sender<Command>,
     pub event_rx: Receiver<Event>,
+    /// 弃养标志（与会话/引擎共享）：attach-only 共存模式下被分离的旧引擎
+    /// 收尾时跳过所有触碰目标的清理（RTT 停止帧、quirk 恢复、DWT/断点
+    /// 清除、resume）——这些操作会干扰接管的新会话（曾复现：新配置之后
+    /// 发送 RTT 停止指令）。旧引擎不拥有探针，只释放自己的连接。
+    pub abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MonitorHandle {
+    pub fn abandon(&self) {
+        self.abandoned
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     pub fn shutdown(&mut self) {
         let _ = self.cmd_tx.send(Command::Shutdown);
         if let Some(handle) = self.join.take() {
@@ -224,18 +233,21 @@ impl Drop for MonitorHandle {
 }
 
 pub fn spawn_engine() -> MonitorHandle {
+    let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (cmd_tx, cmd_rx) = unbounded::<Command>();
     let (event_tx, event_rx) = unbounded::<Event>();
     let join = std::thread::Builder::new()
         .name("monitor-engine".into())
-        .spawn(move || {
+        .spawn({
+            let abandoned = abandoned.clone();
+            move || {
             // panic 隔离：引擎线程若因后端库 panic 而死，此前所有 send 静默失败、
             // 事件通道无任何告知，UI 表现为"连接还在但永远无响应"。捕获后至少
             // 发一条 Error 事件让用户看到，且 unwind 过程中 Engine 字段正常 drop
             // （probe-rs Session 析构会释放探针）。
             let panic_tx = event_tx.clone();
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let mut engine = Engine::new(cmd_rx, event_tx);
+                let mut engine = Engine::new(cmd_rx, event_tx, abandoned);
                 engine.run();
             }));
             if let Err(payload) = result {
@@ -250,11 +262,13 @@ pub fn spawn_engine() -> MonitorHandle {
                     message: format!("监视引擎线程异常退出（panic）: {msg}；请重新连接"),
                 });
             }
+            }
         })
         .expect("spawn monitor engine");
     MonitorHandle {
         cmd_tx,
         event_rx,
+        abandoned,
         join: Some(join),
     }
 }
@@ -395,14 +409,21 @@ struct Engine {
     last_error_text: String,
     last_error_at: Instant,
     shutdown: bool,
+    /// 弃养标志（与会话共享）：被分离的旧引擎收尾时跳过触碰目标的清理
+    abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Engine {
-    fn new(cmd_rx: Receiver<Command>, event_tx: Sender<Event>) -> Self {
+    fn new(
+        cmd_rx: Receiver<Command>,
+        event_tx: Sender<Event>,
+        abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let now = Instant::now();
         Self {
             cmd_rx,
             event_tx,
+            abandoned,
             backend: None,
             params: None,
             watch_targets: Vec::new(),
@@ -707,12 +728,22 @@ impl Engine {
 
     /// 显式断开、换连接和退出共用清理路径，只清理本会话拥有的资源。
     fn disconnect_backend(&mut self) {
+        // 弃养的旧引擎（attach-only 共存模式被分离）：跳过所有触碰目标的
+        // 清理（RTT 停止帧/quirk 恢复/观察点/断点/resume）——旧引擎不拥有
+        // 探针，这些操作会干扰接管的新会话（曾复现：新配置之后发 RTT 停止）
+        let abandoned = self.abandoned.load(std::sync::atomic::Ordering::SeqCst);
         // 最后一次经仍存活的后端投递停止帧；结果在清理后如实记录
-        let stop_outcome = self.send_edt_stop();
+        let stop_outcome = if abandoned {
+            Ok(())
+        } else {
+            self.send_edt_stop().map(|_| ())
+        };
         // 停流式采样（幂等；probe-rs detach 前必须释放共享端点）
-        if let Some(b) = self.backend.as_mut() {
-            b.scope_stream_stop();
-            let _ = b.configure_buffered_scope(false);
+        if !abandoned {
+            if let Some(b) = self.backend.as_mut() {
+                b.scope_stream_stop();
+                let _ = b.configure_buffered_scope(false);
+            }
         }
         self.stream_started = false;
         self.rtt_poller = None;
@@ -734,7 +765,9 @@ impl Engine {
             });
         }
         self.clear_edt_stop_state();
-        self.clear_owned_watchpoints();
+        if !abandoned {
+            self.clear_owned_watchpoints();
+        }
         let leftover_bps: Vec<u64> = self
             .applied_bps
             .iter()
@@ -742,11 +775,13 @@ impl Engine {
             .copied()
             .collect();
         if let Some(b) = self.backend.as_mut() {
-            for addr in &leftover_bps {
-                let _ = b.clear_breakpoint(*addr);
-            }
-            if !b.is_shared() && b.is_halted().unwrap_or(false) {
-                let _ = b.resume();
+            if !abandoned {
+                for addr in &leftover_bps {
+                    let _ = b.clear_breakpoint(*addr);
+                }
+                if !b.is_shared() && b.is_halted().unwrap_or(false) {
+                    let _ = b.resume();
+                }
             }
         }
         self.applied_bps.clear();
@@ -1028,7 +1063,7 @@ impl Engine {
                 self.send_regs_and_stack();
             }
             Command::SetEdtTargetDropsAddr(addr) => {
-                self.edt_target_drops_addr = Some(addr);
+                self.edt_target_drops_addr = addr;
                 self.next_edt_drops_poll = Instant::now();
             }
             Command::SetPollSuppression { enabled } => {
