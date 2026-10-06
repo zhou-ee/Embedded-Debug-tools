@@ -916,7 +916,13 @@ impl Engine {
                 self.apply_breakpoints();
             }
             Command::SetScopeSource { kind, port, baud } => {
-                self.stop_edt_target();
+                // RTT→UART 不停止目标：UART 源没有下行通道（无法重新下发
+                // 选择），其数据来自 send_frame 的 UART 镜像——目标保持
+                // 采样，镜像帧持续可用；RTT 环随后溢出由目标侧如实计数
+                let rtt_to_uart = self.scope_source_kind == 1 && kind == 2;
+                if !rtt_to_uart {
+                    self.stop_edt_target();
+                }
                 if let Some(b) = self.backend.as_mut() {
                     b.scope_stream_stop();
                     let _ = b.configure_buffered_scope(false);

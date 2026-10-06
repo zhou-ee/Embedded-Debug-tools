@@ -1,5 +1,11 @@
 # Changelog
 
+## [V1.2.71] — UART 数据源真机通路（固件镜像传输）
+
+- 固件（g4_tool_test）经 CubeMX 启用 USART1（PA9=TX / PA10=RX，异步 921600 8N1，APB2 170MHz 下波特率误差 0.006%），`edt/edt_uart.c/h` 提供 UART 镜像传输：`send_frame` 把与 RTT 相同的 EDT 帧（同 SEQ/payload/CRC）双路输出，主机侧任选 RTT 或 UART 消费。921600 波特容量 92KB/s，三通道 f32@1kHz（72KB/s）占用 78%，更多通道需降频。
+- 引擎：RTT→UART 切换**不停止目标**——UART 源没有下行通道（无法重新下发选择），目标保持采样使镜像帧持续可用；RTT 环随后溢出由目标侧丢弃计数如实反映。SWD 方向及其余切换保持原停止语义。
+- 参考副本同步至 `examples/edt-rtt/edt_uart.c/h`；CubeMX 无头生成（CLI）验证 USER CODE 区与 EDT 集成完整存活。UART 真机接线验收由用户进行。
+
 ## [V1.2.70] — 复审修复：事件自锁、僵尸引擎隔离与看门狗误报
 
 - [P1] Connected 回调的数据源重发改池化线程执行——此前在事件接收线程上同步 `requestSync`，而响应也由同一线程读取，自锁至 4s 超时（离线实测 1.4ms 已回包仍等满 4 秒），期间波形事件无法消费。

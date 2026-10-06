@@ -28,6 +28,10 @@ channel 1 `EDT_SCOPE` 为 8192 字节，channel 2 `EDT_LOG` 为 512 字节；cha
 
 `edt_rtt_init_status == 0` 表示额外缓冲配置成功。`edt_scope_dropped_frames` 和 `edt_log_dropped_frames` 分别记录写入失败的整帧；包含 CONFIG 写入失败。上位机的 `edtSamplesLost` 还会统计主循环错过的采样周期，两者含义不同。
 
+## UART 镜像输出（g4_tool_test 已启用）
+
+`edt_uart.c/h` 提供与 RTT 同帧同 SEQ 的 UART 镜像：`edt_uart_init(&huart1)` 绑定实例后，`send_frame` 双路输出（RTT + UART），主机侧任选其一消费。g4_tool_test 经 CubeMX 启用 USART1：PA9=TX、PA10=RX，921600 8N1；三通道 f32@1kHz 占用 921600 波特容量的 78%，更多通道需降频或提高波特率。注意 UART 源没有下行通道：动态模式的变量选择仍需经 RTT 会话下发（或改用 `edt_scope_bind_channel` 绑定模式），因此插件侧"RTT→UART"切换不清停目标。
+
 ## 地址校验与变量读取
 
 `edt_scope_address_valid` 的 weak 默认实现只放行 STM32G431 的主 SRAM（0x20000000..0x20008000，32KB）与内部 FLASH。换板或使用 CCM SRAM（G4 为 0x10000000 起）时必须按目标内存映射覆写该函数，否则变量会被固件以 CONTROL_ERROR 2（内存范围）拒绝。`edt_scope_read_target` 对对齐的 1/2/4 字节使用原子宽度读取防止撕裂；32 位机不存在无写方配合的原子 64 位读，8 字节变量当前可能读到撕裂值，依赖防撕裂的场合应覆写该函数（如屏蔽中断或双缓冲+序号）。修改本目录源码后建议运行 `python scripts/edt_arm_syntax_check.py` 用真实交叉工具链做语法检查——宿主 gcc 通过不代表目标工具链通过。
