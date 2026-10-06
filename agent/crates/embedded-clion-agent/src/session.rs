@@ -33,6 +33,10 @@ const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 /// 仍在插件的 connect 请求超时（12s）之内
 const ZOMBIE_REAP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// elf_load 线程解析出的目标丢弃计数地址（暂存；Session 字段在
+/// dispatch 返回前同步——线程与调用方存在竞争，容忍一次延迟生效）
+static EDT_DROPS_ADDR_STAGING: parking_lot::Mutex<Option<u32>> = parking_lot::Mutex::new(None);
+
 pub struct SharedState {
     /// 最近已知目标状态
     pub target_state: Mutex<TargetState>,
@@ -56,6 +60,8 @@ pub struct Session {
     watchpoints: Mutex<Vec<u64>>,
     /// 示波数据源（0=swd 1=rtt；跨引擎重启持久，engine_connect 重发）
     scope_source: Mutex<u8>,
+    /// 目标侧 edt_scope_dropped_frames 地址（ELF 提供符号时解析；跨引擎重启持久）
+    edt_target_drops_addr: Mutex<Option<u32>>,
     /// 收尾超时未能退出的旧泵线程句柄：engine_connect 拉起新引擎前再等，
     /// 此前超时即 detach 后照常 spawn，新旧引擎并存抢占同一 USB probe，
     /// 且旧引擎"清 DWT/断点并 resume"的收尾被整段丢弃
@@ -79,6 +85,7 @@ impl Session {
             scope_targets: Mutex::new(None),
             watchpoints: Mutex::new(Vec::new()),
             scope_source: Mutex::new(0),
+            edt_target_drops_addr: Mutex::new(None),
             zombie_pumps: Mutex::new(Vec::new()),
         }
     }
@@ -87,6 +94,10 @@ impl Session {
     /// Err = 旧引擎尚未退出（被慢操作阻塞）——此时新引擎必然抢不到 probe，
     /// 明确报错由插件侧监督重连稍后重试，绝不带病双开。
     fn engine_connect(&self, params: ConnectParams) -> Result<(), String> {
+        // elf_load 线程解析的地址经 staging 同步进会话字段（供本次与重启重发）
+        if let Some(addr) = *EDT_DROPS_ADDR_STAGING.lock() {
+            *self.edt_target_drops_addr.lock() = Some(addr);
+        }
         // 先等旧引擎完全收尾（shutdown_engine 内 join 泵线程），避免新旧引擎
         // 短暂并存抢占同一 USB probe
         self.shutdown_engine();
@@ -126,6 +137,9 @@ impl Session {
                 port: String::new(),
                 baud: 921600,
             });
+        }
+        if let Some(addr) = *self.edt_target_drops_addr.lock() {
+            let _ = cmd_tx.send(Command::SetEdtTargetDropsAddr(addr));
         }
         let _ = cmd_tx.send(Command::Connect(params));
         Ok(())
@@ -624,20 +638,34 @@ impl Session {
     fn elf_load_async(&self, id: u64, path: PathBuf) {
         let writer = self.writer.clone();
         let shared = self.shared.clone();
+        let cmd_tx = self.cmd_slot.lock().clone();
         let spawned = std::thread::Builder::new()
             .name("agent-elf-load".into())
             .spawn(move || {
                 let resp = match shared.elf_cache.get(&path) {
-                    Ok(index) => response_ok(
-                        id,
-                        json!({
-                            "path": path.display().to_string(),
-                            "variableCount": index.variables.len(),
-                            "functionCount": index.functions.len(),
-                            // 变量树全量下发（含成员），供插件建选择树
-                            "variables": index.variables,
-                        }),
-                    ),
+                    Ok(index) => {
+                        // 目标侧丢弃计数地址：固件提供符号时下发引擎，每秒
+                        // 读取供 perf 面板判别缺样来源（缓冲溢出 vs 任务饥饿）
+                        if let Some(node) = index.resolve_member_chain("edt_scope_dropped_frames") {
+                            if node.address >= 0x1000 && node.address <= 0xFFFF_FFFF {
+                                let addr = node.address as u32;
+                                *EDT_DROPS_ADDR_STAGING.lock() = Some(addr);
+                                if let Some(tx) = &cmd_tx {
+                                    let _ = tx.send(Command::SetEdtTargetDropsAddr(addr));
+                                }
+                            }
+                        }
+                        response_ok(
+                            id,
+                            json!({
+                                "path": path.display().to_string(),
+                                "variableCount": index.variables.len(),
+                                "functionCount": index.functions.len(),
+                                // 变量树全量下发（含成员），供插件建选择树
+                                "variables": index.variables,
+                            }),
+                        )
+                    }
                     Err(e) => response_err(id, e),
                 };
                 let _ = writer.send(resp);

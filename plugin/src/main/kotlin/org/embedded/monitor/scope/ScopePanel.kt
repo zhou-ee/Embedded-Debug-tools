@@ -1024,11 +1024,13 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         val dropped = service.scopeDroppedCount()
         val gaps = service.scopeGapCount()
         val lost = service.scopeTransportLostCount()
+        val targetDrops = service.edtScopeTargetDrops
 
         actualRateLabel.text = String.format(Locale.ROOT, "%.0f Hz", actualHz)
-        if (dropped > 0 || gaps > 0 || lost > 0) {
+        if (dropped > 0 || gaps > 0 || lost > 0 || (targetDrops ?: 0) > 0) {
+            val targetPart = targetDrops?.let { " · 目标丢弃 $it" } ?: ""
             droppedLabel.text = String.format(
-                Locale.ROOT, "缺样 %d · 空档 %d · 丢帧 %d", dropped, gaps, lost)
+                Locale.ROOT, "缺样 %d · 空档 %d · 丢帧 %d%s", dropped, gaps, lost, targetPart)
             droppedLabel.foreground = JBColor.RED
         } else {
             droppedLabel.text = ""

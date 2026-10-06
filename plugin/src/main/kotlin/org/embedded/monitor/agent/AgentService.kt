@@ -336,6 +336,9 @@ class AgentService(private val project: Project) : Disposable {
     private val scopeGapCounter = AtomicLong(0)
     /** 传输丢帧：引擎已产出（seq 编号）但 IPC 未送达的样本数——与引擎缺拍分列 */
     private val scopeTransportLostCounter = AtomicLong(0)
+    /** 目标侧 edt_scope_dropped_frames 最近读值（null=固件未提供符号/尚未读到） */
+    @Volatile var edtScopeTargetDrops: Long? = null
+        private set
     /** 下一批 scopeData 期望的 seq0（-1 = 未知/待重同步） */
     @Volatile private var lastScopeSeqNext = -1L
 
@@ -1666,6 +1669,7 @@ class AgentService(private val project: Project) : Disposable {
                     lastEngineError = null
                     synchronized(this) {
                         _actualWatchRateHz = 0.0
+                        edtScopeTargetDrops = null
                         watchRateWindowStart = 0
                         watchRateWindowCount = 0
                         lastWatchFrameTime = 0
@@ -1797,6 +1801,7 @@ class AgentService(private val project: Project) : Disposable {
                             }
                             lastScopeSeqNext = seq0 + ev.samples.size
                         }
+                        ev.targetDrops?.let { edtScopeTargetDrops = it }
                         // 键映射一次构建（引擎键格式 "0x%08x" 恒定）：每样本直接用
                         // 原始 values 查表，免去逐样本 removePrefix/toLongOrNull 的
                         // 字符串分配与重复十六进制解析（1kHz 时 ~3000 次/秒）
@@ -1808,6 +1813,7 @@ class AgentService(private val project: Project) : Disposable {
                             if (isEpochReset) {
                                 isNewEngineSession = false
                                 lastScopeSeqNext = -1L
+                                edtScopeTargetDrops = null
                                 if (continueScopeHistory) {
                                     val currentMaxNanos = scopeSeries.values.maxOfOrNull { it.lastOrNull()?.timestampNanos ?: 0L } ?: 0L
                                     val currentMaxSec = currentMaxNanos / 1e9

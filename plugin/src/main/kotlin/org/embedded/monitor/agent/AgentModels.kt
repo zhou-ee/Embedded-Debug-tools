@@ -50,7 +50,8 @@ sealed class EngineEvent {
     /** seq0：本批首样本序号（引擎侧连续编号）——seq 跳变 = 传输丢帧；
      *  seq 连续 + 时间线空档 = 引擎缺拍。旧 agent 缺省 null。 */
     data class ScopeData(val samples: List<ScopeRawSample>, val intervalUs: Long? = null,
-                         val seq0: Long? = null) : EngineEvent()
+                         val seq0: Long? = null,
+                         val targetDrops: Long? = null) : EngineEvent()
     data class Error(val message: String) : EngineEvent()
     data class Log(val message: String) : EngineEvent()
     data class Unknown(val kind: String) : EngineEvent()
@@ -83,6 +84,7 @@ object EngineEventParser {
                 // 本批实际配置的采样间隔（µs）；旧 agent 缺省 null → 前端按配置频率推算
                 val intervalUs = data.get("intervalUs")?.takeIf { it.isJsonPrimitive }?.asLong
                 val seq0 = data.get("seq0")?.takeIf { it.isJsonPrimitive }?.asLong
+                val targetDrops = data.get("targetDrops")?.takeIf { it.isJsonPrimitive }?.asLong
                 val samples = ArrayList<ScopeRawSample>()
                 data.getAsJsonArray("samples")?.forEach { el ->
                     val o = el.asJsonObject
@@ -92,7 +94,7 @@ object EngineEventParser {
                     }
                     samples.add(ScopeRawSample(o.get("t")?.asDouble ?: 0.0, values))
                 }
-                EngineEvent.ScopeData(samples, intervalUs, seq0)
+                EngineEvent.ScopeData(samples, intervalUs, seq0, targetDrops)
             }
             else -> EngineEvent.Unknown(kind)
         }

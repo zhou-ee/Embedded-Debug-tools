@@ -721,7 +721,7 @@ fn indexed_samples_expose_target_loss_without_host_delay_gaps_and_use_config_rat
     assert!(((e.scope_buffer[1].t - e.scope_buffer[0].t) - 0.005).abs() < 1e-9);
     assert!(((e.scope_buffer[2].t - e.scope_buffer[1].t) - 0.015).abs() < 1e-9);
     e.flush_scope();
-    assert!(events.try_iter().any(|v| matches!(v, Event::ScopeData { interval_us: 5000, seq0: 0, samples } if samples.len() == 3)));
+    assert!(events.try_iter().any(|v| matches!(v, Event::ScopeData { interval_us: 5000, seq0: 0, samples, .. } if samples.len() == 3)));
     let mut c = edt_source::SampleClock::default();
     assert_eq!(c.sample(2.0, 1000.0, Some(u32::MAX)), Some(2.0));
     assert_eq!(c.sample(3.0, 1000.0, Some(0)), Some(2.001));
@@ -1538,6 +1538,22 @@ fn rtt_foreign_consumer_wrapping_past_ring_end_is_not_a_restart() {
         "followed the foreign cursor then drained to wr"
     );
     assert!(frames.is_empty(), "20..30 holds no complete frame");
+}
+
+#[test]
+fn edt_target_drops_counter_flows_to_scope_perf() {
+    // 目标侧丢弃计数：地址下发 → 引擎每秒读 → scope_perf 暴露，
+    // 供用户区分"缓冲溢出丢帧"与"任务速率低于配置速率"
+    let (mut e, state, _) = engine(true);
+    e.scope_source_kind = 1;
+    e.handle_command(Command::SetEdtTargetDropsAddr(0x20003000));
+    put_bytes(&mut state.lock().unwrap(), 0x20003000, &[0x40, 0xe2, 0x01, 0x00]); // 123456
+    e.next_edt_drops_poll = Instant::now() - Duration::from_millis(10);
+    e.poll_edt_target_drops();
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    e.handle_command(Command::ScopePerf { reply: reply_tx });
+    let perf = reply_rx.recv().unwrap().unwrap();
+    assert_eq!(perf.get("edtScopeTargetDrops"), Some(&serde_json::json!(123456)));
 }
 
 #[test]

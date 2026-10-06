@@ -114,6 +114,10 @@ pub enum Command {
     SetPollSuppression {
         enabled: bool,
     },
+    /// 目标侧 edt_scope_dropped_frames 的地址（会话从 ELF 解析后下发）；
+    /// 引擎每秒读一次 4 字节，供 perf 面板区分"缓冲溢出丢帧"与"任务速率
+    /// 低于配置速率"——两者在主机侧都表现为缺样递增
+    SetEdtTargetDropsAddr(u32),
     Shutdown,
 }
 
@@ -149,6 +153,8 @@ pub enum Event {
         /// 空档 = 引擎缺拍（主机/USB 停顿，样本根本没产生）；seq 跳变 =
         /// 传输丢帧（引擎已产出但 IPC 丢失）——两类空档可分离计数
         seq0: u64,
+        /// 目标侧 edt_scope_dropped_frames 最近读值（固件提供符号时有效）
+        target_drops: Option<u32>,
     },
     BreakpointHit {
         pc: u64,
@@ -342,6 +348,10 @@ struct Engine {
     edt_stop_ctrl: Option<edt_source::RttChannel>,
     edt_stop_attempts: u32,
     edt_stop_next_try: Option<Instant>,
+    /// 目标侧丢弃计数器地址/最近读值（RTT 源 + 固件提供符号时有效）
+    edt_target_drops_addr: Option<u32>,
+    edt_target_drops: Option<u32>,
+    next_edt_drops_poll: Instant,
     /// 目标采样计数驱动时间轴；主机轮询延迟与真实缺样分别统计。
     rtt_clock: edt_source::SampleClock,
     next_scope_flush: Instant,
@@ -439,6 +449,9 @@ impl Engine {
             edt_stop_ctrl: None,
             edt_stop_attempts: 0,
             edt_stop_next_try: None,
+            edt_target_drops_addr: None,
+            edt_target_drops: None,
+            next_edt_drops_poll: Instant::now(),
             rtt_clock: edt_source::SampleClock::default(),
             next_scope_flush: now,
             scope_blocks: Vec::new(),
@@ -511,6 +524,8 @@ impl Engine {
             {
                 self.retry_edt_stop();
             }
+
+            self.poll_edt_target_drops();
 
             let mut next_due: Option<Instant> = None;
             let track = |t: Instant, cond: bool, due: &mut Option<Instant>| {
@@ -1012,6 +1027,10 @@ impl Engine {
             Command::RequestRegsAndStack => {
                 self.send_regs_and_stack();
             }
+            Command::SetEdtTargetDropsAddr(addr) => {
+                self.edt_target_drops_addr = Some(addr);
+                self.next_edt_drops_poll = Instant::now();
+            }
             Command::SetPollSuppression { enabled } => {
                 self.poll_suppressed = enabled;
             }
@@ -1033,6 +1052,7 @@ impl Engine {
                             + p.log.as_ref().map(|c| c.slow_drains).unwrap_or(0)
                     }).unwrap_or(0),
                     "edtStopPending": self.edt_stop_pending,
+                    "edtScopeTargetDrops": self.edt_target_drops,
                     "edtRateHz": self.rtt_rate_hz,
                     "edtChannelCount": self.rtt_config.as_ref().map(|c| c.channel_count),
                     "edtChannelAddresses": self.rtt_config.as_ref().and_then(|c| c.addresses.as_ref()),
@@ -1135,6 +1155,26 @@ impl Engine {
                     self.emit(Event::Log {
                         message: format!("连接失败，1 秒后重试: {e}"),
                     });
+                }
+            }
+        }
+    }
+
+    /// 目标侧丢弃计数：每秒读 4 字节（best-effort），供 perf 面板判别
+    /// 缺样来源——缓冲溢出（目标丢弃计数同步增长）vs 任务速率低于
+    /// 配置速率（目标丢弃计数不动而缺样增长）
+    fn poll_edt_target_drops(&mut self) {
+        if self.scope_source_kind == 1
+            && self.edt_target_drops_addr.is_some()
+            && Instant::now() >= self.next_edt_drops_poll
+        {
+            self.next_edt_drops_poll = Instant::now() + Duration::from_secs(1);
+            if let (Some(addr), Some(b)) = (self.edt_target_drops_addr, self.backend.as_mut()) {
+                if let Ok(bytes) = b.read_bytes(u64::from(addr), 4) {
+                    if bytes.len() == 4 {
+                        self.edt_target_drops =
+                            Some(u32::from_le_bytes(bytes.try_into().unwrap()));
+                    }
                 }
             }
         }
@@ -2633,6 +2673,7 @@ impl Engine {
             samples,
             interval_us,
             seq0,
+            target_drops: self.edt_target_drops,
         });
     }
 
