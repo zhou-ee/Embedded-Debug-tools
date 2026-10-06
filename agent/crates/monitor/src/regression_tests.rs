@@ -1541,6 +1541,26 @@ fn rtt_foreign_consumer_wrapping_past_ring_end_is_not_a_restart() {
 }
 
 #[test]
+fn edt_poll_without_backend_backs_off_instead_of_spinning() {
+    // 断连后（backend=None）且示波目标仍在：early return 必须带退避，
+    // 否则引擎主循环 next_scope 永远在过去，满速空转
+    let (mut e, _, _) = engine(true);
+    e.backend = None;
+    e.scope_source_kind = 1;
+    e.scope_targets = vec![ScopeTarget {
+        addr: 0x20002000,
+        size: 4,
+    }];
+    e.next_scope = Instant::now() - Duration::from_millis(10);
+    e.sample_scope();
+    assert!(e.rtt_scan_fail_streak >= 1);
+    assert!(
+        e.next_scope > Instant::now(),
+        "no-backend poll must schedule a backoff instead of spinning"
+    );
+}
+
+#[test]
 fn rtt_foreign_wrap_to_zero_with_intact_down_session_is_followed() {
     // 下行 wr=28（宿主已发送过选择）→ attach 基线 28
     let (mut b, state) = control_fixture(28, 0);

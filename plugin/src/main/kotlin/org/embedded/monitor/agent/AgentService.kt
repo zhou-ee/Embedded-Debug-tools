@@ -679,6 +679,10 @@ class AgentService(private val project: Project) : Disposable {
 
     /** 监督线程：期望运行但引擎掉线/agent 死亡时按退避自动重连。 */
     private fun startSupervisor() {
+        // "调试已退出"须连续多拍确认才允许永久放弃重连：调试重启（烧录+复位）
+        // 窗口内旧会话已停、新会话未注册，isDebuggingActive 会短暂变 false——
+        // 单次命中就置 desiredRunning=false 会让示波器在每次调试重启后断连不恢复
+        var debugExitedStreak = 0
         supervisor.scheduleWithFixedDelay({
             try {
                 syncDebugAndEngineState()
@@ -688,6 +692,7 @@ class AgentService(private val project: Project) : Disposable {
                 }
                 if (agentRunning && (engineState == "running" || engineState == "halted")) {
                     reconnectAttempts.set(0)
+                    debugExitedStreak = 0
                     return@scheduleWithFixedDelay
                 }
                 if (engineState == "connecting") {
@@ -700,12 +705,17 @@ class AgentService(private val project: Project) : Disposable {
                 }
                 // 关键防护 2：若当前后端为 openocd attach-only 且 CLion 调试已停止，严禁触发监督重连
                 if (isOpenOcdDebugExited()) {
-                    reconnectAttempts.set(0)
-                    desiredRunning.set(false)
-                    hasConnectedOnce.set(false)
-                    isAttachedToDebugSession = false
+                    debugExitedStreak++
+                    if (debugExitedStreak >= 5) {
+                        // 连续 ≥10s 确认调试确已退出（而非重启窗口）
+                        reconnectAttempts.set(0)
+                        desiredRunning.set(false)
+                        hasConnectedOnce.set(false)
+                        isAttachedToDebugSession = false
+                    }
                     return@scheduleWithFixedDelay
                 }
+                debugExitedStreak = 0
                 val attempt = reconnectAttempts.incrementAndGet()
                 val backoffMs = (1L shl attempt.coerceAtMost(5)) * 1000 // 2,4,8,16,32s 封顶
                 val sinceStateChange = System.currentTimeMillis() - lastStateChangeAt

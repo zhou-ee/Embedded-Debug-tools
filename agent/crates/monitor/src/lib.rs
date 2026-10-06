@@ -1930,6 +1930,10 @@ impl Engine {
             let result = match self.backend.as_mut() {
                 None => {
                     self.rtt_scan_fail_streak += 1;
+                    // 无后端时必须与扫描失败同级退避：这里 early return 不经过
+                    // 下方统一的 next_scope 赋值，缺了它主循环会满速空转
+                    self.next_scope =
+                        Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
                     return;
                 }
                 Some(b) => match edt_source::find_control_block(b.as_mut(), 0x2000_0000, 0x8000) {
