@@ -336,6 +336,7 @@ struct Engine {
     rtt_selection_dirty: bool,
     rtt_control_sent_at: Option<Instant>,
     rtt_scan_fail_streak: u32,
+    edt_stop_pending: bool,
     /// 目标采样计数驱动时间轴；主机轮询延迟与真实缺样分别统计。
     rtt_clock: edt_source::SampleClock,
     next_scope_flush: Instant,
@@ -429,6 +430,7 @@ impl Engine {
             rtt_selection_dirty: true,
             rtt_control_sent_at: None,
             rtt_scan_fail_streak: 0,
+            edt_stop_pending: false,
             rtt_clock: edt_source::SampleClock::default(),
             next_scope_flush: now,
             scope_blocks: Vec::new(),
@@ -491,6 +493,9 @@ impl Engine {
             // A stop command may need retrying even after the last curve is removed.
             if self.scope_targets.is_empty() {
                 self.service_edt_control();
+            if self.edt_stop_pending {
+                self.stop_edt_target();
+            }
             }
 
             let mut next_due: Option<Instant> = None;
@@ -915,6 +920,9 @@ impl Engine {
                 self.step_out();
             }
             Command::Reset => {
+                self.rtt_request_generation =
+                    self.rtt_request_generation.wrapping_add(1).max(1);
+                self.rtt_config = None;
                 self.rtt_selection_dirty = true;
                 self.held_break_addr = None;
                 self.clear_temp_bps();
@@ -2027,11 +2035,12 @@ impl Engine {
             match p.send_selection(b.as_mut(), &frame) {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
-                    // 下行写入失败：不清 poller，下轮 service_edt_control 重试
+                    self.edt_stop_pending = true;
                     self.emit(Event::Log {
-                        message: "EDT Scope Stream：停止命令写入失败，将重试".into(),
+                        message: "EDT Scope Stream：停止命令写入失败，将在引擎循环中重试".into(),
                     });
                 }
+                Ok(true) => { self.edt_stop_pending = false; }
             }
         }
     }

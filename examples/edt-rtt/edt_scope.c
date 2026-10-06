@@ -50,6 +50,20 @@ __attribute__((weak)) int edt_scope_address_valid(uint32_t addr, uint32_t size) 
       || (addr >= 0x08000000u && end <= 0x08020000u);
 }
 __attribute__((weak)) int edt_scope_read_target(uint32_t addr, uint8_t* data, uint32_t size) {
+  /* 对齐地址使用原子宽度读取防止撕裂；未对齐或非常规大小退回逐字节 */
+  if (size == 4 && (addr & 3u) == 0u) {
+    const volatile uint32_t* w = (const volatile uint32_t*)(uintptr_t)addr;
+    uint32_t v = *w;
+    data[0] = (uint8_t)v; data[1] = (uint8_t)(v >> 8);
+    data[2] = (uint8_t)(v >> 16); data[3] = (uint8_t)(v >> 24);
+    return 1;
+  }
+  if (size == 2 && (addr & 1u) == 0u) {
+    const volatile uint16_t* h = (const volatile uint16_t*)(uintptr_t)addr;
+    uint16_t v = *h;
+    data[0] = (uint8_t)v; data[1] = (uint8_t)(v >> 8);
+    return 1;
+  }
   const volatile uint8_t* source = (const volatile uint8_t*)(uintptr_t)addr;
   for (uint32_t i = 0; i < size; ++i) data[i] = source[i];
   return 1;
