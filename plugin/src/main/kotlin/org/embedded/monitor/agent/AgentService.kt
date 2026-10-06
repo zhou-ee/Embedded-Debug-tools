@@ -1847,6 +1847,8 @@ class AgentService(private val project: Project) : Disposable {
                             for (variable in variables) {
                                 val series = scopeSeries.getOrPut(variable.address) { SampleSeries() }
                                 val bytes: ByteArray? = keyByAddr[variable.address]?.let { sample.values[it] }
+                                // 返回值=真实缺样周期数（长跳档+显式 NaN）；
+                                // 容量淘汰不计入——否则系列填满后缺样按 1024/秒虚增
                                 val dropped = series.appendSample(tNanos, bytes, variable,
                                     periodNanos, scopeCapacity)
                                 if (dropped > 0) {

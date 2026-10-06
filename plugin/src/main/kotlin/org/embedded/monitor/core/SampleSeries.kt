@@ -34,8 +34,10 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
     @Volatile private var tailMinNanos = Long.MAX_VALUE
     @Volatile private var tailMaxNanos = Long.MIN_VALUE
 
-    /** 采样追加入口：缺样解码 + 空档判定 + 容量淘汰（语义同 ScopeSamples.append，
-     *  返回值从布尔改为淘汰样本数）。需在 bufLock 内调用。 */
+    /** 采样追加入口：缺样解码 + 空档判定 + 容量淘汰。需在 bufLock 内调用。
+     *  返回值 = 真实缺样周期数（长跳档按节拍折算 + 引擎显式 NaN 标记）；
+     *  容量淘汰是环形缓冲的正常滚动，不计入缺样——此前把淘汰计入导致
+     *  系列填满（50s@1kHz）后"缺样"以 1024/秒 永久虚增。 */
     fun appendSample(
         timestampNanos: Long, bytes: ByteArray?, variable: ScopeVariable,
         periodNanos: Long, capacity: Int,
@@ -45,7 +47,17 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
         val previous = lastSample()
         val gap = previous != null &&
             ScopeSamples.isLongGap(previous.timestampNanos, timestampNanos, periodNanos)
-        return append(ScopeSample(timestampNanos, value, gap), capacity)
+        val missed = when {
+            gap && previous != null && periodNanos > 0 -> {
+                val periods = ((timestampNanos - previous.timestampNanos) / periodNanos - 1)
+                    .coerceAtLeast(1)
+                periods.toInt()
+            }
+            missing -> 1
+            else -> 0
+        }
+        append(ScopeSample(timestampNanos, value, gap), capacity)
+        return missed
     }
 
     /** 追加一个样本（需在 bufLock 内调用）；返回因容量淘汰的样本数。 */
