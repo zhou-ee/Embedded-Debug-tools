@@ -28,6 +28,10 @@ channel 1 `EDT_SCOPE` 为 8192 字节，channel 2 `EDT_LOG` 为 512 字节；cha
 
 `edt_rtt_init_status == 0` 表示额外缓冲配置成功。`edt_scope_dropped_frames` 和 `edt_log_dropped_frames` 分别记录写入失败的整帧；包含 CONFIG 写入失败。上位机的 `edtSamplesLost` 还会统计主循环错过的采样周期，两者含义不同。
 
+## 地址校验与变量读取
+
+`edt_scope_address_valid` 的 weak 默认实现只放行 STM32G431 的主 SRAM（0x20000000..0x20008000，32KB）与内部 FLASH。换板或使用 CCM SRAM（G4 为 0x10000000 起）时必须按目标内存映射覆写该函数，否则变量会被固件以 CONTROL_ERROR 2（内存范围）拒绝。`edt_scope_read_target` 对对齐的 1/2/4/8 字节使用原子宽度（8 字节为高位回读校验的双 32 位读）读取防止撕裂；未对齐地址退回逐字节读，不保证跨字访问原子。
+
 ## OpenOCD 兼容配置
 
 `openocd-stm32g4-hid.cfg` 是本轮测试探针的 HID 配置副本；已在三通道 1 kHz 下通过 60 秒、180 秒（含 300 ms 主机暂停）测试与三次共享服务器启停。测试工程正在使用的 board config 已加入 `cmsis-dap backend hid`，会在下一次启动 OpenOCD 时生效。该探针的 USB bulk 路径即使启用 quirk 仍会偶发失效，HID 用于规避此路径，精确 bulk 根因尚未定位。此配置要求探针支持 HID 兼容接口；其他设备应使用自身支持的配置。

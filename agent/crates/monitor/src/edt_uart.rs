@@ -77,7 +77,9 @@ impl UartSource {
     }
 
     /// 非阻塞读取当前可用的全部字节并解帧（引擎循环驱动）。
-    pub fn poll(&mut self) -> Vec<Frame> {
+    /// 读错误（拔线/驱动复位）必须与"超时无数据"区分返回——否则断线后
+    /// 表现为波形静默冻结，用户无从得知。
+    pub fn poll(&mut self) -> Result<Vec<Frame>, String> {
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
         let mut buf = [0u8; 4096];
         let mut read: u32 = 0;
@@ -90,8 +92,14 @@ impl UartSource {
                 std::ptr::null_mut(),
             )
         };
-        if got == 0 || read == 0 {
-            return Vec::new();
+        if got == 0 {
+            return Err(format!(
+                "串口读取失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if read == 0 {
+            return Ok(Vec::new());
         }
         let mut frames = self.decoder.feed(&buf[..read as usize]);
         for f in &frames {
@@ -115,7 +123,7 @@ impl UartSource {
                     | edt_source::TYPE_CONTROL_ERROR
             )
         });
-        frames
+        Ok(frames)
     }
 }
 

@@ -337,6 +337,11 @@ struct Engine {
     rtt_control_sent_at: Option<Instant>,
     rtt_scan_fail_streak: u32,
     edt_stop_pending: bool,
+    /// 切换数据源会销毁 poller，但目标端仍在采样；把控制通道描述符留下，
+    /// 停止帧可经同一后端继续投递，不必让目标采样到缓冲溢出。
+    edt_stop_ctrl: Option<edt_source::RttChannel>,
+    edt_stop_attempts: u32,
+    edt_stop_next_try: Option<Instant>,
     /// 目标采样计数驱动时间轴；主机轮询延迟与真实缺样分别统计。
     rtt_clock: edt_source::SampleClock,
     next_scope_flush: Instant,
@@ -431,6 +436,9 @@ impl Engine {
             rtt_control_sent_at: None,
             rtt_scan_fail_streak: 0,
             edt_stop_pending: false,
+            edt_stop_ctrl: None,
+            edt_stop_attempts: 0,
+            edt_stop_next_try: None,
             rtt_clock: edt_source::SampleClock::default(),
             next_scope_flush: now,
             scope_blocks: Vec::new(),
@@ -493,13 +501,15 @@ impl Engine {
             if self.scope_targets.is_empty() {
                 self.service_edt_control();
             }
-            // 停止重试独立于变量列表和当前数据源——poller 被清除后仍有
-            // backend 可以写下行命令
-            if self.edt_stop_pending && self.scope_source_kind != 1 {
-                // 已切走数据源：不再需要停止 RTT（poller 已销毁 = 已停止）
-                self.edt_stop_pending = false;
-            } else if self.edt_stop_pending {
-                self.stop_edt_target();
+            // 停止重试独立于数据源与变量列表：切走 RTT 只销毁主机读取，
+            // 目标端仍在采样。用切换前保存的控制通道描述符经同一后端继续
+            // 投递（250ms 节流），有界次数后放弃并如实告警。
+            if self.edt_stop_pending
+                && self
+                    .edt_stop_next_try
+                    .is_none_or(|t| Instant::now() >= t)
+            {
+                self.retry_edt_stop();
             }
 
             let mut next_due: Option<Instant> = None;
@@ -618,6 +628,13 @@ impl Engine {
                     &mut next_due,
                 );
             }
+            // 停止重试的节流截止也要参与唤醒调度：空闲引擎下否则最长
+            // 要等下一次状态轮询才到期
+            track(
+                self.edt_stop_next_try.unwrap_or_else(Instant::now),
+                self.edt_stop_pending,
+                &mut next_due,
+            );
 
             // 4. 自适应等待：粗睡到临近，活跃采样（示波或变量监视）忙等收尾保证采样精度
             let active_sampling = !self.scope_targets.is_empty() || !self.watch_targets.is_empty();
@@ -675,7 +692,8 @@ impl Engine {
 
     /// 显式断开、换连接和退出共用清理路径，只清理本会话拥有的资源。
     fn disconnect_backend(&mut self) {
-        self.stop_edt_target();
+        // 最后一次经仍存活的后端投递停止帧；结果在清理后如实记录
+        let stop_outcome = self.send_edt_stop();
         // 停流式采样（幂等；probe-rs detach 前必须释放共享端点）
         if let Some(b) = self.backend.as_mut() {
             b.scope_stream_stop();
@@ -691,6 +709,16 @@ impl Engine {
         self.rtt_mapping_warning = None;
         self.mark_edt_selection_changed();
         self.rtt_scan_fail_streak = 0;
+        // 断开后没有传输通道可继续投递停止帧，pending 不跨会话存活——
+        // 否则重连后残留的停止意图会打断新会话的首次配置
+        if let Err(reason) = stop_outcome {
+            self.emit(Event::Log {
+                message: format!(
+                    "EDT Scope Stream：断开前停止命令未送达（{reason}），目标可能继续采样至缓冲溢出；重连后会自动重新配置"
+                ),
+            });
+        }
+        self.clear_edt_stop_state();
         self.clear_owned_watchpoints();
         let leftover_bps: Vec<u64> = self
             .applied_bps
@@ -927,8 +955,16 @@ impl Engine {
                 self.rtt_request_generation =
                     self.rtt_request_generation.wrapping_add(1).max(1);
                 self.rtt_config = None;
-                self.rtt_clock = edt_source::SampleClock::default();
+                // 只清索引基准，保留时间轴与丢样计数：目标复位后索引从新
+                // 基数计数，整体清零会让首个样本时间戳从时间轴当前位置倒回
+                self.rtt_clock.reset_index_base();
                 self.rtt_selection_dirty = true;
+                self.rtt_control_sent_at = None;
+                // 复位重启目标：旧 poller 的游标/解码器/计数全部失效，
+                // 直接丢弃走重建路径（RdOff 回退检测是漏网时的兜底）；
+                // 旧会话的停止意图随目标复位一并作废
+                self.rtt_poller = None;
+                self.clear_edt_stop_state();
                 self.held_break_addr = None;
                 self.clear_temp_bps();
                 // 标准调试器复位流程：reset halt → 已知停住状态下重下断点
@@ -992,6 +1028,11 @@ impl Engine {
                         .unwrap_or(0),
                     "edtSamplesLost": self.rtt_clock.samples_lost,
                     "edtBadFrames": self.rtt_poller.as_ref().map(|p| p.bad_frames()).unwrap_or(0),
+                    "edtSlowDrains": self.rtt_poller.as_ref().map(|p| {
+                        p.scope.slow_drains
+                            + p.log.as_ref().map(|c| c.slow_drains).unwrap_or(0)
+                    }).unwrap_or(0),
+                    "edtStopPending": self.edt_stop_pending,
                     "edtRateHz": self.rtt_rate_hz,
                     "edtChannelCount": self.rtt_config.as_ref().map(|c| c.channel_count),
                     "edtChannelAddresses": self.rtt_config.as_ref().and_then(|c| c.addresses.as_ref()),
@@ -1905,6 +1946,14 @@ impl Engine {
                         ),
                     });
                     self.rtt_poller = Some(p);
+                    // 未送达的停止帧改用新 poller 的控制通道（固件/布局可能已变）
+                    if self.edt_stop_pending {
+                        if let Some(ctrl) =
+                            self.rtt_poller.as_ref().and_then(|p| p.control.clone())
+                        {
+                            self.edt_stop_ctrl = Some(ctrl);
+                        }
+                    }
                     // A new attachment may be a different firmware instance.
                     // Wait for its own CONFIG instead of reusing stale addresses.
                     self.rtt_config = None;
@@ -1942,13 +1991,21 @@ impl Engine {
         self.service_edt_control();
         let poll_started = Instant::now();
         let poll_out = if self.scope_source_kind == 2 {
-            let frames = self.uart_source.as_mut().unwrap().poll();
-            let lines = frames
-                .iter()
-                .filter(|f| f.kind == edt_source::TYPE_LOG)
-                .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
-                .collect();
-            Ok((frames, lines))
+            match self.uart_source.as_mut() {
+                Some(u) => match u.poll() {
+                    Ok(frames) => {
+                        let lines = frames
+                            .iter()
+                            .filter(|f| f.kind == edt_source::TYPE_LOG)
+                            .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
+                            .collect();
+                        Ok((frames, lines))
+                    }
+                    Err(error) => Err(error),
+                },
+                // 打开失败的重试由下方 Err 分支统一退避（含重新 open）
+                None => Ok((Vec::new(), Vec::new())),
+            }
         } else {
             match (self.backend.as_mut(), self.rtt_poller.as_mut()) {
                 (Some(backend), Some(poller)) => poller.poll(backend.as_mut()),
@@ -1962,9 +2019,11 @@ impl Engine {
                 self.rtt_scan_fail_streak = 0;
                 out
             }
-            Err(e) => {
-                self.rtt_poller = None;
-                if self.backend.as_ref().is_some_and(|b| !b.is_connected()) {
+        Err(e) => {
+            self.rtt_poller = None;
+            // 死掉的串口句柄必须丢弃才能重新 open（RTT 路径此字段本为 None）
+            self.uart_source = None;
+            if self.backend.as_ref().is_some_and(|b| !b.is_connected()) {
                     self.on_backend_error(BackendError::ConnectionLost(e));
                     return;
                 }
@@ -2030,23 +2089,77 @@ impl Engine {
             .collect()
     }
 
-    fn stop_edt_target(&mut self) {
-        if self.scope_source_kind != 1 {
-            return;
+    /// 经下行控制通道发送停止帧（空选择）。poller 在位时顺带保存其控制
+    /// 通道描述符，供数据源切换/poller 重建后继续重试。
+    /// 返回 Ok(true) = 已写入；Ok(false) = 无 EDT_CTRL 通道（旧固件），
+    /// 无从停止也不该反复告警，按无事发生处理。
+    fn send_edt_stop(&mut self) -> Result<bool, String> {
+        if self.edt_stop_ctrl.is_none() {
+            if let Some(ctrl) = self.rtt_poller.as_ref().and_then(|p| p.control.clone()) {
+                self.edt_stop_ctrl = Some(ctrl);
+            }
         }
+        let Some(ctrl) = self.edt_stop_ctrl.as_mut() else {
+            return Ok(false);
+        };
+        let Some(b) = self.backend.as_mut() else {
+            return Err("后端不可用".into());
+        };
         let frame =
             edt_source::selection_frame(self.rtt_request_generation.wrapping_add(1), 1000, &[]);
-        if let (Some(p), Some(b)) = (&mut self.rtt_poller, &mut self.backend) {
-            match p.send_selection(b.as_mut(), &frame) {
-                Ok(true) => { self.edt_stop_pending = false; }
-                Ok(false) | Err(_) => {
-                    self.edt_stop_pending = true;
+        match ctrl.send_down(b.as_mut(), &frame) {
+            Ok(true) => {
+                self.edt_stop_ctrl = None;
+                Ok(true)
+            }
+            Ok(false) => Err("下行缓冲满（目标未消费）".into()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 停止目标采样：立即尝试一次，失败则置位 pending 交引擎循环有界重试。
+    fn stop_edt_target(&mut self) {
+        match self.send_edt_stop() {
+            Ok(_) => self.clear_edt_stop_state(),
+            Err(reason) => {
+                let first = !self.edt_stop_pending;
+                self.edt_stop_pending = true;
+                self.edt_stop_next_try = Some(Instant::now() + Duration::from_millis(250));
+                if first {
                     self.emit(Event::Log {
-                        message: "EDT Scope Stream：停止命令写入失败，将在引擎循环中重试".into(),
+                        message: format!(
+                            "EDT Scope Stream：停止命令写入失败（{reason}），将有界重试"
+                        ),
                     });
                 }
             }
         }
+    }
+
+    /// 引擎循环的有界停止重试：250ms 节流，超过次数上限后放弃并告警——
+    /// 目标会继续采样到缓冲溢出，重连/重新选择变量时会自动重新配置。
+    fn retry_edt_stop(&mut self) {
+        const EDT_STOP_MAX_ATTEMPTS: u32 = 8;
+        match self.send_edt_stop() {
+            Ok(_) => self.clear_edt_stop_state(),
+            Err(_) => {
+                self.edt_stop_attempts += 1;
+                self.edt_stop_next_try = Some(Instant::now() + Duration::from_millis(250));
+                if self.edt_stop_attempts >= EDT_STOP_MAX_ATTEMPTS {
+                    self.clear_edt_stop_state();
+                    self.emit(Event::Log {
+                        message: "EDT Scope Stream：停止命令多次重试未送达，目标可能仍在采样；重新连接或选择变量后会自动重新配置".into(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn clear_edt_stop_state(&mut self) {
+        self.edt_stop_pending = false;
+        self.edt_stop_attempts = 0;
+        self.edt_stop_next_try = None;
+        self.edt_stop_ctrl = None;
     }
 
     fn service_edt_control(&mut self) {
@@ -2079,7 +2192,6 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::unnecessary_filter_map)]
     fn rebuild_edt_channel_map(&mut self) {
         self.rtt_target_channels = self
             .scope_targets
@@ -2104,17 +2216,14 @@ impl Engine {
             if config.addresses.is_none() {
                 Some(format!("EDT Scope Stream：固件推送 {} 个通道，但 CONFIG 未声明变量地址；请升级通用 RTT 固件以接收 Agent 的地址配置。", config.channel_count))
             } else {
-                let missing = {
-                    #[allow(clippy::unnecessary_filter_map)]
-                    let missing = self
+                let missing = self
                     .scope_targets
                     .iter()
                     .zip(&self.rtt_target_channels)
                     .filter(|(_, channel)| channel.is_none())
                     .map(|(target, _)| format!("0x{:08x}", target.addr))
                     .collect::<Vec<_>>();
-                missing
-                };                (!missing.is_empty()).then(|| format!("EDT Scope Stream：以下变量尚未匹配目标配置：{}；动态示波支持最多 8 个变量，单个大小为 1/2/4/8 字节。", missing.join(", ")))
+                (!missing.is_empty()).then(|| format!("EDT Scope Stream：以下变量尚未匹配目标配置：{}；动态示波支持最多 8 个变量，单个大小为 1/2/4/8 字节。", missing.join(", ")))
             }
         } else {
             Some(
@@ -2168,10 +2277,13 @@ impl Engine {
                             self.rtt_selection_dirty = true;
                             continue;
                         }
-                        let selected: Vec<_> = config
-                            .addresses
-                            .as_ref()
-                            .unwrap()
+                        // 带 EDT_CTRL 却推送无地址映射的 CONFIG：无法安全绑定，
+                        // 视同未确认继续重发（不 panic——catch_unwind 只能兜底）
+                        let Some(addresses) = config.addresses.as_ref() else {
+                            self.rtt_selection_dirty = true;
+                            continue;
+                        };
+                        let selected: Vec<_> = addresses
                             .iter()
                             .copied()
                             .zip(config.sizes.iter().copied())

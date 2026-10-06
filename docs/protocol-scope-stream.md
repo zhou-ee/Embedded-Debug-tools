@@ -21,6 +21,9 @@ V1.2.60 保留原帧头，并增加带目标采样序号的 `0x05` 帧。Agent �
 | `02` CONFIG | M（1 字节，1..8）、采样率 Hz（u32）、保留 3 字节 |
 | `04` LOG | UTF-8 文本 |
 | `05` SCOPE_INDEXED | 目标采样周期序号（u32）、M 个 `f32` |
+| `06` SCOPE_RAW | 目标采样周期序号（u32）、generation（u32）、按配置通道顺序的原始字节 |
+
+EDT_CTRL 下行流激活（CONFIG v2，带地址与 generation）时目标发送 `06`；generation 随帧携带，宿主据此拒绝旧会话样本。无下行流的旧固件发送 `05`（不校验 generation）。
 
 `03` 为保留的 HEARTBEAT 类型，当前示例未发送。SEQ 按尝试发送的帧递增，包括写入失败的帧；同一通道的 CONFIG 也占用 SEQ。示例将 CONFIG/SCOPE 放在 channel 1 `EDT_SCOPE`，LOG 放在 channel 2 `EDT_LOG`。Terminal channel 0 留给普通 RTT 文本。
 
@@ -38,11 +41,15 @@ CONFIG 首次写入失败则重试；示例每秒重复 CONFIG，方便重新连
 
 主机校验完整 16 字节 RTT 签名、通道数、描述符长度、缓冲长度、地址范围和 WrOff/RdOff；WrOff、RdOff 都是 32 位有界偏移。优先匹配命名通道，兼容 channel 0 混合帧流；同一个物理通道只有一个消费游标与解码器。
 
+宿主是 RdOff 的唯一写者。每次轮询把 WrOff/RdOff 一次读出：描述符中的 RdOff 回退到小于宿主游标，只能解释为目标重启（RTT 整体清零），宿主在读取任何环内数据之前即判定重启并丢弃当前 poller 走重建路径——否则一圈陈旧帧会被当作当前样本交付。RdOff 前移视为另一消费者在读取（如 CLion 的 RTT 控制台），跟随其游标不重建。宿主游标为 0 时天然只会读到重启后的新数据，无假样风险。显式 Reset 由 Agent 主动丢弃 poller，不依赖该检测。
+
 从描述符 RdOff 接续读已有数据。每次先快照 WrOff，再以不超过 256 字节的读块读取该快照，包括跨环末端的数据。每块读取成功后立即以一次 32 位写确认 RdOff，给仍在采样的目标释放空间；不能等大批积压数据全部读完才确认。读失败或确认失败不提交失败块的游标和解码器状态；成功的前缀帧仍交付，跨块半帧保留待下一次读取。独立日志读取失败不能丢弃已经确认的示波帧。
 
 示波主机轮询间隔为一次读取完成后约 2 ms；独立日志间隔 50 ms。等待时允许线程睡眠，采样在目标端进行。数据按约 33 ms 批次发送到前端，交付时间与目标采样时间分别统计。
 
 支持该命令的 OpenOCD 在 RTT 采集期间启用 CMSIS-DAP quirk（单个在途 SWD 包），保存原设置并在正常停止采集、切换源或断开时恢复。其他探针/旧版不支持该命令时跳过设置。这是兼容缓解手段，不能保证消除 USB 故障；测试探针的 bulk 路径在 quirk enabled 时仍发生过失效，当前工程使用已通过复测的 HID 兼容接口。缓冲负责吸收主机读取延迟，USB 故障需单独诊断。记录见 `docs/reviews/2026-10-05-rtt-scope-fix.md`。
+
+停止事务与数据源/poller 生命周期解耦：切换数据源只销毁主机读取，目标端仍在采样，因此停止失败时 Agent 保留控制通道描述符，借仍存活的后端以 250ms 节流有界重试（8 次后放弃并告警）。断开后没有传输通道，pending 不跨会话存活——重连后的新选择（含空选择）会重新配置目标。显式 Reset 使停止意图作废并丢弃 poller。
 
 时间轴以首样本主机时刻为相对锚点，按目标序号增量 / CONFIG 采样率推进。主机迟读但缓存完整时不会产生采样空档；目标序号跳跃会保留真实空档。重复序号丢弃，u32 回绕正常展开，目标重启保持时间轴单调。该序号不能检测 HAL tick 本身停止推进的时间，精确物理时间需独立硬件时钟。
 
@@ -50,7 +57,7 @@ CONFIG 首次写入失败则重试；示例每秒重复 CONFIG，方便重新连
 
 `scopeData.intervalUs` 使用目标 CONFIG 的采样率。UI 的 SWD 频率选项不改变 RTT 目标采样率。前端 `seq0` 只统计 Agent 发出的样本，用于检查主机到 UI 的消费完整性。
 
-`scope_perf` 提供 `edtRateHz`、`edtFramesLost`（8 位 SEQ 模 256，跨越整圈时不完整）、`edtSamplesLost`（目标 u32 索引缺失）、`edtBadFrames`（CRC/LEN 错误）。目标端另有 `edt_scope_dropped_frames`、`edt_log_dropped_frames`、`edt_rtt_init_status` 可通过 ELF 查看。
+`scope_perf` 提供 `edtRateHz`、`edtFramesLost`（8 位 SEQ 模 256，跨越整圈时不完整）、`edtSamplesLost`（目标 u32 索引缺失）、`edtBadFrames`（CRC/LEN 错误）、`edtSlowDrains`（单次排空超过 25ms 的次数，观测背压）、`edtStopPending`（停止帧尚未送达）。目标端另有 `edt_scope_dropped_frames`、`edt_log_dropped_frames`、`edt_rtt_init_status` 可通过 ELF 查看。
 
 ## 示例与验收
 

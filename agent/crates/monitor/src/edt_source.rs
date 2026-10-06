@@ -126,7 +126,7 @@ fn crc16_ccitt(data: &[u8]) -> u16 {
 }
 
 /// 帧解码状态机：SYNC 扫描 → 定长头 → LEN 校验（防坏帧巨型分配）→ CRC。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
     pub bad_frames: u32,
@@ -229,7 +229,7 @@ pub fn find_control_block(backend: &mut dyn DebugBackend, base: u64, size: u64) 
 }
 
 /// One physical RTT up channel. Each bounded read is ACKed before the next.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct RttChannel {
     pub buf_addr: u32,
     pub buf_size: u32,
@@ -238,6 +238,10 @@ pub struct RttChannel {
     pub last_seq: Option<u8>,
     pub frames_lost: u32,
     pub read_error: Option<String>,
+    /// 单次排空超过 25ms 的次数（观测背压；不写 stderr——管道关闭会 panic）。
+    pub slow_drains: u32,
+    /// RdOff 回退检测到目标重启。由 poller 消费后整体重建。
+    pub restart: bool,
     descriptor: u64,
     decoder: FrameDecoder,
 }
@@ -296,27 +300,42 @@ impl RttChannel {
     fn poll(&mut self, backend: &mut dyn DebugBackend) -> Result<Vec<Frame>, String> {
         self.read_error = None;
         let started = Instant::now();
-        let wr = match backend.read_u32(self.descriptor + 12) {
-            Ok(wr) => wr,
+        // WrOff/RdOff 一次读出。宿主是 RdOff 的唯一写者：描述符中的 RdOff
+        // 落后于宿主游标只能是目标重启（RTT 整体清零），必须在读取任何
+        // 环内数据之前判定，否则一圈陈旧帧会被当作当前样本交付。
+        // rd=0 时宿主从环首读取、只会拿到重启后的新数据，天然无假样。
+        let offsets = match read_exact(backend, self.descriptor + 12, 8) {
+            Ok(o) => o,
             Err(error) => {
-                self.read_error = Some(error.to_string());
+                // 读不到快照就无法判定重启，与块读取同级软失败，下轮重试
+                self.read_error = Some(error);
                 return Ok(Vec::new());
             }
         };
+        let wr = u32::from_le_bytes(offsets[..4].try_into().unwrap());
+        let rd = u32::from_le_bytes(offsets[4..].try_into().unwrap());
         let size = self.buf_size;
         // WrOff/RdOff are bounded offsets, not unbounded counters. Never recover
         // a corrupt offset by modulo: it could turn into a multi-gigabyte read.
-        if wr >= size || self.rd_off >= size {
-            return Err(format!(
-                "RTT invalid offsets: wr={wr} rd={} size={size}",
-                self.rd_off
-            ));
+        if wr >= size || rd >= size {
+            return Err(format!("RTT invalid offsets: wr={wr} rd={rd} size={size}"));
+        }
+        if rd != self.rd_off {
+            if rd < self.rd_off {
+                self.restart = true;
+                return Err(format!(
+                    "RTT 目标已重启（RdOff {} → {rd}），需重建会话",
+                    self.rd_off
+                ));
+            }
+            // 前移 = 另一消费者在读（如 CLion 的 RTT 控制台）：跟随其游标，
+            // 交叠部分交由 CRC 过滤，不做重建。
+            self.rd_off = rd;
         }
         let mut avail = (wr + size - self.rd_off) % size;
         if avail == 0 {
             return Ok(Vec::new());
         }
-        let snapshot_bytes = avail;
         let mut frames = Vec::new();
         while avail > 0 {
             // Bounded blocks avoid long chains of CMSIS-DAP packets in one Tcl
@@ -348,13 +367,7 @@ impl RttChannel {
         // On a later error, previously ACKed frames still reach the engine and
         // a partial frame remains in the decoder for the next successful read.
         if started.elapsed() >= Duration::from_millis(25) {
-            eprintln!(
-                "[RTT] slow {} drain: {} ms, snapshot={} remaining={}",
-                self.name,
-                started.elapsed().as_millis(),
-                snapshot_bytes,
-                avail
-            );
+            self.slow_drains += 1;
         }
         for frame in &frames {
             if frame.kind != TYPE_CONFIG {
@@ -367,6 +380,41 @@ impl RttChannel {
             self.last_seq = Some(frame.seq);
         }
         Ok(frames)
+    }
+
+    /// Write the complete control frame before publishing WrOff. Partial or
+    /// failed writes stay invisible to the target; the next retry overwrites
+    /// them. Usable with a detached channel copy (source switched away, poller
+    /// destroyed): the descriptor is re-read on every attempt, so a live target
+    /// consuming the ring concurrently stays consistent.
+    pub fn send_down(
+        &mut self,
+        backend: &mut dyn DebugBackend,
+        frame: &[u8],
+    ) -> Result<bool, String> {
+        let offsets = read_exact(backend, self.descriptor + 12, 8)?;
+        let wr = u32::from_le_bytes(offsets[..4].try_into().unwrap());
+        let rd = u32::from_le_bytes(offsets[4..].try_into().unwrap());
+        if wr >= self.buf_size || rd >= self.buf_size {
+            return Err("RTT control offsets invalid".into());
+        }
+        let available = (rd + self.buf_size - wr - 1) % self.buf_size;
+        if frame.len() > available as usize {
+            return Ok(false);
+        }
+        let first = frame.len().min((self.buf_size - wr) as usize);
+        backend
+            .write_bytes(u64::from(self.buf_addr + wr), &frame[..first])
+            .map_err(|e| e.to_string())?;
+        if first < frame.len() {
+            backend
+                .write_bytes(u64::from(self.buf_addr), &frame[first..])
+                .map_err(|e| e.to_string())?;
+        }
+        backend
+            .write_u32(self.descriptor + 12, (wr + frame.len() as u32) % self.buf_size)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
     }
 }
 
@@ -438,32 +486,10 @@ impl RttPoller {
         backend: &mut dyn DebugBackend,
         frame: &[u8],
     ) -> Result<bool, String> {
-        let Some(ch) = &self.control else {
-            return Ok(false);
-        };
-        let offsets = read_exact(backend, ch.descriptor + 12, 8)?;
-        let wr = u32::from_le_bytes(offsets[..4].try_into().unwrap());
-        let rd = u32::from_le_bytes(offsets[4..].try_into().unwrap());
-        if wr >= ch.buf_size || rd >= ch.buf_size {
-            return Err("RTT control offsets invalid".into());
+        match self.control.as_mut() {
+            Some(ch) => ch.send_down(backend, frame),
+            None => Ok(false),
         }
-        let available = (rd + ch.buf_size - wr - 1) % ch.buf_size;
-        if frame.len() > available as usize {
-            return Ok(false);
-        }
-        let first = frame.len().min((ch.buf_size - wr) as usize);
-        backend
-            .write_bytes(u64::from(ch.buf_addr + wr), &frame[..first])
-            .map_err(|e| e.to_string())?;
-        if first < frame.len() {
-            backend
-                .write_bytes(u64::from(ch.buf_addr), &frame[first..])
-                .map_err(|e| e.to_string())?;
-        }
-        backend
-            .write_u32(ch.descriptor + 12, (wr + frame.len() as u32) % ch.buf_size)
-            .map_err(|e| e.to_string())?;
-        Ok(true)
     }
 
     pub fn poll(
@@ -483,6 +509,11 @@ impl RttPoller {
                         }
                     }
                     Err(error) => {
+                        if log.restart {
+                            // 目标重启同样清零了日志游标：软重试永远追不回，
+                            // 必须整体重建（scope 通道此时多半也已报重启）。
+                            return Err(error);
+                        }
                         // Scope has already been acknowledged. Return its frames
                         // even if the separate log channel fails afterwards.
                         self.log_error = Some(error);
@@ -521,6 +552,13 @@ impl SampleClock {
             self.next = Some(now.max(self.next.unwrap()));
             self.last_index = None;
         }
+    }
+    /// 只清除目标索引基准，保留时间轴位置与丢样统计：用于显式 Reset。
+    /// 目标重启后索引从新基数重新计数，若整体清零时钟，首个样本的时间戳
+    /// 会从时间轴当前位置倒回约 0（离线实测可倒退近 200ms）；清基准后
+    /// 首个样本从原时间轴继续，保持单调。
+    pub fn reset_index_base(&mut self) {
+        self.last_index = None;
     }
     pub fn is_started(&self) -> bool {
         self.next.is_some()

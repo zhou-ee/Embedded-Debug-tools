@@ -604,7 +604,7 @@ fn named_scope_survives_log_failure_and_does_not_consume_terminal() {
     assert!(p.poll(&mut b).unwrap().0.is_empty());
     assert_eq!(
         state.lock().unwrap().reads,
-        vec![(0x2000003c, 4)],
+        vec![(0x2000003c, 8)],
         "empty log channel must not be polled on every scope tick"
     );
 }
@@ -663,7 +663,7 @@ fn rtt_invalid_offsets_are_rejected_before_allocating_or_reading_ring() {
     }
     assert!(p.poll(&mut b).is_err());
     let s = state.lock().unwrap();
-    assert_eq!(s.reads, vec![(0x20000024, 4)]);
+    assert_eq!(s.reads, vec![(0x20000024, 8)], "wr+rd read in one snapshot");
     assert!(s.writes.is_empty());
 }
 #[test]
@@ -1155,4 +1155,203 @@ fn dynamic_edt_preserves_raw_integer_and_float_widths() {
         sample.values["0x20005018"],
         0x0123456789abcdefu64.to_le_bytes()
     );
+}
+
+// ===== 目标重启检测（RdOff 回退）与停止事务生命周期 =====
+
+#[test]
+fn rtt_rdoff_rollback_detects_target_restart_before_touching_ring() {
+    let data = edt_frame(1, 1, &[0; 12]);
+    let (mut b, state) = rtt_fixture(600, &data);
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    assert_eq!(p.scope.rd_off, 600);
+    {
+        let mut s = state.lock().unwrap();
+        // 目标重启：wr/rd 全部清零，环内 600..620 仍是陈旧帧
+        s.words.insert(0x20000024, 0);
+        s.words.insert(0x20000028, 0);
+        s.reads.clear();
+        s.writes.clear();
+    }
+    let error = p.poll(&mut b).unwrap_err();
+    assert!(error.contains("重启"), "restart must be named: {error}");
+    assert!(p.scope.restart);
+    let s = state.lock().unwrap();
+    // 只读了一次描述符快照：陈旧环数据未被读取，RdOff 未被 ACK——
+    // 旧 ACK/旧 RAW 没有机会进入解码与交付
+    assert_eq!(s.reads, vec![(0x20000024, 8)]);
+    assert!(s.writes.is_empty());
+}
+
+#[test]
+fn rtt_rdoff_advance_by_foreign_consumer_is_followed_without_rebuild() {
+    let data = edt_frame(1, 1, &[0; 12]);
+    let (mut b, state) = rtt_fixture(600, &data);
+    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    {
+        let mut s = state.lock().unwrap();
+        // 另一消费者（如 CLion RTT 控制台）前移了 RdOff
+        s.words.insert(0x20000028, 610);
+    }
+    let (frames, _) = p.poll(&mut b).unwrap();
+    assert!(frames.is_empty());
+    // 先同步到外部游标 610，再把剩余 10 字节排空到 wr=620
+    assert_eq!(p.scope.rd_off, 620);
+    assert!(!p.scope.restart);
+}
+
+#[test]
+fn edt_reset_preserves_timeline_monotonicity_and_loss_counter() {
+    let (mut e, _, _) = engine(true);
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: 0x20002000,
+        size: 4,
+    }]));
+    e.ingest_scope_edt(vec![
+        edt_source::Frame {
+            kind: 2,
+            seq: 0,
+            payload: edt_config(1000, &[0x20002000]),
+        },
+        edt_sample(1, &[1.0]),
+        edt_sample(2, &[2.0]),
+    ]);
+    assert_eq!(e.scope_buffer.len(), 2);
+    let lost_before = e.rtt_clock.samples_lost;
+    let t_before = e.scope_buffer[1].t;
+    e.handle_command(Command::Reset);
+    assert!(e.rtt_poller.is_none(), "stale poller must not survive Reset");
+    assert!(e.rtt_config.is_none());
+    assert!(!e.edt_stop_pending);
+    assert!(e.rtt_control_sent_at.is_none());
+    assert!(e.rtt_clock.is_started(), "timeline base must be kept");
+    // 目标重启后以新基数重新计数：时间戳必须从原时间轴继续。新 CONFIG
+    // 会先按既有逻辑 flush 旧批次（推给事件），缓冲里只留新样本。
+    e.ingest_scope_edt(vec![
+        edt_source::Frame {
+            kind: 2,
+            seq: 0,
+            payload: edt_config(1000, &[0x20002000]),
+        },
+        edt_sample(3, &[3.0]),
+    ]);
+    assert_eq!(e.scope_buffer.len(), 1);
+    assert!(
+        e.scope_buffer[0].t >= t_before,
+        "timeline went backwards after Reset: {} < {t_before}",
+        e.scope_buffer[0].t
+    );
+    assert_eq!(e.rtt_clock.samples_lost, lost_before);
+}
+
+#[test]
+fn edt_stop_is_delivered_and_pending_stays_clear() {
+    let (mut b, state) = control_fixture(0, 0);
+    let p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    let (mut e, _, events) = engine(true);
+    e.backend = Some(Box::new(b));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.rtt_poller = Some(p);
+    e.stop_edt_target();
+    assert!(!e.edt_stop_pending);
+    assert!(e.edt_stop_ctrl.is_none());
+    // 空选择帧（12B payload + 8B 头/尾）已写入下行环并发布 WrOff
+    assert_eq!(state.lock().unwrap().words[&0x20000084], 20);
+    assert!(!events
+        .try_iter()
+        .any(|v| matches!(v, Event::Log { message } if message.contains("停止命令写入失败"))));
+}
+
+#[test]
+fn edt_stop_without_control_channel_is_silent_noop() {
+    let (mut e, _, events) = engine(true);
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    // 旧固件（无 EDT_CTRL）或控制块未定位：无从停止，不得置位 pending
+    // 也不得在引擎循环里每轮刷日志
+    e.stop_edt_target();
+    assert!(!e.edt_stop_pending);
+    assert!(e.edt_stop_ctrl.is_none());
+    assert!(!events
+        .try_iter()
+        .any(|v| matches!(v, Event::Log { message } if message.contains("停止"))));
+}
+
+#[test]
+fn edt_stop_write_failure_survives_source_switch_and_is_bounded() {
+    let (mut b, state) = control_fixture(0, 0);
+    let p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    let (mut e, _, events) = engine(true);
+    e.backend = Some(Box::new(b));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.rtt_poller = Some(p);
+    // 下行缓冲写入失败：模拟传输故障
+    state.lock().unwrap().fail_write_at = Some(0x20004000);
+    e.stop_edt_target();
+    assert!(e.edt_stop_pending);
+    assert!(
+        e.edt_stop_ctrl.is_some(),
+        "control descriptor must be saved for retry"
+    );
+    // 切走数据源：poller 销毁，但停止事务不得被丢弃——目标仍在采样
+    e.handle_command(Command::SetScopeSource {
+        kind: 0,
+        port: String::new(),
+        baud: 0,
+    });
+    assert!(e.rtt_poller.is_none());
+    assert!(e.edt_stop_pending, "switching source must not abandon the stop");
+    // 有界重试：8 次失败后放弃并如实告警
+    for _ in 0..8 {
+        assert!(e.edt_stop_pending);
+        e.retry_edt_stop();
+    }
+    assert!(!e.edt_stop_pending, "retries must be bounded");
+    assert!(e.edt_stop_ctrl.is_none());
+    assert!(events
+        .try_iter()
+        .any(|v| matches!(v, Event::Log { message } if message.contains("仍在采样"))));
+}
+
+#[test]
+fn edt_stop_pending_does_not_survive_disconnect() {
+    let (mut b, state) = control_fixture(0, 0);
+    let p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    let (mut e, _, events) = engine(true);
+    e.backend = Some(Box::new(b));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.rtt_poller = Some(p);
+    state.lock().unwrap().fail_write_at = Some(0x20004000);
+    e.stop_edt_target();
+    assert!(e.edt_stop_pending);
+    e.handle_command(Command::Disconnect);
+    assert!(
+        !e.edt_stop_pending,
+        "stop intent must not leak into the next session"
+    );
+    assert!(e.edt_stop_ctrl.is_none());
+    assert!(e.backend.is_none());
+    assert!(events
+        .try_iter()
+        .any(|v| matches!(v, Event::Log { message } if message.contains("断开前停止命令未送达"))));
 }

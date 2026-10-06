@@ -64,6 +64,16 @@ __attribute__((weak)) int edt_scope_read_target(uint32_t addr, uint8_t* data, ui
     data[0] = (uint8_t)v; data[1] = (uint8_t)(v >> 8);
     return 1;
   }
+  if (size == 8 && (addr & 7u) == 0u) {
+    /* 两个对齐 32 位读 + 高位回读校验：高位稳定才采信组合。无法完全
+     * 消除撕裂（严格原子需 LDREXD），但把窗口从 8 次访问收窄到 2 次 */
+    const volatile uint32_t* w = (const volatile uint32_t*)(uintptr_t)addr;
+    uint32_t lo = w[0], hi = w[1];
+    if (hi != w[1]) { lo = w[0]; hi = w[1]; }
+    put_u32(data, lo);
+    put_u32(data + 4, hi);
+    return 1;
+  }
   const volatile uint8_t* source = (const volatile uint8_t*)(uintptr_t)addr;
   for (uint32_t i = 0; i < size; ++i) data[i] = source[i];
   return 1;
