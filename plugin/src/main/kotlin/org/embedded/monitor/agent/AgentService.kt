@@ -339,6 +339,10 @@ class AgentService(private val project: Project) : Disposable {
     /** 目标侧 edt_scope_dropped_frames 最近读值（null=固件未提供符号/尚未读到） */
     @Volatile var edtScopeTargetDrops: Long? = null
         private set
+    /** 最近一批 ScopeData 的到达时刻（引擎楔死检测：期望运行但数据流停摆
+     *  而无断连事件 = 引擎卡死不发事件，监督循环据此强制重连） */
+    @Volatile private var lastScopeDataAt: Long = 0L
+    @Volatile private var wedgeReconnects: Int = 0
     /** 下一批 scopeData 期望的 seq0（-1 = 未知/待重同步） */
     @Volatile private var lastScopeSeqNext = -1L
 
@@ -694,6 +698,26 @@ class AgentService(private val project: Project) : Disposable {
                     return@scheduleWithFixedDelay
                 }
                 if (agentRunning && (engineState == "running" || engineState == "halted")) {
+                    // 引擎楔死检测：期望示波运行、此前有数据流、非暂停态，
+                    // 但 >10s 无任何 ScopeData 且无断连事件 = 引擎卡死不发事件
+                    // （活体取证：引擎线程楔死在内核等待，engineState 停留 running
+                    // 使监督循环全盲）——强制重连，V1.2.67 的僵尸共存让楔死引擎
+                    // 可被绕开。阈值从 Connected/每批数据刷新。
+                    val scopeWanted = desiredRunning.get() && currentEffectiveBackend.isNotBlank()
+                    val paused = isHaltedByDebug || isScopePaused ||
+                        org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
+                    val idleMs = System.currentTimeMillis() - lastScopeDataAt
+                    if (scopeWanted && lastScopeDataAt > 0 && idleMs > 10_000 && !paused &&
+                        lastScopeSeqNext >= 0) {
+                        wedgeReconnects++
+                        logLine("引擎 $idleMs ms 未产出任何示波样本且无断连事件——判定楔死，强制重建（第 $wedgeReconnects 次）")
+                        engineState = "connecting"
+                        lastStateChangeAt = System.currentTimeMillis()
+                        connectEngine(supervised = true).whenComplete { _, err ->
+                            if (err != null) logLine("楔死重建失败: ${extractError(err) ?: err.message}")
+                        }
+                        return@scheduleWithFixedDelay
+                    }
                     reconnectAttempts.set(0)
                     debugExitedStreak = 0
                     return@scheduleWithFixedDelay
@@ -1647,6 +1671,7 @@ class AgentService(private val project: Project) : Disposable {
                 lastEngineError = null
                 logLine("已连接: ${ev.description}" + if (isDebuggerPaused) "（目标当前处于暂停态）" else "")
                 isNewEngineSession = true
+                lastScopeDataAt = System.currentTimeMillis()
                 // 数据源必须显式重发：新 Agent 会话的引擎默认 SWD（kind=0），
                 // 用户持久化的 RTT/UART 选择若不下发，冷启动会以 SWD 源采样
                 //（慢+大量空档），直到手动切换数据源才恢复
@@ -1674,6 +1699,7 @@ class AgentService(private val project: Project) : Disposable {
                     synchronized(this) {
                         _actualWatchRateHz = 0.0
                         edtScopeTargetDrops = null
+                        lastScopeDataAt = 0
                         watchRateWindowStart = 0
                         watchRateWindowCount = 0
                         lastWatchFrameTime = 0
@@ -1806,6 +1832,8 @@ class AgentService(private val project: Project) : Disposable {
                             lastScopeSeqNext = seq0 + ev.samples.size
                         }
                         ev.targetDrops?.let { edtScopeTargetDrops = it }
+                        lastScopeDataAt = System.currentTimeMillis()
+                        wedgeReconnects = 0
                         // 键映射一次构建（引擎键格式 "0x%08x" 恒定）：每样本直接用
                         // 原始 values 查表，免去逐样本 removePrefix/toLongOrNull 的
                         // 字符串分配与重复十六进制解析（1kHz 时 ~3000 次/秒）
