@@ -598,11 +598,13 @@ impl Engine {
                     .is_some_and(|b| b.scope_stream_active());
             // UART 源生命周期独立于 DebugBackend：OpenOCD 致命错误移除
             // backend 后，健康的 COM 仍须继续读取/保活/下发（否则"不服务
-            // 却独占 COM"）——审查问题 3
-            let uart_alive = self.scope_source_kind == 2 && self.uart_source.is_some();
-            if self.backend.is_some() || uart_alive {
-                // UART 健康时空目标也算"活跃"：CONFIG ACK/日志摄取依赖轮询
-                let scope_active = !self.scope_targets.is_empty() || uart_alive;
+            // 却独占 COM"）；句柄被故障丢弃后，**重开入口也必须保持调度**
+            // ——用"用户请求的 UART 会话"驱动恢复，而非"当前是否持有句柄"
+            //（审查问题 2/3）
+            let uart_session = self.scope_source_kind == 2;
+            if self.backend.is_some() || uart_session {
+                // UART 会话内空目标也算"活跃"：CONFIG ACK/日志摄取依赖轮询
+                let scope_active = !self.scope_targets.is_empty() || uart_session;
 
                 // 1. 变量监视（2/5/10/15Hz）：单次读取开销极小（~1-2ms），优先按时执行，
                 //    避免被 20~40ms 的示波突发阻塞窗口抢先占用导致监视节拍被强制推迟数十毫秒。
@@ -2090,9 +2092,10 @@ impl Engine {
     /// 按通道顺序映射到 scope_targets，转为与 SWD 路径相同的 ScopeSample 流。
     /// 时间戳按目标采样计数与 CONFIG 采样率铺排。
     fn sample_scope_edt(&mut self) {
-        if self.scope_targets.is_empty() {
-            return;
-        }
+        // 空目标同样进入内层：CONFIG ACK/日志/错误帧摄取依赖轮询（空选择
+        // 的停止确认），内层的 SCOPE 帧分支已按目标列表门禁样本转换。
+        // 此前在此早退既读不到 ACK，又不推进 next_scope——主循环把过期
+        // 截止时间反复纳入 next_due 造成 ~93% CPU 空转（隔离实测）。
         // 仅捕获 unwinding panic；abort/OOM/进程被强杀不会执行这里。
         // 通道描述符校验限制分配规模，进程退出由 OpenOCD guardian 清理。
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2262,6 +2265,9 @@ impl Engine {
                 // 错误/空读时，空读清零会让退避永远停在首档（重开风暴）
                 if !out.0.is_empty() || !out.1.is_empty() {
                     self.uart_fail_streak = 0;
+                    // 健康接收同样复位 995 连击：否则零散错误跨会话累计，
+                    // 第 20 个孤立错误会误关一个已恢复的链路（审查问题 5）
+                    self.uart_995_streak = 0;
                     self.last_edt_frame_at = Some(Instant::now());
                 }
                 out

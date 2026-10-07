@@ -85,6 +85,10 @@ pub struct Session {
     zombie_pumps: Mutex<Vec<ZombiePump>>,
     /// 当前泵的 (是否拥有探针, 弃养标志)——shutdown_engine 超时转入僵尸表用
     pump_meta: Mutex<Option<(bool, bool, std::sync::Arc<std::sync::atomic::AtomicBool>)>>,
+    /// 当前引擎生命周期内是否下发过 UART 源命令（保守所有权：运行中切换到
+    /// UART 后旧引擎可能持有独占 COM——连接时快照会漏记，审查问题 3）。
+    /// 新引擎创建时复位；入僵尸表时随条目保留。
+    pump_uart_used: std::sync::atomic::AtomicBool,
 }
 
 impl Session {
@@ -110,6 +114,7 @@ impl Session {
             uart_baud: Mutex::new(921600),
             zombie_pumps: Mutex::new(Vec::new()),
             pump_meta: Mutex::new(None),
+            pump_uart_used: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -127,8 +132,11 @@ impl Session {
             || (params.kind == BackendKind::Openocd && !params.attach_only);
         // UART 源以独占模式（share mode 0）打开 COM：旧引擎可能仍持有句柄时
         // 不得放行新引擎（新打开必然 sharing violation 且无人能回收旧句柄）
-        let owns_uart = *self.scope_source.lock() == 2;
+        let owns_uart = *self.scope_source.lock() == 2
+            || self.pump_uart_used.load(std::sync::atomic::Ordering::SeqCst);
         self.reap_zombie_pumps(!(owns_probe || owns_uart))?;
+        self.pump_uart_used
+            .store(false, std::sync::atomic::Ordering::SeqCst); // 新引擎重新累计
         let gen = self
             .shared
             .generation
@@ -256,17 +264,21 @@ impl Session {
                     ENGINE_SHUTDOWN_TIMEOUT
                 ));
                 let meta = self.pump_meta.lock().take();
+                // owns_uart 取本引擎生命周期的保守标志：连接时快照漏记
+                // 运行中切换（审查问题 3）
+                let owns_uart_zombie =
+                    self.pump_uart_used.load(std::sync::atomic::Ordering::SeqCst);
                 self.zombie_pumps.lock().push(match meta {
-                    Some((owns, owns_u, flag)) => ZombiePump {
+                    Some((owns, _owns_u, flag)) => ZombiePump {
                         join: handle,
                         owns_probe: owns,
-                        owns_uart: owns_u,
+                        owns_uart: owns_uart_zombie,
                         abandoned: flag,
                     },
                     None => ZombiePump {
                         join: handle,
                         owns_probe: false,
-                        owns_uart: false,
+                        owns_uart: owns_uart_zombie,
                         abandoned: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     },
                 });
@@ -429,6 +441,12 @@ impl Session {
                     other => return Err(format!("未知数据源: {other}（swd / rtt / uart）")),
                 };
                 *self.scope_source.lock() = k;
+                // 保守所有权：UART 命令一旦下发即视为"该引擎可能持有独占
+                // COM"，直到引擎退出（无释放确认事件，不回退）
+                if k == 2 {
+                    self.pump_uart_used
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 // UART 源的 COM 口与波特率必须透传（此前丢弃导致 open("") 永远失败）
                 let port = p
                     .get("port")

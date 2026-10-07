@@ -778,7 +778,8 @@ class AgentService(private val project: Project) : Disposable {
                     return@scheduleWithFixedDelay
                 }
                 // 关键防护 2：若当前后端为 openocd attach-only 且 CLion 调试已停止，严禁触发监督重连
-                if (isOpenOcdDebugExited()) {
+                // （统一退出判定：仅真实附属过调试会话参与；候选窗口内不判退）
+                if (confirmDebugExited()) {
                     debugExitedStreak++
                     if (debugExitedStreak >= 5) {
                         // 连续 ≥10s 确认调试确已退出（而非重启窗口）
@@ -1301,13 +1302,9 @@ class AgentService(private val project: Project) : Disposable {
                 (engineState == "running" || engineState == "halted" || engineState == "connecting")) {
                 // 调试重启（烧录+复位）窗口内旧会话已停、新会话未注册，
                 // isDebuggingActive 短暂变 false——单拍命中即清空连接意图
-                // 会误杀自动恢复，须持续 ≥10s 才判定真退出。
-                // 只认**真实附属过的调试会话**（isAttachedToDebugSession）：
-                // 仅因后台 OpenOCD 监听路由为 attach-only 的会话（如 UART 源
-                // 独立运行）不是调试退出，不得进入退出候选（审查问题 8a）
-                val now = System.currentTimeMillis()
-                if (openOcdExitPendingSince == 0L) openOcdExitPendingSince = now
-                if (now - openOcdExitPendingSince >= 10_000) {
+                // 会误杀自动恢复。统一退出判定：只认真实附属过的调试会话、
+                // 候选时间为 0 时启动计时、持续 ≥10s 才判定真退出
+                if (confirmDebugExited()) {
                     cancelConnectWatchdog()
                     desiredRunning.set(false)
                     hasConnectedOnce.set(false)
@@ -1317,7 +1314,9 @@ class AgentService(private val project: Project) : Disposable {
                     openOcdExitPendingSince = 0
                 }
             } else {
-                openOcdExitPendingSince = 0
+                // 有活动调试（含暂停）或非调试退出场景：候选计时由
+                // confirmDebugExited 内部管理/清除
+                confirmDebugExited()
             }
         }
     }
@@ -1617,8 +1616,33 @@ class AgentService(private val project: Project) : Disposable {
     fun isOpenOcdDebugExited(): Boolean {
         val isDebugging = org.embedded.monitor.cmake.OpenOcdConfigReader.isDebuggingActive(project)
         return currentEffectiveBackend == "openocd" &&
-            (currentEffectiveAttachOnly || isAttachedToDebugSession) &&
+            isAttachedToDebugSession &&
             (!isDebugging || attachedSessions.isEmpty())
+    }
+
+    /**
+     * 统一调试退出判定（State/Disconnected/监督器/无调试分支共用）：
+     * - 任何活动调试会话（**含暂停态**）即取消退出候选；
+     * - 从未真实附属调试会话（如仅后台 OpenOCD 监听路由的 attach-only）
+     *   不存在"调试退出"——UART 独立会话的恢复意图不被误清；
+     * - 候选时间为 0 时**启动**候选计时，而非宣告窗口已满；
+     * - 持续 ≥10s 无活动调试才确认退出。
+     * 事件顺序（fatal 先 State 后 Disconnected）由两处共用本判定保证一致。
+     */
+    private fun confirmDebugExited(): Boolean {
+        if (org.embedded.monitor.cmake.OpenOcdConfigReader.isDebuggingActive(project) ||
+            attachedSessions.any { !it.isStopped }
+        ) {
+            openOcdExitPendingSince = 0L
+            return false
+        }
+        if (!isAttachedToDebugSession) {
+            openOcdExitPendingSince = 0L
+            return false
+        }
+        val now = System.currentTimeMillis()
+        if (openOcdExitPendingSince == 0L) openOcdExitPendingSince = now
+        return now - openOcdExitPendingSince >= 10_000
     }
 
     private fun doConnectEngine(supervised: Boolean = false): CompletableFuture<Void> {
@@ -1781,12 +1805,9 @@ class AgentService(private val project: Project) : Disposable {
             }
             is EngineEvent.Disconnected -> {
                 cancelConnectWatchdog()
-                // 退出判定与无调试分支同规则：候选窗口未满 10s 前不得清
-                // 恢复意图（调试重启的短暂空窗由此穿越）
-                val isOpenOcdDebugExited = isAttachedToDebugSession && isOpenOcdDebugExited() &&
-                    (openOcdExitPendingSince == 0L ||
-                        System.currentTimeMillis() - openOcdExitPendingSince >= 10_000)
-                if (!desiredRunning.get() || isOpenOcdDebugExited) {
+                // 退出判定统一走 confirmDebugExited（候选时间为 0 时启动
+                // 计时而非宣告窗口已满）
+                if (!desiredRunning.get() || confirmDebugExited()) {
                     desiredRunning.set(false)
                     hasConnectedOnce.set(false)
                     isAttachedToDebugSession = false
@@ -1807,7 +1828,7 @@ class AgentService(private val project: Project) : Disposable {
                         lastScopeFrameTime = 0
                     }
                     logLine("已断开: ${ev.reason}")
-                    if (isOpenOcdDebugExited) {
+                    if (confirmDebugExited()) {
                         val client = clientRef.get()
                         client?.let {
                             ApplicationManager.getApplication().executeOnPooledThread {
@@ -1859,7 +1880,10 @@ class AgentService(private val project: Project) : Disposable {
                         sampleWatchOnceOnPause()
                     }
                 } else if (ev.state == "disconnected") {
-                    if (!desiredRunning.get() || isOpenOcdDebugExited) {
+                    // State 事件先于 Disconnected 到达：同样必须走统一退出
+                    // 判定（含 10s 候选窗口），否则宽限期在先到事件上失效
+                    //（审查问题 4）
+                    if (!desiredRunning.get() || confirmDebugExited()) {
                         desiredRunning.set(false)
                         hasConnectedOnce.set(false)
                         isAttachedToDebugSession = false
