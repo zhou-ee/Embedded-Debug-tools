@@ -1,5 +1,10 @@
 # Changelog
 
+## [V1.2.75] — 暂停清空恢复与 UART 读中止瞬态化
+
+- 插件：调试会话在**断点暂停态直接停止**时，暂停期间被清空的示波目标从未还原——示波面板从此空白（Watch 正常），与"Watch 刷新而示波不动"的实测症状吻合。修复：调试停止后恢复示波目标（pushScopeTargets）。
+- Agent：UART 读中止（os error 995，USB 串口驱动偶发）此前按致命处理丢弃串口源，触发重开+选择重发振荡；改为保留句柄短退避重试（真机事件流确认数据在重建循环间自动恢复，振荡本身降低体验）。
+
 ## [V1.2.74] — UART 源接入连接链路：Watch 面板源切换与 sim 承载
 
 - [P1] UART 源未接入连接链路：`determineEffectiveBackend` 无 UART 分支——无调试/无 OpenOCD 时按 probe-rs 连接（无探针即失败），引擎起不来，UART 源无数据。修复：示波数据源为 UART 且非调试态时以 **sim 后端承载引擎**（COM 口独立于 DebugBackend 工作，示波/Watch/日志全部经 UART；调试态仍 openocd attach-only 与 GDB 共存）。

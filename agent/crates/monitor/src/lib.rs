@@ -2123,6 +2123,17 @@ impl Engine {
             {
                 self.rtt_clock.reset_index_base();
             }
+            // UART 读中止（os error 995，USB 串口驱动偶发）：句柄仍有效，
+            // 保留源短退避重试——丢弃会触发重开+选择重发的振荡
+            if self.scope_source_kind == 2
+                && self.uart_source.is_some()
+                && e.contains("995")
+            {
+                self.rtt_scan_fail_streak += 1;
+                self.next_scope =
+                    Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
+                return;
+            }
             self.rtt_poller = None;
             // 死掉的串口句柄必须丢弃才能重新 open（RTT 路径此字段本为 None）
             self.uart_source = None;

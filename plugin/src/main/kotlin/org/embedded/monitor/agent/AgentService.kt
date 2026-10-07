@@ -1163,6 +1163,9 @@ class AgentService(private val project: Project) : Disposable {
                 disconnectEngine()
                 lastEngineError = null
             }
+            // 恢复示波目标：断点暂停时曾清空（避免打扰 GDB），若调试在
+            // 暂停态直接停止则从未还原——示波面板将永远空白
+            pushScopeTargets()
         }
     }
 
