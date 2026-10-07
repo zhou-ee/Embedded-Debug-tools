@@ -358,6 +358,11 @@ struct Engine {
     rtt_scan_fail_streak: u32,
     /// UART 读失败重开计数（独立于 RTT 扫描失败；成功后复位）
     uart_fail_streak: u32,
+    /// EDT 帧摄取丢弃原因计数（冻结取证：区分"没帧到"与"帧到了被丢"）
+    edt_drop_noconfig: u32,
+    edt_drop_gen: u32,
+    edt_drop_size: u32,
+    edt_drop_dup: u32,
     edt_stop_pending: bool,
     /// 切换数据源会销毁 poller，但目标端仍在采样；把控制通道描述符留下，
     /// 停止帧可经同一后端继续投递，不必让目标采样到缓冲溢出。
@@ -471,6 +476,10 @@ impl Engine {
             rtt_control_sent_at: None,
             rtt_scan_fail_streak: 0,
             uart_fail_streak: 0,
+            edt_drop_noconfig: 0,
+            edt_drop_gen: 0,
+            edt_drop_size: 0,
+            edt_drop_dup: 0,
             edt_stop_pending: false,
             edt_stop_ctrl: None,
             edt_stop_attempts: 0,
@@ -955,6 +964,10 @@ impl Engine {
                 self.uart_baud = baud;
                 self.rtt_scan_fail_streak = 0;
                 self.uart_fail_streak = 0;
+                self.edt_drop_noconfig = 0;
+                self.edt_drop_gen = 0;
+                self.edt_drop_size = 0;
+                self.edt_drop_dup = 0;
                 self.rebuild_edt_channel_map();
                 self.next_scope = Instant::now();
             }
@@ -1113,6 +1126,10 @@ impl Engine {
                     "edtGeneration": self.rtt_config.as_ref().and_then(|c| c.generation),
                     "edtRequestedGeneration": self.rtt_request_generation,
                     "edtControlPending": self.rtt_selection_dirty,
+                    "edtDropNoConfig": self.edt_drop_noconfig,
+                    "edtDropGen": self.edt_drop_gen,
+                    "edtDropSize": self.edt_drop_size,
+                    "edtDropDup": self.edt_drop_dup,
                     "edtUnmappedTargets": self.scope_targets.iter().zip(&self.rtt_target_channels)
                         .filter_map(|(target, channel)| channel.is_none().then_some(target.addr)).collect::<Vec<_>>(),
                     "extractUs": self.perf_extract_us,
@@ -2173,8 +2190,13 @@ impl Engine {
                 if self.uart_fail_streak == 20 || self.uart_fail_streak.is_multiple_of(100) {
                     self.emit(Event::Log {
                         message: format!(
-                            "EDT Scope Stream：串口读取持续失败（已重开 {} 次）——USB 适配器可能已掉线，恢复后自动重连",
-                            self.uart_fail_streak
+                            "EDT Scope Stream：串口读取持续失败（已重开 {} 次；累计摄取 {} 帧，丢弃：无配置 {}/代际 {}/尺寸 {}/重复 {}）——USB 适配器可能已掉线，恢复后自动重连",
+                            self.uart_fail_streak,
+                            self.perf_frames,
+                            self.edt_drop_noconfig,
+                            self.edt_drop_gen,
+                            self.edt_drop_size,
+                            self.edt_drop_dup
                         ),
                     });
                 }
@@ -2624,6 +2646,7 @@ impl Engine {
                         continue;
                     }
                     let Some(config) = &self.rtt_config else {
+                        self.edt_drop_noconfig = self.edt_drop_noconfig.saturating_add(1);
                         continue;
                     };
                     let (index, data) = if f.kind == edt_source::TYPE_SCOPE_RAW {
@@ -2639,6 +2662,7 @@ impl Engine {
                                     .is_some_and(|p| p.control.is_some())
                                 && generation != self.rtt_request_generation)
                         {
+                            self.edt_drop_gen = self.edt_drop_gen.saturating_add(1);
                             continue;
                         }
                         (
@@ -2663,9 +2687,11 @@ impl Engine {
                         (None, f.payload.as_slice())
                     };
                     if data.is_empty() || data.len() != config.sizes.iter().sum::<u32>() as usize {
+                        self.edt_drop_size = self.edt_drop_size.saturating_add(1);
                         continue;
                     }
                     let Some(t) = self.rtt_clock.sample(now_epoch, self.rtt_rate_hz, index) else {
+                        self.edt_drop_dup = self.edt_drop_dup.saturating_add(1);
                         continue;
                     };
                     let mut values = HashMap::with_capacity(self.scope_targets.len());

@@ -113,6 +113,11 @@ impl UartSource {
             if SetCommTimeouts(handle, &to) == 0 {
                 return Err("SetCommTimeouts 失败".into());
             }
+            // 驱动内部缓冲默认仅 ~4KB：92KB/s 数据流下引擎循环停顿 >40ms
+            // （GC/调度/EDT 抖动）即溢出丢字节——扩到 64KB（≈700ms 裕量）。
+            // 这也是"跑一段时间后卡死"的贡献因子：溢出→半帧→CRC 失败链。
+            use windows_sys::Win32::Devices::Communication::SetupComm;
+            let _ = SetupComm(handle, 65536, 65536);
             // 清掉上次会话遗留的错误状态与残留字节（CDC 僵尸态的打开侧兜底）
             use windows_sys::Win32::Devices::Communication::{
                 PurgeComm, PURGE_RXABORT, PURGE_RXCLEAR, PURGE_TXABORT, PURGE_TXCLEAR,
