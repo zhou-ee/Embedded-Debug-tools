@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "debug-core"
-version = "1.2.75"
+version = "1.2.76"
 dependencies = [
  "nusb",
  "parking_lot",
@@ -523,7 +523,7 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
 name = "elf-info"
-version = "1.2.75"
+version = "1.2.76"
 dependencies = [
  "cpp_demangle",
  "gimli 0.31.1",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "embedded-clion-agent"
-version = "1.2.75"
+version = "1.2.76"
 dependencies = [
  "crossbeam-channel",
  "debug-core",
@@ -543,6 +543,7 @@ dependencies = [
  "parking_lot",
  "serde_json",
  "windows-sys 0.59.0",
+ "winreg",
 ]
 
 [[package]]
@@ -1123,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "monitor"
-version = "1.2.75"
+version = "1.2.76"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
@@ -1750,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "svd-info"
-version = "1.2.75"
+version = "1.2.76"
 dependencies = [
  "serde",
  "svd-parser",
@@ -2227,6 +2228,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winreg"
+version = "0.55.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb5a765337c50e9ec252c2069be9bf91c7df47afb103b642ba3a53bf8101be97"
+dependencies = [
+ "cfg-if",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -140,12 +140,62 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             val kind = when (selectedIndex) {
                 1 -> "rtt"; 2 -> "uart"; else -> "swd"
             }
+            updateUartControlsVisibility(kind)
             val ok = service.setScopeSource(kind)
             if (!ok && kind != "swd") {
                 service.notify("数据源切换失败（引擎未连接或源暂不可用）", com.intellij.notification.NotificationType.WARNING)
             }
         }
     }
+
+    /** UART 子控件可见性：源=UART 时显示串口号/波特率选择。 */
+    private fun updateUartControlsVisibility(kind: String) {
+        val show = kind == "uart"
+        uartPortCombo.isVisible = show
+        uartBaudCombo.isVisible = show
+        uartPortLabel.isVisible = show
+        revalidate(); repaint()
+    }
+    /** UART 串口号：下拉列出系统串口，亦可手输（agent 经注册表枚举） */
+    private val uartPortCombo = JComboBox<String>().apply {
+        isEditable = true
+        preferredSize = Dimension(JBUI.scale(88), JBUI.scale(22))
+        font = JBFont.label().deriveFont(10.5f)
+        toolTipText = "UART 串口号（可手输；下拉枚举系统串口）"
+        isVisible = false
+        addItemListener {
+            if (it.stateChange == java.awt.event.ItemEvent.SELECTED) applyUartPortBaud()
+        }
+    }
+    private val uartPortLabel = JBLabel("串口").apply {
+        font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY
+        isVisible = false
+    }
+    private val uartBaudCombo = JComboBox(arrayOf("921600", "460800", "230400", "115200")).apply {
+        isEditable = true
+        preferredSize = Dimension(JBUI.scale(80), JBUI.scale(22))
+        font = JBFont.label().deriveFont(10.5f)
+        toolTipText = "UART 波特率（下位机固件匹配）"
+        isVisible = false
+        addItemListener {
+            if (it.stateChange == java.awt.event.ItemEvent.SELECTED) applyUartPortBaud()
+        }
+    }
+
+    /** 应用端口/波特率：持久化 + 源为 UART 时重发（驱动重开串口）。 */
+    private fun applyUartPortBaud() {
+        val port = (uartPortCombo.selectedItem as? String)?.trim().orEmpty()
+        val baud = (uartBaudCombo.selectedItem as? String)?.toIntOrNull() ?: 921600
+        if (port.isEmpty()) return
+        runCatching {
+            settings.setScopeSerialPort(port)
+            settings.setScopeSerialBaud(baud)
+        }
+        if (settings.scopeSource == "uart") {
+            service.setScopeSource("uart")
+        }
+    }
+
     private val displayModeCombo = JComboBox(arrayOf("连线", "散点", "阶梯", "平滑")).apply {
         preferredSize = Dimension(JBUI.scale(72), JBUI.scale(22))
         font = JBFont.label().deriveFont(10.5f)
@@ -175,6 +225,30 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         border = BorderFactory.createEmptyBorder(2, 2, 2, 2)
         scopeSourceCombo.selectedIndex = when (settings.scopeSource) {
             "rtt" -> 1; "uart" -> 2; else -> 0
+        }
+        uartPortCombo.selectedItem = settings.scopeSerialPort.ifEmpty { "COM5" }
+        uartBaudCombo.selectedItem = settings.scopeSerialBaud.toString()
+        updateUartControlsVisibility(settings.scopeSource)
+        // 面板间同步：另一面板切换源时更新本下拉（避免双向监听回环）
+        service.scopeSourceListeners.add { kind ->
+            javax.swing.SwingUtilities.invokeLater {
+                val idx = when (kind) { "rtt" -> 1; "uart" -> 2; else -> 0 }
+                if (scopeSourceCombo.selectedIndex != idx) scopeSourceCombo.selectedIndex = idx
+            }
+        }
+        // 枚举系统串口（后台请求 agent，不阻塞 EDT）
+        com.intellij.util.ui.update.UiNotifyConnector.doWhenFirstShown(uartPortCombo) {
+            ApplicationManager.getApplication().executeOnPooledThread {
+                val ports = service.listUartPorts()
+                if (ports.isNotEmpty()) {
+                    javax.swing.SwingUtilities.invokeLater {
+                        val current = uartPortCombo.selectedItem as? String
+                        uartPortCombo.removeAllItems()
+                        ports.forEach { uartPortCombo.addItem(it) }
+                        current?.let { uartPortCombo.selectedItem = it }
+                    }
+                }
+            }
         }
         val numEditor = JSpinner.NumberEditor(freqSpinner, "#")
         freqSpinner.editor = numEditor
@@ -337,6 +411,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
         bar2.add(JBLabel("数据源").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar2.add(scopeSourceCombo)
+        bar2.add(uartPortLabel)
+        bar2.add(uartPortCombo)
+        bar2.add(uartBaudCombo)
         bar2.add(JBLabel("显示").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar2.add(displayModeCombo)
         bar2.add(JBLabel("时间轴").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })

@@ -551,6 +551,13 @@ impl Session {
                 let _ = cmd_tx.send(Command::SetPollSuppression { enabled });
                 self.send(response_ok(id, Value::Null));
             }
+            "list_uart_ports" => {
+                let ports = list_serial_ports();
+                self.send(response_ok(
+                    id,
+                    serde_json::json!({ "ports": ports }),
+                ));
+            }
             "check_bandwidth" => {
                 let targets: Vec<(u64, u64)> =
                     serde_json::from_value(p.get("targets").cloned().ok_or("缺少 targets")?)
@@ -895,6 +902,27 @@ fn read_line_limited(reader: &mut impl BufRead, out: &mut String) -> std::io::Re
         ));
     }
     Ok(n)
+}
+
+/// 枚举系统串口（注册表 SERIALCOMM：数据即 DOS 端口名）。
+#[cfg(windows)]
+fn list_serial_ports() -> Vec<String> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    let mut out = Vec::new();
+    if let Ok(key) = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(r"HARDWARE\DEVICEMAP\SERIALCOMM", KEY_READ)
+    {
+        for (_, val) in key.enum_values().flatten() {
+            out.push(val.to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(not(windows))]
+fn list_serial_ports() -> Vec<String> {
+    Vec::new()
 }
 
 /// attach-only 预检：OpenOCD Tcl RPC 端口是否已监听（避免引擎退化为 spawn 抢占 probe）。

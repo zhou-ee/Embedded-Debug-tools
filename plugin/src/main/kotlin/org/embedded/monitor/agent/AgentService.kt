@@ -392,15 +392,43 @@ class AgentService(private val project: Project) : Disposable {
     /** 引擎日志事件监听器（实时日志面板等订阅） */
     val logListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
 
-    /** 切换示波数据源（swd / rtt；uart 待硬件接入后由 agent 支持并在此透传） */
+    /** 切换示波数据源（swd / rtt / uart）。UART 源可独立打开：引擎未起时
+     *  自动拉起（UART 源路由到 sim 承载，数据经 COM 口，无需 SWD/探针）。 */
     fun setScopeSource(kind: String): Boolean {
+        // 设置先持久化：引擎未起时选择也不丢失（连接流程自动应用）
+        runCatching { settings.setScopeSource(kind) }
+        // 引擎未运行 → 独立拉起（UART 源经 determineEffectiveBackend 路由 sim）
+        if (!desiredRunning.get() || clientRef.get() == null || !agentRunning) {
+            connectEngine(supervised = false)
+        }
         val client = clientRef.get() ?: return false
+        val params = JsonObject().apply { addProperty("kind", kind) }
+        if (kind == "uart") {
+            params.addProperty("port", settings.scopeSerialPort)
+            params.addProperty("baud", settings.scopeSerialBaud)
+        }
         val resp = runCatching {
-            client.requestSync("set_scope_source", JsonObject().apply { addProperty("kind", kind) }, 4000)
+            client.requestSync("set_scope_source", params, 4000)
         }.getOrNull() ?: return false
         val ok = resp.get("ok")?.asBoolean ?: false
-        if (ok) runCatching { settings.setScopeSource(kind) }
+        if (ok) {
+            scopeSourceListeners.forEach { runCatching { it(kind) } }
+        }
         return ok
+    }
+
+    /** 数据源变更监听（面板间同步：示波器/实时变量监视共用同一全局源） */
+    val scopeSourceListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
+
+    /** 枚举系统可用串口（agent 经注册表 SERIALCOMM 读取）。 */
+    fun listUartPorts(): List<String> {
+        val client = clientRef.get() ?: return emptyList()
+        val resp = runCatching {
+            client.requestSync("list_uart_ports", JsonObject(), 2000)
+        }.getOrNull() ?: return emptyList()
+        if (resp.get("ok")?.asBoolean != true) return emptyList()
+        val arr = resp.get("result")?.asJsonObject?.get("ports")?.asJsonArray ?: return emptyList()
+        return arr.map { it.asString }
     }
 
     /** 最近引擎日志（面板初始化时回填） */

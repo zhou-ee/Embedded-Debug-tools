@@ -568,6 +568,13 @@ class LiveWatchPanel(private val project: Project) :
         sourceCombo.selectedIndex = when (settings.scopeSource) {
             "rtt" -> 1; "uart" -> 2; else -> 0
         }
+        // 面板间同步：示波器面板切换源时更新本下拉
+        service.scopeSourceListeners.add { kind ->
+            java.awt.EventQueue.invokeLater {
+                val idx = when (kind) { "rtt" -> 1; "uart" -> 2; else -> 0 }
+                if (sourceCombo.selectedIndex != idx) sourceCombo.selectedIndex = idx
+            }
+        }
     }
 
     private val uiTimer = Timer((1000.0 / watchRefreshFreq).roundToInt()) { tick() }
