@@ -10,6 +10,10 @@
   EDT_ARM_GCC=<路径> python scripts/edt_arm_syntax_check.py
   python scripts/edt_arm_syntax_check.py <gcc 路径>
 
+edt_scope.c 经 edt_uart.h 依赖 STM32 HAL 头；额外 include 目录（os.pathsep
+分隔）通过 EDT_ARM_SYNTAX_INC 提供，例如：
+  EDT_ARM_SYNTAX_INC="<工程>/Drivers/STM32G4xx_HAL_Driver/Inc;<工程>/Drivers/CMSIS/Device/ST/STM32G4xx/Include;<工程>/Drivers/CMSIS/Include"
+
 退出码 0 = 目标工具链语法检查通过。
 """
 import os
@@ -50,8 +54,17 @@ def main() -> int:
         "-Werror",
         "-I",
         INC,
-        SRC,
     ]
+    extra = os.environ.get("EDT_ARM_SYNTAX_INC")
+    if extra:
+        for d in extra.split(os.pathsep):
+            if d:
+                cmd += ["-I", d]
+    defs = os.environ.get("EDT_ARM_SYNTAX_DEFS", "STM32G431xx,USE_HAL_DRIVER")
+    for d in defs.split(","):
+        if d:
+            cmd += ["-D", d.strip()]
+    cmd.append(SRC)
     print(">", " ".join(cmd))
     done = subprocess.run(cmd, capture_output=True, text=True)
     sys.stdout.write(done.stderr or "")

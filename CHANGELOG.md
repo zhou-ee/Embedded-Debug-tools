@@ -1,5 +1,14 @@
 # Changelog
 
+## [V1.2.77] — UART 下行 ISR 轻量化与目标冻结修复（真机定位）
+
+- [P1] 目标冻结根因（真机 1KB 主栈实测复现）：UART 下行帧此前在 ISR 回调链内联解析——`control_parse`→`apply_selection`→`control_error`→`send_frame`（RTT 写 + 阻塞 TX）全在中断态，深调用栈溢出 1KB 主栈即冻结核心（halt 后 sample_index 呈静态垃圾值）。修复：ISR 只入环形缓冲（PYRo 驱动回调链约定"中断态仅缓冲"），`edt_uart_poll_control()` 由 `edt_scope_task` 在主循环任务态排空喂解析；主栈 0x400→0x800。
+- [P2] RX 静默死亡：主循环阻塞 TX（`HAL_UART_Transmit`）持有 HAL 锁期间，ISR 内 `ReceiveToIdle_IT` 重挂返回 BUSY 被忽略——此后 RX 永久失联。修复：`try_rearm` 失败置 pending，`poll_rx`（任务态）补挂。
+- [P2] 纯 UART 会话任务停摆：`send_frame` 成功语义只看 RTT 写结果——无 RTT 消费者时 RTT 满转 SKIP，CONFIG 永远"失败"，任务在 CONFIG 门早退、示波帧/日志/样本索引全部停摆（真机实测：SELECT 生效后 sample_index 恒 0、UART 回显全是 CONFIG 重试洪泛）。修复：RTT 与 UART 任一路接受即成功。
+- 真机验证：SELECT 下发 → 目标 `generation=0x5678`、`ch_addr=0x2000009c/0xa0` 精确生效，UART 镜像帧流回传（43KB/0.5s）。
+- agent：串口枚举（注册表 SERIALCOMM）+ 未配置端口时自动取首个系统串口。
+- `COM5` 为 DAPLink 调试器 CDC 虚拟串口（VID 0D28），非独立 USB-UART 适配器；DAPLink CDC 在调试器重插拔后可能消失（注册表残影、设备不存在），需物理重插恢复。
+
 ## [V1.2.75] — 暂停清空恢复与 UART 读中止瞬态化
 
 - 插件：调试会话在**断点暂停态直接停止**时，暂停期间被清空的示波目标从未还原——示波面板从此空白（Watch 正常），与"Watch 刷新而示波不动"的实测症状吻合。修复：调试停止后恢复示波目标（pushScopeTargets）。

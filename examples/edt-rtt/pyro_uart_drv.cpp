@@ -61,20 +61,45 @@ void uart_drv_t::enable_rx()
     (void)HAL_UARTEx_ReceiveToIdle_IT(_huart, _rx_buf, sizeof(_rx_buf));
 }
 
+void uart_drv_t::try_rearm()
+{
+    // 中断态下若主循环正持有 HAL 锁（阻塞发送中），挂接收会返回 HAL_BUSY；
+    // 此时置 pending，由 poll_rx 在任务态补挂，绝不让 RX 静默死亡。
+    if (HAL_UARTEx_ReceiveToIdle_IT(_huart, _rx_buf, sizeof(_rx_buf)) != HAL_OK)
+        _rx_rearm_pending = 1;
+}
+
 void uart_drv_t::rx_event_process(uint16_t size)
 {
-    // 多协议回调链：按注册顺序执行，bool 返回值消费即冒泡终止
-    for (auto &cb : _rx_callbacks) {
-        if (cb.func(_rx_buf, size)) break;
+    // ISR 上下文：只入环形缓冲（满则丢弃，上层 CRC/主机重发兜底）。
+    // 多协议回调链同样只允许轻量缓冲（见头文件注释）——解析/外发移到任务态。
+    for (uint16_t i = 0; i < size; ++i) {
+        uint16_t next = (uint16_t)((_ring_head + 1) % sizeof(_ring));
+        if (next == _ring_tail) break;
+        _ring[_ring_head] = _rx_buf[i];
+        _ring_head = next;
     }
-    // 立即重启不定长接收（下行流量小，IDLE 驱动的重入无空隙风险）
-    (void)HAL_UARTEx_ReceiveToIdle_IT(_huart, _rx_buf, sizeof(_rx_buf));
+    try_rearm();
 }
 
 void uart_drv_t::error_restart()
 {
     __HAL_UART_CLEAR_OREFLAG(_huart);
-    (void)HAL_UARTEx_ReceiveToIdle_IT(_huart, _rx_buf, sizeof(_rx_buf));
+    try_rearm();
+}
+
+uint16_t uart_drv_t::poll_rx(uint8_t *out, uint16_t max)
+{
+    uint16_t n = 0;
+    while (n < max && _ring_tail != _ring_head) {
+        out[n++] = _ring[_ring_tail];
+        _ring_tail = (uint16_t)((_ring_tail + 1) % sizeof(_ring));
+    }
+    if (_rx_rearm_pending) {
+        _rx_rearm_pending = 0;
+        try_rearm();
+    }
+    return n;
 }
 
 void uart_drv_t::rx_event_dispatch(UART_HandleTypeDef *huart, uint16_t size)

@@ -1,5 +1,6 @@
 #include "edt_scope.h"
 #include "edt_rtt.h"
+#include "edt_uart.h"
 #include <string.h>
 
 #define EDT_SYNC0 0xA5u
@@ -87,7 +88,12 @@ static int send_frame(uint8_t type, const uint8_t* payload, uint16_t len) {
   frame[6 + len] = (uint8_t)crc;
   frame[7 + len] = (uint8_t)(crc >> 8);
   size_t n = is_log ? edt_rtt_write_log(frame, len + 8u) : edt_rtt_write(frame, len + 8u);
-  if (n != len + 8u) {
+  /* UART 镜像：同一帧（同 SEQ）双路输出，主机侧任选 RTT 或 UART 消费；
+   * UART 不反压主循环（超时保护在 edt_uart_send 内部） */
+  size_t u = edt_uart_send(frame, len + 8u);
+  /* 双路全拒才算丢：纯 UART 会话（无 RTT 消费者）下 RTT 满转 SKIP，
+   * 但 UART 已送出——CONFIG 重试门与 config_dirty 语义不能被 RTT 单路否决 */
+  if (n != len + 8u && u != len + 8u) {
     if (is_log) ++edt_log_dropped_frames; else ++edt_scope_dropped_frames;
     return 0;
   }
@@ -156,32 +162,47 @@ static void apply_selection(const uint8_t* p, size_t n) {
   }
   config_dirty = 1; /* Retry is idempotent; re-ACK without restarting time. */
 }
+static void control_parse(void) {
+  /* Preserve fragmented frames and resync on CRC. */
+  while (control_len >= 2) {
+    if (control_rx[0] != EDT_SYNC0 || control_rx[1] != EDT_SYNC1) {
+      memmove(control_rx, control_rx + 1, --control_len); continue;
+    }
+    if (control_len < 6) break;
+    size_t payload_len = control_rx[4] | ((size_t)control_rx[5] << 8);
+    if (payload_len > 76) { memmove(control_rx, control_rx + 1, --control_len); continue; }
+    size_t total = payload_len + 8;
+    if (control_len < total) break;
+    uint16_t expected = control_rx[6 + payload_len] | ((uint16_t)control_rx[7 + payload_len] << 8);
+    if (crc16(control_rx + 2, (uint32_t)(4 + payload_len)) != expected) {
+      memmove(control_rx, control_rx + 1, --control_len); continue;
+    }
+    if (control_rx[2] == EDT_TYPE_SELECT) apply_selection(control_rx + 6, payload_len);
+    control_len -= total; memmove(control_rx, control_rx + total, control_len);
+  }
+}
 static void poll_control(void) {
-  /* Bound the work per sample. Preserve fragmented frames and resync on CRC. */
+  /* Bound the work per sample. RTT 下行（EDT_CTRL 环）。 */
   for (unsigned pass = 0; pass < 4; ++pass) {
     size_t got = edt_rtt_read_down(control_rx + control_len, sizeof(control_rx) - control_len);
     control_len += got;
-    while (control_len >= 2) {
-      if (control_rx[0] != EDT_SYNC0 || control_rx[1] != EDT_SYNC1) {
-        memmove(control_rx, control_rx + 1, --control_len); continue;
-      }
-      if (control_len < 6) break;
-      size_t payload_len = control_rx[4] | ((size_t)control_rx[5] << 8);
-      if (payload_len > 76) { memmove(control_rx, control_rx + 1, --control_len); continue; }
-      size_t total = payload_len + 8;
-      if (control_len < total) break;
-      uint16_t expected = control_rx[6 + payload_len] | ((uint16_t)control_rx[7 + payload_len] << 8);
-      if (crc16(control_rx + 2, (uint32_t)(4 + payload_len)) != expected) {
-        memmove(control_rx, control_rx + 1, --control_len); continue;
-      }
-      if (control_rx[2] == EDT_TYPE_SELECT) apply_selection(control_rx + 6, payload_len);
-      control_len -= total; memmove(control_rx, control_rx + total, control_len);
-    }
+    control_parse();
     if (!got) break;
   }
 }
+void edt_scope_control_feed(const uint8_t *data, size_t len) {
+  /* PYRo UART 驱动回调链喂入：与 RTT 下行共用装配缓冲与解析器 */
+  for (size_t i = 0; i < len; ++i) {
+    if (control_len < sizeof(control_rx)) control_rx[control_len++] = data[i];
+  }
+  control_parse();
+}
 void edt_scope_task(uint32_t now_ms) {
   poll_control();
+  { /* UART 下行（PYRo 驱动 ISR 环 → 任务态解析），与 RTT 下行同一解析器 */
+    extern void edt_uart_poll_control(void);
+    edt_uart_poll_control();
+  }
   if (!sent_config || config_dirty || now_ms - last_config_ms >= 1000u) {
     uint8_t cfg[12 + 8 * 8] = {0};
     cfg[0] = ch_count;

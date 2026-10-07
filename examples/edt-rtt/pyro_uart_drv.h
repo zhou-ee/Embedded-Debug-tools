@@ -58,17 +58,29 @@ public:
     static void isr_route(UART_HandleTypeDef *huart);
 
     /// HAL 回调 → 多协议回调链分发（extern "C" 覆盖调用）。
+    /// 注意：回调运行在中断上下文，必须轻量（仅入缓冲），禁止解析/外发/HAL 阻塞调用。
     static void rx_event_dispatch(UART_HandleTypeDef *huart, uint16_t size);
     static void error_dispatch(UART_HandleTypeDef *huart);
+
+    /** 主循环排空内部环形缓冲（ISR 只入环；返回本次取出的字节数）。
+     *  顺带补挂因 HAL 锁被阻塞 TX 占用而失败的接收重启。 */
+    uint16_t poll_rx(uint8_t *out, uint16_t max);
 
 private:
     void rx_event_process(uint16_t size);
     void error_restart();
+    void try_rearm();
     static std::map<UART_HandleTypeDef *, uart_drv_t *> &uart_map();
 
     UART_HandleTypeDef *_huart;
     std::vector<rx_event_callback_t> _rx_callbacks;
     uint8_t _rx_buf[256];
+    /// ISR→主循环的下行字节环（回调只 memcpy，解析在外）
+    uint8_t _ring[512];
+    volatile uint16_t _ring_head = 0;
+    volatile uint16_t _ring_tail = 0;
+    /// HAL 锁被阻塞 TX 占用时 ISR 重挂失败 → 置位，由 poll_rx（任务态）补挂
+    volatile uint8_t _rx_rearm_pending = 0;
 };
 
 } // namespace pyro

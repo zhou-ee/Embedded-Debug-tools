@@ -7,6 +7,28 @@
 
 use crate::edt_source::{self, Frame};
 
+/// 枚举系统串口（注册表 SERIALCOMM：值数据即 DOS 端口名）。
+#[cfg(windows)]
+pub fn list_serial_ports() -> Vec<String> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    let mut out = Vec::new();
+    let path = r"HARDWARE\DEVICEMAP\SERIALCOMM";
+    if let Ok(key) = winreg::RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(path, KEY_READ)
+    {
+        for (_, val) in key.enum_values().flatten() {
+            out.push(val.to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(not(windows))]
+pub fn list_serial_ports() -> Vec<String> {
+    Vec::new()
+}
+
 pub struct UartSource {
     handle: *mut core::ffi::c_void, // HANDLE（同步打开，无 OVERLAPPED）
     pub port: String,
@@ -19,6 +41,17 @@ pub struct UartSource {
 impl UartSource {
     /// 打开串口并配置波特率（8N1）。失败返回错误描述。
     pub fn open(port: &str, baud: u32) -> Result<Self, String> {
+        // 端口未配置（空）时自动取系统唯一/首个串口：单适配器场景开箱即用
+        let port = if port.trim().is_empty() {
+            let ports = list_serial_ports();
+            ports.first().cloned().ok_or("未配置串口号且系统未枚举到串口")?
+        } else {
+            port.to_string()
+        };
+        Self::open_exact(&port, baud)
+    }
+
+    fn open_exact(port: &str, baud: u32) -> Result<Self, String> {
         use windows_sys::Win32::Devices::Communication::{
             BuildCommDCBW, SetCommState, SetCommTimeouts, COMMTIMEOUTS, DCB,
         };
