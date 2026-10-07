@@ -1,5 +1,11 @@
 # Changelog
 
+## [V1.2.87] — 代码整理与文档更新
+
+- 清理过时注释/文档：`scope ∪ watch` 选择注释（监视链路已移除）、"双路镜像任选消费"表述（上行已跟随主机活动链路）、`实时变量监视始终走 DAP 链路` 等。
+- `UartSource.frames_lost`（此前只写不读）接入冻结取证快照与 `scope_perf.edtUartFramesLost`——UART 帧缺失计数可用于判别链路丢帧。
+- `docs/protocol-scope-stream.md` 新增「交互模型」一节（RTT/UART 统一语义表：换源/停止/心跳/断连自停）；`docs/handover-rtt-scope.md` 加历史快照指引（指向当前权威描述）。
+
 ## [V1.2.86] — 换源一律经原链路发停止指令（含调试中；用户确认 UART 已有下行）
 
 - [P1] **RTT→UART 换源不发停止**：旧例外"RTT→UART 不停止目标"基于"UART 无下行/双路镜像"——均已过时（UART 有下行、镜像已废）。修复：`SetScopeSource` 一律先经**原链路**发停止指令（空选择），新链路首条 SELECT 再恢复采样。

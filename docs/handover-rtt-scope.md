@@ -1,5 +1,11 @@
 # RTT 示波交接（V1.2.60，2026-10-05）
 
+> ⚠️ 本文档是 V1.2.60 时点的历史快照。UART/RTT 链路语义此后大幅演进
+> （V1.2.77–86：ISR 轻量化、停止/换源/心跳统一、上行链路跟随），当前
+> 权威描述见 [protocol-scope-stream.md](protocol-scope-stream.md) 的
+> 「交互模型」一节与 [examples/edt-rtt/README.md](../examples/edt-rtt/README.md)；
+> 版本明细见仓库根 CHANGELOG.md。
+
 当前工作已修复主机 RTT 读游标/环回绕/多消费者/解码/确认、固件整帧写入与缓冲布局，以及 owned OpenOCD 的退出/重连风险。USB bulk 在 quirk 已启用时仍有运行中故障，精确根因未解决。当前工程已备份并改用 HID 兼容接口：60 秒 / 180 秒测试通过，后者有 179,680 个连续样本，包含 300.56 ms 主机暂停，目标丢弃计数没有增加；共享 HID 的三次启停也通过。区分已修复的 RTT 代码问题、当前可用的 HID 规避方案和仍未定位的 bulk 故障。
 
 详细证据、修改文件、测试结果与限制见 [修复和复测报告](reviews/2026-10-05-rtt-scope-fix.md)。协议见 [EDT Scope Stream](protocol-scope-stream.md)，目标端副本见 [examples/edt-rtt](../examples/edt-rtt/README.md)。

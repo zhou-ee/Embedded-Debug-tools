@@ -699,9 +699,10 @@ impl Engine {
                             .unwrap_or(true);
                     if should_report {
                         self.last_freeze_report_at = Some(now);
+                        let uart_lost = self.uart_source.as_ref().map(|u| u.frames_lost);
                         self.emit(Event::Log {
                             message: format!(
-                                "EDT Scope Stream：示波激活但 {} 无帧——读失败重开 {} 次，已收 {} 帧（丢弃：无配置 {}/代际 {}/尺寸 {}/重复 {}），当前配置通道 {}",
+                                "EDT Scope Stream：示波激活但 {} 无帧——读失败重开 {} 次，已收 {} 帧（丢弃：无配置 {}/代际 {}/尺寸 {}/重复 {}，UART 帧缺失 {:?}），当前配置通道 {}",
                                 self.last_edt_frame_at
                                     .map(|t| format!("{:?}", now.duration_since(t)))
                                     .unwrap_or_else(|| "启动以来".into()),
@@ -711,6 +712,7 @@ impl Engine {
                                 self.edt_drop_gen,
                                 self.edt_drop_size,
                                 self.edt_drop_dup,
+                                uart_lost,
                                 self.rtt_config.as_ref().map(|c| c.channel_count).unwrap_or(0),
                             ),
                         });
@@ -1177,6 +1179,7 @@ impl Engine {
                     "edtRequestedGeneration": self.rtt_request_generation,
                     "edtControlPending": self.rtt_selection_dirty,
                     "edtDropNoConfig": self.edt_drop_noconfig,
+                    "edtUartFramesLost": self.uart_source.as_ref().map(|u| u.frames_lost),
                     "edtDropGen": self.edt_drop_gen,
                     "edtDropSize": self.edt_drop_size,
                     "edtDropDup": self.edt_drop_dup,
@@ -2349,11 +2352,10 @@ impl Engine {
             .collect()
     }
 
-    /// UART 源的选择目标：scope ∪ watch（按 addr+size 去重，cap 8）——
-    /// 无 SWD 时 watch 值也从同一帧流派生，监视变量必须在选择里。
-    /// 同时更新 rtt_target_channels 映射（scope 变量的通道匹配）。
-    /// UART 选择目标列表（纯函数版：不重建通道映射——CONFIG 失配比对用，
-    /// 避免在借用 config 时触 发 &mut 自身）。
+    /// UART 下行选择目标列表：仅示波目标（V1.2.81 起监视链路不走 UART；
+    /// 按 addr+size 去重，cap 8，8 通道上限全部留给示波变量）。
+    /// 纯函数版：不重建通道映射——CONFIG 失配比对用，避免在借用 config
+    /// 时触发 &mut 自身。
     fn edt_uart_selection_list(&self) -> Vec<(u32, u32)> {
         let mut out: Vec<(u32, u32)> = Vec::new();
         let push = |addr: u64, size: u32, out: &mut Vec<(u32, u32)>| {
@@ -2374,6 +2376,8 @@ impl Engine {
         out
     }
 
+    /// 同 [`Self::edt_uart_selection_list`]，但顺带按 UART 选择重建通道映射
+    /// （下发选择前的映射准备）。
     fn edt_uart_requested_targets(&mut self) -> Vec<(u32, u32)> {
         let mut out: Vec<(u32, u32)> = Vec::new();
         let push = |addr: u64, size: u32, out: &mut Vec<(u32, u32)>| {
@@ -2883,7 +2887,7 @@ impl Engine {
         }
         // ===== EDT Scope Stream 推送源（RTT/串口解帧）=====
         // kind: 0 = SWD 轮询（走 SWD/RTT 网格路径），1 = RTT，2 = UART——
-        // 实时变量监视始终走 DAP 链路，与此处无关
+        // 监视值仅来自 SWD/RTT 插帧（V1.2.81 起 UART 不承载监视链路）
         if self.scope_source_kind == 1 || self.scope_source_kind == 2 {
             self.sample_scope_edt();
             return;

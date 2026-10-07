@@ -65,6 +65,17 @@ CONFIG 首次写入失败则重试；示例每秒重复 CONFIG，方便重新连
 
 `scope_perf` 提供 `edtRateHz`、`edtFramesLost`（8 位 SEQ 模 256，跨越整圈时不完整）、`edtSamplesLost`（目标 u32 索引缺失）、`edtBadFrames`（CRC/LEN 错误）、`edtSlowDrains`（单次排空超过 25ms 的次数，观测背压）、`edtStopPending`（停止帧尚未送达）。目标端另有 `edt_scope_dropped_frames`、`edt_log_dropped_frames`、`edt_rtt_init_status` 可通过 ELF 查看。
 
+## 交互模型（RTT 与 UART 下行统一，V1.2.82–86 定型）
+
+| 事件 | 主机行为 | 目标行为 |
+|---|---|---|
+| 上电 | — | 静默（仅双路发现帧：CONFIG/LOG 空闲输出） |
+| 开始调试 / 用户显式开始采样 | 连接引擎 → SELECT（变量地址/大小/频率） | 开始采样，只往主机活动链路发送 |
+| 保活 | HEARTBEAT 每 2s（当前链路） | 6s 无任何下行帧 → 停采并完全静默 |
+| 停止采样 | 空选择（当前链路）→ 断链 | `ch_count=0` 停采；链路 6s 后全静默 |
+| 换源 | 经**原链路**发停止指令（重试绑定原链路）→ 新链路首条 SELECT 恢复 | `host_link` 随下行帧来源翻转，旧链路立即静默 |
+| 主机崩溃/拔线 | （无法发送） | 6s 心跳超时自停——目标永不无限空发 |
+
 ## 示例与验收
 
 实际 API 见 `examples/edt-rtt/edt_scope.h`：`edt_scope_init(rate_hz, count)`、`edt_scope_set_channel(index, value)`、`edt_scope_task(now_ms)`、`edt_log_send(text)`。

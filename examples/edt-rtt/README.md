@@ -28,7 +28,7 @@ channel 1 `EDT_SCOPE` 为 8192 字节，channel 2 `EDT_LOG` 为 512 字节；cha
 
 `edt_rtt_init_status == 0` 表示额外缓冲配置成功。`edt_scope_dropped_frames` 和 `edt_log_dropped_frames` 分别记录写入失败的整帧；包含 CONFIG 写入失败。上位机的 `edtSamplesLost` 还会统计主循环错过的采样周期，两者含义不同。
 
-## UART 镜像输出（g4_tool_test 已启用）
+## UART 链路（g4_tool_test 已启用；V1.2.85 起上行跟随主机活动链路）
 
 `edt_uart.cpp/h` 基于 `PYRo/Peripheral/UART/pyro_uart_drv.{h,cpp}`（G4 裸机适配版，
 架构复用自 PYRo-wl：静态映射 ISR 路由 + 多协议 RX 回调链 + IDLE 不定长接收；
@@ -37,8 +37,11 @@ NVIC 的 `USART1_IRQn` 使能必须由驱动自查完成——缺失时 RX 字�
 ORE 溢出，下行通路全断且无任何报错**（真机实测复现过）。`edt_uart.c`（C 版）
 已由 `edt_uart.cpp` 取代。
 
-`edt_uart.cpp/h` 提供与 RTT 同帧同 SEQ 的 UART 镜像：`edt_uart_init(&huart1)` 绑定实例后，`send_frame` 双路输出（RTT + UART），主机侧任选其一消费。
-**下行通路**（V1.2.77 新增）：主机的 SELECT 帧经 PYRo 驱动 ISR 回调只入环形缓冲（多协议回调链运行在中断上下文，必须轻量——在 ISR 里解析/外发会在 1KB 主栈上溢出并冻结目标，且 RTT 写与主循环互锁；真机实测复现），`edt_uart_poll_control()` 由 `edt_scope_task` 在主循环任务态排空并喂控制解析器。`pyro_uart_drv` 的 `poll_rx` 顺带补挂因 HAL 锁被阻塞 TX 占用而失败的接收重启（ISR 内重挂返回 BUSY 时置 pending，绝不让 RX 静默死亡）。`send_frame` 的"发送成功"语义为 RTT 与 UART 任一路接受即可——纯 UART 会话（无 RTT 消费者）下 RTT 满转 SKIP 不能否决 CONFIG 首发与 config_dirty 重试，否则任务在 CONFIG 门停摆、示波帧永不发出（真机实测复现）。g4_tool_test 经 CubeMX 启用 USART1：PA9=TX、PA10=RX，921600 8N1；三通道 f32@1kHz 占用 921600 波特容量的 78%，更多通道需降频或提高波特率。注意：UART 下行仅承载示波链路（SELECT 只含示波目标；V1.2.81 起监视链路不走 UART，监视值需 SWD/RTT 调试通路）。
+`edt_uart.cpp/h` 提供与 RTT 同帧同 SEQ 的 UART 链路：`edt_uart_init(&huart1)` 绑定实例。
+**上行跟随主机活动链路**（V1.2.85）：目标跟踪下行帧来源（`host_link`），上行帧（SCOPE/CONFIG/LOG）只发主机当前链路——主机在 RTT 时 UART 静默、反之亦然；未收到任何主机帧前双路发发现帧（旧"双路镜像任选消费"语义已废）。
+**下行通路**（V1.2.77）：主机的 SELECT/HEARTBEAT 帧经 PYRo 驱动 ISR 回调只入环形缓冲（多协议回调链运行在中断上下文，必须轻量——在 ISR 里解析/外发会在 1KB 主栈上溢出并冻结目标，且 RTT 写与主循环互锁；真机实测复现），`edt_uart_poll_control()` 由 `edt_scope_task` 在主循环任务态排空并喂控制解析器。`pyro_uart_drv` 的 `poll_rx` 顺带补挂因 HAL 锁被阻塞 TX 占用而失败的接收重启（ISR 内重挂返回 BUSY 时置 pending，绝不让 RX 静默死亡）。`send_frame` 的"发送成功"语义为活动链路接受即可——不能被非活动链路（SKIP）否决 CONFIG 首发与 config_dirty 重试，否则任务在 CONFIG 门停摆、示波帧永不发出（真机实测复现）。g4_tool_test 经 CubeMX 启用 USART1：PA9=TX、PA10=RX，921600 8N1；三通道 f32@1kHz 占用 921600 波特容量的 78%，更多通道需降频或提高波特率。注意：UART 下行仅承载示波链路（SELECT 只含示波目标；V1.2.81 起监视链路不走 UART，监视值需 SWD/RTT 调试通路）。
+
+**停止与换源语义（V1.2.83/86）**：停止采样=主机先经**当前链路**发空选择（generation+1）再断链，目标 `ch_count=0` 停采；换源=先经**原链路**发停止指令（失败有界重试仍走原链路），新链路首条 SELECT 恢复采样。
 
 **主机保活心跳（V1.2.84，RTT/UART 下行统一）**：主机每 2s 发零载荷 `12` HEARTBEAT 帧（RTT 走 EDT_CTRL 环，UART 走 COM）；目标 6s 无任何下行帧（心跳/SELECT）即判定断连——停止采样并完全静默（含 CONFIG/LOG），SELECT 到达即恢复。停止采样=主机先发空选择再断链。
 
