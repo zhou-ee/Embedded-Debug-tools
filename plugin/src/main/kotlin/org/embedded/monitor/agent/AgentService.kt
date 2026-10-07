@@ -1231,6 +1231,9 @@ class AgentService(private val project: Project) : Disposable {
         }
 
         if (isDebugging) {
+            // 有效调试会话存在（含暂停态）即结束旧退出候选——只在"无调试"
+            // 分支累计，暂停不算退出空窗
+            openOcdExitPendingSince = 0L
             if (isDebuggerPaused) {
                 // 场景 2：CLion 处于断点命中态，同步对齐插件状态为 halted
                 if (!isHaltedByDebug || engineState != "halted") {
@@ -1294,11 +1297,14 @@ class AgentService(private val project: Project) : Disposable {
                     pushScopeTargets()
                 }
             }
-            if (currentEffectiveBackend == "openocd" && (currentEffectiveAttachOnly || isAttachedToDebugSession) &&
+            if (currentEffectiveBackend == "openocd" && isAttachedToDebugSession &&
                 (engineState == "running" || engineState == "halted" || engineState == "connecting")) {
                 // 调试重启（烧录+复位）窗口内旧会话已停、新会话未注册，
                 // isDebuggingActive 短暂变 false——单拍命中即清空连接意图
-                // 会误杀自动恢复，须持续 ≥10s 才判定真退出
+                // 会误杀自动恢复，须持续 ≥10s 才判定真退出。
+                // 只认**真实附属过的调试会话**（isAttachedToDebugSession）：
+                // 仅因后台 OpenOCD 监听路由为 attach-only 的会话（如 UART 源
+                // 独立运行）不是调试退出，不得进入退出候选（审查问题 8a）
                 val now = System.currentTimeMillis()
                 if (openOcdExitPendingSince == 0L) openOcdExitPendingSince = now
                 if (now - openOcdExitPendingSince >= 10_000) {
@@ -1775,7 +1781,11 @@ class AgentService(private val project: Project) : Disposable {
             }
             is EngineEvent.Disconnected -> {
                 cancelConnectWatchdog()
-                val isOpenOcdDebugExited = isOpenOcdDebugExited()
+                // 退出判定与无调试分支同规则：候选窗口未满 10s 前不得清
+                // 恢复意图（调试重启的短暂空窗由此穿越）
+                val isOpenOcdDebugExited = isAttachedToDebugSession && isOpenOcdDebugExited() &&
+                    (openOcdExitPendingSince == 0L ||
+                        System.currentTimeMillis() - openOcdExitPendingSince >= 10_000)
                 if (!desiredRunning.get() || isOpenOcdDebugExited) {
                     desiredRunning.set(false)
                     hasConnectedOnce.set(false)

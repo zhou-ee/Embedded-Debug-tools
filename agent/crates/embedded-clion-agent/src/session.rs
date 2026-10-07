@@ -37,10 +37,13 @@ const ZOMBIE_REAP_TIMEOUT: Duration = Duration::from_secs(3);
 /// dispatch 返回前同步——线程与调用方存在竞争，容忍一次延迟生效）
 static EDT_DROPS_ADDR_STAGING: parking_lot::Mutex<Option<u32>> = parking_lot::Mutex::new(None);
 
-/// 僵尸泵条目：JoinHandle + 是否拥有探针 + 弃养标志（弃养后收尾仅断连）
+/// 僵尸泵条目：JoinHandle + 是否拥有探针/独占 COM + 弃养标志（弃养后收尾仅断连）
 pub struct ZombiePump {
     pub join: std::thread::JoinHandle<()>,
     pub owns_probe: bool,
+    /// 旧引擎可能持有独占 COM 句柄（UART 源以 share mode 0 打开）——
+    /// 交接判定与探针所有权同等对待（V1.2.89 审查问题 1）
+    pub owns_uart: bool,
     pub abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -81,7 +84,7 @@ pub struct Session {
     /// 仅断连）；owned 模式保持拒绝，避免新旧引擎抢占同一 USB probe
     zombie_pumps: Mutex<Vec<ZombiePump>>,
     /// 当前泵的 (是否拥有探针, 弃养标志)——shutdown_engine 超时转入僵尸表用
-    pump_meta: Mutex<Option<(bool, std::sync::Arc<std::sync::atomic::AtomicBool>)>>,
+    pump_meta: Mutex<Option<(bool, bool, std::sync::Arc<std::sync::atomic::AtomicBool>)>>,
 }
 
 impl Session {
@@ -122,7 +125,10 @@ impl Session {
         self.shutdown_engine();
         let owns_probe = params.kind == BackendKind::ProbeRs
             || (params.kind == BackendKind::Openocd && !params.attach_only);
-        self.reap_zombie_pumps(!owns_probe)?;
+        // UART 源以独占模式（share mode 0）打开 COM：旧引擎可能仍持有句柄时
+        // 不得放行新引擎（新打开必然 sharing violation 且无人能回收旧句柄）
+        let owns_uart = *self.scope_source.lock() == 2;
+        self.reap_zombie_pumps(!(owns_probe || owns_uart))?;
         let gen = self
             .shared
             .generation
@@ -141,7 +147,7 @@ impl Session {
             })
             .expect("spawn event pump");
         *self.pump_join.lock() = Some(pump);
-        *self.pump_meta.lock() = Some((owns_probe, abandoned_flag));
+        *self.pump_meta.lock() = Some((owns_probe, owns_uart, abandoned_flag));
         if let Some(freq) = *self.watch_freq.lock() {
             let _ = cmd_tx.send(Command::SetWatchFreq(freq));
         }
@@ -189,10 +195,10 @@ impl Session {
         *zombies = running;
         // 共存前提：没有任何僵尸拥有探针——只看新连接的 attach_only 无法
         // 证明旧引擎不拥有探针
-        if allow_overlap && !zombies.iter().any(|z| z.owns_probe) {
+        if allow_overlap && !zombies.iter().any(|z| z.owns_probe || z.owns_uart) {
             if !zombies.is_empty() {
                 debug_core::log_line(format!(
-                    "[agent] attach-only 模式：{} 个旧引擎尚未退出（均不拥有探针），弃养后继续新会话",
+                    "[agent] attach-only 模式：{} 个旧引擎尚未退出（均不拥有探针/独占 COM），弃养后继续新会话",
                     zombies.len()
                 ));
                 for z in zombies.iter() {
@@ -251,10 +257,16 @@ impl Session {
                 ));
                 let meta = self.pump_meta.lock().take();
                 self.zombie_pumps.lock().push(match meta {
-                    Some((owns, flag)) => ZombiePump { join: handle, owns_probe: owns, abandoned: flag },
+                    Some((owns, owns_u, flag)) => ZombiePump {
+                        join: handle,
+                        owns_probe: owns,
+                        owns_uart: owns_u,
+                        abandoned: flag,
+                    },
                     None => ZombiePump {
                         join: handle,
                         owns_probe: false,
+                        owns_uart: false,
                         abandoned: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     },
                 });

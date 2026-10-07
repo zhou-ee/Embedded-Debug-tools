@@ -356,8 +356,12 @@ struct Engine {
     rtt_selection_dirty: bool,
     rtt_control_sent_at: Option<Instant>,
     rtt_scan_fail_streak: u32,
-    /// UART 读失败重开计数（独立于 RTT 扫描失败；成功后复位）
+    /// UART 读失败重开计数（独立于 RTT 扫描失败；真实收到帧才复位）
     uart_fail_streak: u32,
+    /// 连续读中止（995）计数：达到阈值升级为句柄重建
+    uart_995_streak: u32,
+    /// 连续写失败计数（SELECT/心跳）：达到阈值丢弃句柄走重开
+    uart_write_fail_streak: u32,
     /// EDT 帧摄取丢弃原因计数（冻结取证：区分"没帧到"与"帧到了被丢"）
     edt_drop_noconfig: u32,
     edt_drop_gen: u32,
@@ -486,6 +490,8 @@ impl Engine {
             rtt_control_sent_at: None,
             rtt_scan_fail_streak: 0,
             uart_fail_streak: 0,
+            uart_995_streak: 0,
+            uart_write_fail_streak: 0,
             edt_drop_noconfig: 0,
             edt_drop_gen: 0,
             edt_drop_size: 0,
@@ -590,8 +596,13 @@ impl Engine {
                     .backend
                     .as_ref()
                     .is_some_and(|b| b.scope_stream_active());
-            if self.backend.is_some() {
-                let scope_active = !self.scope_targets.is_empty();
+            // UART 源生命周期独立于 DebugBackend：OpenOCD 致命错误移除
+            // backend 后，健康的 COM 仍须继续读取/保活/下发（否则"不服务
+            // 却独占 COM"）——审查问题 3
+            let uart_alive = self.scope_source_kind == 2 && self.uart_source.is_some();
+            if self.backend.is_some() || uart_alive {
+                // UART 健康时空目标也算"活跃"：CONFIG ACK/日志摄取依赖轮询
+                let scope_active = !self.scope_targets.is_empty() || uart_alive;
 
                 // 1. 变量监视（2/5/10/15Hz）：单次读取开销极小（~1-2ms），优先按时执行，
                 //    避免被 20~40ms 的示波突发阻塞窗口抢先占用导致监视节拍被强制推迟数十毫秒。
@@ -1002,6 +1013,18 @@ impl Engine {
                 self.apply_breakpoints();
             }
             Command::SetScopeSource { kind, port, baud } => {
+                // 幂等守卫：同源同参且 UART 链路健康 = 无操作。插件在
+                // Connected/监督重连时会重发同源设置——此前会发停止、清
+                // 配置、推 generation 并关闭健康 COM（审查问题 6）。需要
+                // 重新确认选择时走 mark 路径，不经此处。
+                if kind == 2
+                    && self.scope_source_kind == 2
+                    && port == self.uart_port
+                    && baud == self.uart_baud
+                    && self.uart_source.is_some()
+                {
+                    return;
+                }
                 // 换源一律先经"原链路"发停止指令（空选择）——包括 RTT→UART
                 //（旧例外基于"UART 无下行/双路镜像"，均已过时：UART 有下行、
                 // 镜像已废）。原链路停止后，新链路的首条 SELECT 重新启动采样
@@ -1028,6 +1051,8 @@ impl Engine {
                 self.uart_baud = baud;
                 self.rtt_scan_fail_streak = 0;
                 self.uart_fail_streak = 0;
+                self.uart_995_streak = 0;
+                self.uart_write_fail_streak = 0;
                 self.edt_drop_noconfig = 0;
                 self.edt_drop_gen = 0;
                 self.edt_drop_size = 0;
@@ -2086,9 +2111,8 @@ impl Engine {
     }
 
     fn sample_scope_edt_inner(&mut self) {
-        if self.scope_targets.is_empty() {
-            return; // UART 选择服务已移至主循环常挂调度（空目标也要能发停止）
-        }
+        // 空目标继续轮询（摄取 CONFIG ACK/日志/错误帧）；样本转换在
+        // SCOPE 帧分支按目标列表门禁
         if self.scope_source_kind == 1 {
             if let Some(backend) = self.backend.as_mut() {
                 if let Err(error) = backend.configure_buffered_scope(true) {
@@ -2105,14 +2129,10 @@ impl Engine {
                         message: format!("EDT Scope Stream：UART {} @{} 已打开", u.port, u.baud),
                     });
                     self.uart_source = Some(u);
-                    // 源丢弃期间目标可能重启过（空配置等待选择）——失配即重发
-                    if !self.scope_targets.is_empty()
-                        && self.rtt_config.as_ref().is_none_or(|c| {
-                            c.generation != Some(self.rtt_request_generation)
-                                || c.channel_count == 0
-                                || c.addresses.is_none()
-                        })
-                    {
+                    // 新句柄 = 新传输会话：旧句柄上的 CONFIG 确认不作数
+                    //（失败期间目标可能重启、开机 CONFIG 可能被打开清缓冲
+                    // 冲掉）——无条件重发当前选择并等待新确认
+                    if !self.scope_targets.is_empty() {
                         self.mark_edt_selection_changed();
                     }
                 }
@@ -2238,8 +2258,10 @@ impl Engine {
         let (mut frames, lines) = match poll_out {
             Ok(out) => {
                 self.rtt_scan_fail_streak = 0;
-                self.uart_fail_streak = 0;
+                // UART 恢复计数只在**真实收到帧**时清零：异常驱动交替返回
+                // 错误/空读时，空读清零会让退避永远停在首档（重开风暴）
                 if !out.0.is_empty() || !out.1.is_empty() {
+                    self.uart_fail_streak = 0;
                     self.last_edt_frame_at = Some(Instant::now());
                 }
                 out
@@ -2254,12 +2276,31 @@ impl Engine {
             {
                 self.rtt_clock.reset_index_base();
             }
-            // UART 读中止（os error 995，USB 串口驱动偶发）：句柄仍有效，
-            // 保留源短退避重试——丢弃会触发重开+选择重发的振荡
+            // UART 读中止（os error 995，USB 串口驱动偶发）：句柄通常仍有效，
+            // 保留源短退避重试——丢弃会触发重开+选择重发的振荡。
+            // 但持续 995 需要有界升级：连续 20 次（约数秒）仍失败，丢弃句柄
+            // 走重开路径（重开重设 DTR/RTS 并 Purge，常能恢复僵死 CDC）
             if self.scope_source_kind == 2
                 && self.uart_source.is_some()
                 && e.contains("995")
             {
+                self.uart_995_streak = self.uart_995_streak.saturating_add(1);
+                if self.uart_995_streak >= 20 {
+                    self.emit(Event::Log {
+                        message: format!(
+                            "EDT Scope Stream：连续 {} 次读中止（995），重建串口句柄",
+                            self.uart_995_streak
+                        ),
+                    });
+                    self.uart_995_streak = 0;
+                    self.uart_source = None;
+                    self.uart_fail_streak = self.uart_fail_streak.saturating_add(1);
+                    self.next_scope = Instant::now()
+                        + Duration::from_millis(
+                            (2u64 << self.uart_fail_streak.min(10)).min(2000),
+                        );
+                    return;
+                }
                 self.rtt_scan_fail_streak += 1;
                 self.next_scope =
                     Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
@@ -2456,9 +2497,30 @@ impl Engine {
                 // 但选择已发出即撤销旧链路的在途停止意图（迟到的旧停止
                 // 重试不得停掉新选择）
                 self.clear_edt_stop_state();
+                self.uart_write_fail_streak = 0;
                 self.rtt_control_sent_at = Some(Instant::now());
             }
             Err(error) => {
+                // 持续写失败需有界升级：连续 8 次（~2s）丢弃句柄走重开
+                //（重开重设 DTR/RTS 并 Purge）——原句柄永久保留会让目标
+                // 失去心跳进入静默而主机毫无恢复动作
+                self.uart_write_fail_streak = self.uart_write_fail_streak.saturating_add(1);
+                if self.uart_write_fail_streak >= 8 {
+                    self.emit(Event::Log {
+                        message: format!(
+                            "EDT Scope Stream：连续 {} 次下行写入失败，重建串口句柄",
+                            self.uart_write_fail_streak
+                        ),
+                    });
+                    self.uart_write_fail_streak = 0;
+                    self.uart_source = None;
+                    self.uart_fail_streak = self.uart_fail_streak.saturating_add(1);
+                    self.next_scope = Instant::now()
+                        + Duration::from_millis(
+                            (2u64 << self.uart_fail_streak.min(10)).min(2000),
+                        );
+                    return;
+                }
                 let now = Instant::now();
                 if self.last_error_text != error
                     || now >= self.last_error_at + Duration::from_secs(1)
@@ -2539,8 +2601,9 @@ impl Engine {
             return;
         }
         self.next_host_hb = now + Duration::from_secs(2);
-        // 引擎未连接（无 Connect 参数）时无链路可言：静默跳过本拍
-        if self.params.is_none() {
+        // 引擎未连接且无健康 UART 链路时无保活对象：静默跳过本拍
+        //（attach-only 致命错误会清 params，但健康 UART 仍须保活——问题 3）
+        if self.params.is_none() && self.uart_source.is_none() {
             return;
         }
         let frame = edt_source::heartbeat_frame(self.host_hb_seq);
@@ -2548,7 +2611,29 @@ impl Engine {
         match self.scope_source_kind {
             2 => {
                 if let Some(u) = self.uart_source.as_mut() {
-                    let _ = u.send_selection(&frame);
+                    match u.send_selection(&frame) {
+                        Ok(_) => self.uart_write_fail_streak = 0,
+                        Err(_) => {
+                            // 心跳写失败不静默吞：连续 8 次（~16s）直接重建
+                            // 句柄（与下行重试同一升级阈值）
+                            self.uart_write_fail_streak =
+                                self.uart_write_fail_streak.saturating_add(1);
+                            if self.uart_write_fail_streak >= 8 {
+                                self.emit(Event::Log {
+                                    message: "EDT Scope Stream：心跳连续写入失败，重建串口句柄"
+                                        .into(),
+                                });
+                                self.uart_write_fail_streak = 0;
+                                self.uart_source = None;
+                                self.uart_fail_streak =
+                                    self.uart_fail_streak.saturating_add(1);
+                                self.next_scope = Instant::now()
+                                    + Duration::from_millis(
+                                        (2u64 << self.uart_fail_streak.min(10)).min(2000),
+                                    );
+                            }
+                        }
+                    }
                 }
             }
             1 => {
@@ -2833,6 +2918,10 @@ impl Engine {
                     {
                         continue;
                     }
+                    if self.scope_targets.is_empty() {
+                        // 空选择后目标停采，此帧多为切换间隙的尾巴：无需转换
+                        continue;
+                    }
                     let Some(config) = &self.rtt_config else {
                         self.edt_drop_noconfig = self.edt_drop_noconfig.saturating_add(1);
                         continue;
@@ -2913,7 +3002,9 @@ impl Engine {
     }
 
     fn sample_scope(&mut self) {
-        if self.scope_targets.is_empty() {
+        // UART 源空目标也轮询：CONFIG ACK/日志/错误帧需要摄取（空选择
+        // 的停止确认依赖它），仅样本转换按目标列表门禁
+        if self.scope_targets.is_empty() && self.scope_source_kind != 2 {
             return;
         }
         // ===== EDT Scope Stream 推送源（RTT/串口解帧）=====
