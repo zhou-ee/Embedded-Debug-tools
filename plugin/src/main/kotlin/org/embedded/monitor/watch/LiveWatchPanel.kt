@@ -513,6 +513,9 @@ class LiveWatchPanel(private val project: Project) :
                 "帧流插帧推送——同属调试通路）/ UART（COM 口独立通路，无需 SWD——" +
                 "Watch 值经 UART 帧流派生，变量选择经 UART 下行下发）"
         addActionListener {
+            // init 的编程式选中（恢复持久化源）不触发切换——否则打开 CLion
+            // 面板即自动拉起引擎（实测"调试默认开启"的根因）
+            if (suppressSourceEvents) return@addActionListener
             val kind = when (selectedIndex) {
                 1 -> "uart"; else -> "swd"
             }
@@ -522,6 +525,9 @@ class LiveWatchPanel(private val project: Project) :
             }
         }
     }
+
+    /** true = init 编程式选中期间（抑制"恢复持久化源"触发引擎自动连接） */
+    private var suppressSourceEvents = true
 
     private val rootNode = DefaultMutableTreeNode("Root")
     private val treeModel = DefaultTreeModel(rootNode)
@@ -571,11 +577,18 @@ class LiveWatchPanel(private val project: Project) :
         // RTT 是示波器专属源：监视下拉只认 SWD/UART，RTT 显示为 SWD 项
         // （该模式下监视值经 RTT 帧流插帧推送，同属调试通路）
         sourceCombo.selectedIndex = if (settings.scopeSource == "uart") 1 else 0
+        suppressSourceEvents = false
         // 面板间同步：示波器面板切换源时更新本下拉
         service.scopeSourceListeners.add { kind ->
             java.awt.EventQueue.invokeLater {
                 val idx = if (kind == "uart") 1 else 0
-                if (sourceCombo.selectedIndex != idx) sourceCombo.selectedIndex = idx
+                if (sourceCombo.selectedIndex != idx) {
+                    // 另一面板已完成 setScopeSource，此处仅同步 UI（编程式
+                    // 选中同样触发 ActionListener——抑制避免重复引擎请求）
+                    suppressSourceEvents = true
+                    sourceCombo.selectedIndex = idx
+                    suppressSourceEvents = false
+                }
             }
         }
     }

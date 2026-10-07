@@ -397,6 +397,17 @@ class AgentService(private val project: Project) : Disposable {
     fun setScopeSource(kind: String): Boolean {
         // 设置先持久化：引擎未起时选择也不丢失（连接流程自动应用）
         runCatching { settings.setScopeSource(kind) }
+        // 有效后端随源切换而变化（sim 承载 ↔ openocd/probe-rs）：必须重连。
+        // 否则 sim 承载引擎在 SWD 源下继续运行——sim 信号区假值静默喂给
+        // Watch/示波（用户永远不该见到 sim 路径）
+        if (agentRunning && engineState == "running") {
+            val eff = runCatching { determineEffectiveBackend() }.getOrNull()
+            if (eff != null && currentEffectiveBackend != eff.backend) {
+                logLine("数据源切换：有效后端 $currentEffectiveBackend → ${eff.backend}，重连引擎")
+                disconnectEngine()
+                connectEngine(supervised = false)
+            }
+        }
         // 引擎未运行 → 独立拉起（UART 源经 determineEffectiveBackend 路由 sim）
         if (!desiredRunning.get() || clientRef.get() == null || !agentRunning) {
             connectEngine(supervised = false)
@@ -1656,6 +1667,11 @@ class AgentService(private val project: Project) : Disposable {
                 }
                 p.addProperty("speedHz", settings.speedHz)
                 p.addProperty("attachOnly", eff.attachOnly)
+                // sim 仅作 UART 数据源的引擎载体（对用户不可见）：引擎侧据此
+                // 硬门禁仿真假值喂 Watch/示波（覆盖连接竞态与源切换中间态）
+                if (eff.backend == "sim" && settings.scopeSource == "uart") {
+                    p.addProperty("carrierUart", true)
+                }
                 p.addProperty("tclPort", settings.tclPort)
                 settings.probeSerial.takeIf { it.isNotBlank() }?.let { p.addProperty("probeSerial", it) }
                 val resp = client.requestSync("connect", p, timeoutMs = 12000)

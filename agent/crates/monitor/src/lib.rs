@@ -363,6 +363,10 @@ struct Engine {
     edt_drop_gen: u32,
     edt_drop_size: u32,
     edt_drop_dup: u32,
+    /// 最近一次收到任意 EDT 帧的时刻（冻结检测：3s 无帧即快照上报）
+    last_edt_frame_at: Option<Instant>,
+    /// 上次冻结快照上报时刻（限频 5s 一条）
+    last_freeze_report_at: Option<Instant>,
     edt_stop_pending: bool,
     /// 切换数据源会销毁 poller，但目标端仍在采样；把控制通道描述符留下，
     /// 停止帧可经同一后端继续投递，不必让目标采样到缓冲溢出。
@@ -480,6 +484,8 @@ impl Engine {
             edt_drop_gen: 0,
             edt_drop_size: 0,
             edt_drop_dup: 0,
+            last_edt_frame_at: None,
+            last_freeze_report_at: None,
             edt_stop_pending: false,
             edt_stop_ctrl: None,
             edt_stop_attempts: 0,
@@ -659,6 +665,44 @@ impl Engine {
                 if scope_flush_active && now >= self.next_scope_flush {
                     self.next_scope_flush = now + SCOPE_BATCH_INTERVAL;
                     self.flush_scope();
+                }
+
+                // 4.5 冻结取证快照：示波激活、源活着，却 >3s 无任何 EDT 帧——
+                // 区分三层：读失败重开中（uart_fail_streak>0=CDC 驱动僵死）、
+                // 链路静默（无错误也无帧=DAPLink USB 端点停转）、配置态问题
+                // （rtt_config None/失配=目标重启等，自愈路径单独上报）
+                if self.scope_source_kind == 2
+                    && scope_active
+                    && self.uart_source.is_some()
+                    && now >= self.next_scope
+                {
+                    let silent = self
+                        .last_edt_frame_at
+                        .map(|t| now.duration_since(t) >= Duration::from_secs(3))
+                        .unwrap_or(true);
+                    let should_report = silent
+                        && self
+                            .last_freeze_report_at
+                            .map(|t| now.duration_since(t) >= Duration::from_secs(5))
+                            .unwrap_or(true);
+                    if should_report {
+                        self.last_freeze_report_at = Some(now);
+                        self.emit(Event::Log {
+                            message: format!(
+                                "EDT Scope Stream：示波激活但 {} 无帧——读失败重开 {} 次，已收 {} 帧（丢弃：无配置 {}/代际 {}/尺寸 {}/重复 {}），当前配置通道 {}",
+                                self.last_edt_frame_at
+                                    .map(|t| format!("{:?}", now.duration_since(t)))
+                                    .unwrap_or_else(|| "启动以来".into()),
+                                self.uart_fail_streak,
+                                self.perf_frames,
+                                self.edt_drop_noconfig,
+                                self.edt_drop_gen,
+                                self.edt_drop_size,
+                                self.edt_drop_dup,
+                                self.rtt_config.as_ref().map(|c| c.channel_count).unwrap_or(0),
+                            ),
+                        });
+                    }
                 }
 
                 track(
@@ -1202,10 +1246,14 @@ impl Engine {
                                 params.speed_hz / 1000
                             )
                         }
-                        BackendKind::Sim if self.scope_source_kind == 2 => format!(
-                            "UART 数据源已连接（{} @{}）——无调试会话，数据经串口",
-                            self.uart_port, self.uart_baud
-                        ),
+                        BackendKind::Sim
+                            if self.scope_source_kind == 2 || params.carrier_uart =>
+                        {
+                            format!(
+                                "UART 数据源已连接（{} @{}）——无调试会话，数据经串口",
+                                self.uart_port, self.uart_baud
+                            )
+                        }
                         BackendKind::Sim => "仿真后端已连接（信号区 0x20000000-0x200000FF）".into(),
                     },
                 });
@@ -1803,12 +1851,14 @@ impl Engine {
     }
 
     fn sample_watch(&mut self) {
-        // UART 承载（sim 后端 + UART 源）：sim 信号区是假值，绝不能喂给
+        // sim 承载（UART 数据源的引擎载体）：sim 信号区是假值，绝不能喂给
         // 用户造成"监视在刷新"的误判——Watch 值唯一来源是 UART 帧派生
-        // （derive_uart_watch）。显式选择 sim 后端的会话不受影响。
-        if self.params.as_ref().is_some_and(|p| p.kind == BackendKind::Sim)
-            && self.scope_source_kind == 2
-        {
+        // （derive_uart_watch）。carrier_uart 覆盖连接竞态与源切换中间态
+        // （承载中切 SWD 源：kind 已变 0 但后端还是 sim——静默喂假值）。
+        // 显式选择 sim 后端的会话（carrier_uart=false）不受影响。
+        if self.params.as_ref().is_some_and(|p| {
+            p.kind == BackendKind::Sim && (p.carrier_uart || self.scope_source_kind == 2)
+        }) {
             return;
         }
         let halted = self.last_state.unwrap_or(false);
@@ -2167,6 +2217,9 @@ impl Engine {
             Ok(out) => {
                 self.rtt_scan_fail_streak = 0;
                 self.uart_fail_streak = 0;
+                if !out.0.is_empty() || !out.1.is_empty() {
+                    self.last_edt_frame_at = Some(Instant::now());
+                }
                 out
             }
         Err(e) => {
@@ -2792,6 +2845,13 @@ impl Engine {
         // 实时变量监视始终走 DAP 链路，与此处无关
         if self.scope_source_kind == 1 || self.scope_source_kind == 2 {
             self.sample_scope_edt();
+            return;
+        }
+        // sim 承载上误入 SWD 路径（连接竞态/源切换中间态）：不得用仿真信号
+        // 区冒充真实目标数据
+        if self.params.as_ref().is_some_and(|p| {
+            p.kind == BackendKind::Sim && (p.carrier_uart || self.scope_source_kind == 2)
+        }) {
             return;
         }
         // ===== 连续流式路径（probe-rs + CMSIS-DAP v2）=====

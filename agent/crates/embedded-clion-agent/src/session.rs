@@ -855,6 +855,7 @@ fn parse_connect_params(p: &Value) -> Result<ConnectParams, String> {
             .get("probeSerial")
             .and_then(Value::as_str)
             .map(str::to_string),
+        carrier_uart: p.get("carrierUart").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 

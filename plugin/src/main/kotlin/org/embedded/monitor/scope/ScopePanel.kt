@@ -137,6 +137,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         toolTipText = "示波数据来源：SWD 轮询（默认）/ RTT（目标机经调试通道推送）/ UART（COM 口独立通路，" +
                 "同时驱动实时变量监视与日志；Watch 变量选择经 UART 下行下发）"
         addActionListener {
+            // init 的编程式选中（恢复持久化源）不触发切换——否则打开 CLion
+            // 面板即自动拉起引擎（实测"调试默认开启"的根因）
+            if (suppressSourceEvents) return@addActionListener
             val kind = when (selectedIndex) {
                 1 -> "rtt"; 2 -> "uart"; else -> "swd"
             }
@@ -147,6 +150,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             }
         }
     }
+
+    /** true = init 编程式选中期间（抑制"恢复持久化源"触发引擎自动连接） */
+    private var suppressSourceEvents = true
 
     /** UART 子控件可见性：源=UART 时显示串口号/波特率选择。 */
     private fun updateUartControlsVisibility(kind: String) {
@@ -229,11 +235,18 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         uartPortCombo.selectedItem = settings.scopeSerialPort.ifEmpty { "COM5" }
         uartBaudCombo.selectedItem = settings.scopeSerialBaud.toString()
         updateUartControlsVisibility(settings.scopeSource)
+        suppressSourceEvents = false
         // 面板间同步：另一面板切换源时更新本下拉（避免双向监听回环）
         service.scopeSourceListeners.add { kind ->
             javax.swing.SwingUtilities.invokeLater {
                 val idx = when (kind) { "rtt" -> 1; "uart" -> 2; else -> 0 }
-                if (scopeSourceCombo.selectedIndex != idx) scopeSourceCombo.selectedIndex = idx
+                if (scopeSourceCombo.selectedIndex != idx) {
+                    // 另一面板已完成 setScopeSource，此处仅同步 UI（编程式
+                    // 选中同样触发 ActionListener——抑制避免重复引擎请求）
+                    suppressSourceEvents = true
+                    scopeSourceCombo.selectedIndex = idx
+                    suppressSourceEvents = false
+                }
             }
         }
         // 枚举系统串口（后台请求 agent，不阻塞 EDT）

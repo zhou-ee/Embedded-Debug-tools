@@ -52,6 +52,11 @@ pub struct ConnectParams {
     /// 按序列号选择探针（多探针系统；None = 第一个可用）。
     #[serde(default)]
     pub probe_serial: Option<String>,
+    /// sim 承载标志（UART 数据源的引擎载体）：真值时 sim 后端禁止向
+    /// Watch/示波喂仿真信号区假值（数据唯一来源是 UART 帧流）——
+    /// 覆盖连接竞态与源切换中间态，sim 对用户完全不可见。
+    #[serde(default)]
+    pub carrier_uart: bool,
 }
 
 fn default_speed() -> u32 {
@@ -70,6 +75,7 @@ impl Default for ConnectParams {
             attach_only: false,
             tcl_port: default_tcl_port(),
             probe_serial: None,
+            carrier_uart: false,
         }
     }
 }
