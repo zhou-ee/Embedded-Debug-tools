@@ -502,33 +502,22 @@ class LiveWatchPanel(private val project: Project) :
 
     val freqCombo = JComboBox(EmbeddedMonitorSettings.VALID_WATCH_FREQS.map { "$it Hz" }.toTypedArray())
 
-    /** 数据源下拉（与示波器面板共用同一全局设置）：UART 源只承载示波/
-     *  日志链路——监视值仍来自 SWD（调试态）或 RTT 插帧，UART 源下监视
-     *  值不会刷新（无 SWD 时为空）。
-     *  示波器专属的 RTT 源下，监视值经 RTT 帧流插帧推送（同属调试通路，
-     *  本下拉仍显示 SWD 项）。 */
-    private val sourceCombo = JComboBox(arrayOf("SWD 轮询", "UART (COM 口)")).apply {
-        preferredSize = Dimension(JBUI.scale(96), JBUI.scale(22))
+    /** 数据来源被动指示（V1.2.90 移除切换下拉）：源切换统一在示波器面板
+     *  操作——监视值仅来自 SWD（调试态）/RTT 插帧，UART 源下监视列表
+     *  不刷新，此处只做**状态可见**（解释"为何监视不刷新"），不提供交互。 */
+    private val sourceIndicator = JBLabel("数据源: SWD").apply {
         font = JBFont.label().deriveFont(10.5f)
-        toolTipText = "数据源（与示波器共用，仅 SWD/UART 两项）：SWD 轮询（含 RTT 源下的" +
-                "帧流插帧推送——同属调试通路）/ UART（COM 口独立通路，仅承载示波与" +
-                "日志链路；监视值仍需 SWD 调试态，UART 源下监视列表不刷新）"
-        addActionListener {
-            // init 的编程式选中（恢复持久化源）不触发切换——否则打开 CLion
-            // 面板即自动拉起引擎（实测"调试默认开启"的根因）
-            if (suppressSourceEvents) return@addActionListener
-            val kind = when (selectedIndex) {
-                1 -> "uart"; else -> "swd"
-            }
-            val ok = service.setScopeSource(kind)
-            if (!ok && kind != "swd") {
-                service.notify("数据源切换失败（引擎未连接或源暂不可用）", com.intellij.notification.NotificationType.WARNING)
-            }
-        }
+        foreground = JBColor.GRAY
+        toolTipText = "当前监视数据来源（在示波器面板切换）：SWD 轮询（含 RTT 源下的" +
+                "帧流插帧推送——同属调试通路）。UART 源仅承载示波/日志，监视列表" +
+                "不刷新——需要监视请切换到 SWD 源并启动调试。"
     }
 
-    /** true = init 编程式选中期间（抑制"恢复持久化源"触发引擎自动连接） */
-    private var suppressSourceEvents = true
+    private fun sourceDisplayName(kind: String): String = when (kind) {
+        "rtt" -> "RTT (调试通路)"
+        "uart" -> "UART (示波/日志)"
+        else -> "SWD"
+    }
 
     private val rootNode = DefaultMutableTreeNode("Root")
     private val treeModel = DefaultTreeModel(rootNode)
@@ -575,21 +564,11 @@ class LiveWatchPanel(private val project: Project) :
     private val statusLabel = JBLabel("就绪")
 
     init {
-        // RTT 是示波器专属源：监视下拉只认 SWD/UART，RTT 显示为 SWD 项
-        // （该模式下监视值经 RTT 帧流插帧推送，同属调试通路）
-        sourceCombo.selectedIndex = if (settings.scopeSource == "uart") 1 else 0
-        suppressSourceEvents = false
-        // 面板间同步：示波器面板切换源时更新本下拉
+        sourceIndicator.text = "数据源: ${sourceDisplayName(settings.scopeSource)}"
+        // 被动跟随：示波器面板切换源时更新指示文本（无交互、不回写设置）
         service.scopeSourceListeners.add { kind ->
             java.awt.EventQueue.invokeLater {
-                val idx = if (kind == "uart") 1 else 0
-                if (sourceCombo.selectedIndex != idx) {
-                    // 另一面板已完成 setScopeSource，此处仅同步 UI（编程式
-                    // 选中同样触发 ActionListener——抑制避免重复引擎请求）
-                    suppressSourceEvents = true
-                    sourceCombo.selectedIndex = idx
-                    suppressSourceEvents = false
-                }
+                sourceIndicator.text = "数据源: ${sourceDisplayName(kind)}"
             }
         }
     }
@@ -719,13 +698,12 @@ class LiveWatchPanel(private val project: Project) :
                 }
             })
         }
-        // V1.2.77 布局修复：bar 是 BorderLayout——标签与下拉此前不带约束
-        // add（默认进 CENTER），随后 evaluateField 以 CENTER 覆盖，下拉在
-        // 面板上永远不可见（真机实测：顶栏只剩求值框）。包装为 WEST 区。
+        // 数据来源指示放 WEST 区（BorderLayout 多组件不带约束会互相覆盖，
+        // V1.2.77 实测）；非交互标签维持灰阶层级，与示波器面板的源切换
+        // 控件形成"哪里操作/哪里可见"的清晰分工
         val sourcePanel = JPanel(java.awt.FlowLayout(java.awt.FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
             isOpaque = false
-            add(JBLabel("数据源").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
-            add(sourceCombo)
+            add(sourceIndicator)
         }
         bar.add(sourcePanel, BorderLayout.WEST)
         bar.add(evaluateField, BorderLayout.CENTER)
