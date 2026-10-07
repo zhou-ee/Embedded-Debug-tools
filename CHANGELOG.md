@@ -1,5 +1,12 @@
 # Changelog
 
+## [V1.2.73] — PYRo G4 UART 驱动接入与 NVIC 使能修复（真机端到端打通）
+
+- 固件 UART 底层接入 PYRo 驱动（G4 裸机适配版，架构复用自 PYRo-wl：静态映射 ISR 路由 + 多协议 RX 回调链 + IDLE 不定长接收；原版为 H7+FreeRTOS+DMA 双缓冲）。EDT 控制解析器经回调链消费下行选择帧。
+- [P1] `ReceiveToIdle_IT` 只挂外设中断，NVIC 的 `USART1_IRQn` 使能缺失时 ISR 永不触发——RX 字节滞留 RDR 并 ORE 溢出，UART 下行通路全断且无任何报错（真机实测：选择帧下发后目标 generation 保持 0）。修复：驱动 `enable_rx` 自查使能 NVIC。
+- 真机端到端验证：UART 下发选择 → 目标应用（generation/rate/通道地址逐一确认）→ 500Hz 三通道样本 + Watch 派生 + 日志镜像三路全通；适配器驱动的周期性读中止（os error 995）由引擎重建-恢复循环兜底。
+- 参考副本同步 `examples/edt-rtt/`（`pyro_uart_drv.{h,cpp}` + `edt_uart.cpp` 取代 C 版）。
+
 ## [V1.2.72] — UART 源端口透传与看门狗守卫修正
 
 - [P1] UART 源的 COM 口与波特率此前在会话分发层被丢弃（硬编码空端口+921600）——`set_scope_source` 打开 `""` 永远失败（真机复现"串口 打开失败"），UART 源完全不可用。修复：会话存储 `uart_port/uart_baud`（跨引擎重启持久、engine_connect 重发），分发层透传；引擎命令落地前的竞态打开会以空端口失败一次（限流日志），随后按真实端口重试。
