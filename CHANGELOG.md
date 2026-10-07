@@ -1,5 +1,12 @@
 # Changelog
 
+## [V1.2.84] — 主机保活心跳：RTT/UART 链路行为统一（用户定义闭环）
+
+- **新增 `12` HEARTBEAT 帧（主机→下位机，零载荷）**：主机每 **2s** 一拍经各自下行链路发送（RTT 走 EDT_CTRL 环并同步 WrOff 基线；UART 走 COM）。目标侧超过 **6s**（3 拍+裕量）无任何下行帧（心跳/SELECT 均算主机活动）即判定主机断连：停止采样并**完全静默**（SCOPE/CONFIG/LOG 一并停止，配置保持），收到 SELECT/心跳即恢复——引擎崩溃/拔线/断连后目标不再空发，"上位机发指令、下位机才发送"模型闭环（V1.2.83 的"引擎早断无从停止"边界由此自愈）。
+- RTT 与 UART 链路通信行为至此统一：SELECT（含停止=空选择）/HEARTBEAT/CONFIG/SCOPE 帧语义一致，共用固件侧控制解析器（同一 `control_parse`，下行帧到达即计数主机活动）。
+- 固件 `edt_scope_host_link_down()` 导出保活状态，测试固件的空闲日志据此静默。
+- 协议文档/示例同步；回归测试 `edt_heartbeat_frame_structure`。
+
 ## [V1.2.83] — UART 停止采样指令补全（真机行为核对）
 
 - [P1] **UART 源点"停止采样"目标从未被告知**：停止帧（空选择）此前只经 RTT EDT_CTRL 通道下发，UART 源无该通道 → `send_edt_stop` 无事发生 → 引擎断开后目标仍 1kHz 空发直到断电/下次选择（用户询问"停止采样时下位机行为"核对发现）。修复：UART 源的停止指令与数据同链路经 COM 口下发（generation+1 空选择，发送即视为已应用）；源已不在时按"无从停止"处理（与 RTT 旧固件语义一致）。切换源离开 UART 的路径（SetScopeSource→stop_edt_target）同样由此覆盖。

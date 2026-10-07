@@ -10,6 +10,9 @@ void edt_scope_bind_channel(uint8_t idx, const volatile float* source);
 void edt_scope_set_channel(uint8_t idx, float value);
 void edt_scope_task(uint32_t now_ms);
 void edt_log_send(const char* text);
+/* 主机保活状态：1 = 主机断连超时（目标已停采并完全静默）。
+ * 测试固件的周期日志等空闲输出应以此静默（SELECT/心跳到达即恢复 0）。 */
+int edt_scope_host_link_down(void);
 /* Weak defaults cover this STM32G431 example's RAM/FLASH. Other targets may
  * override the range check/reader once; no per-variable registration needed. */
 int edt_scope_address_valid(uint32_t addr, uint32_t size);

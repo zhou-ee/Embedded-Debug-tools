@@ -365,6 +365,10 @@ struct Engine {
     edt_drop_dup: u32,
     /// 最近一次收到任意 EDT 帧的时刻（冻结检测：3s 无帧即快照上报）
     last_edt_frame_at: Option<Instant>,
+    /// 主机保活心跳下一拍（RTT/UART 下行 2s 一拍；目标 6s 无下行即自停）
+    next_host_hb: Instant,
+    /// 心跳序号（递增，便于目标侧/抓包区分拍）
+    host_hb_seq: u8,
     /// 上次冻结快照上报时刻（限频 5s 一条）
     last_freeze_report_at: Option<Instant>,
     edt_stop_pending: bool,
@@ -484,6 +488,8 @@ impl Engine {
             edt_drop_size: 0,
             edt_drop_dup: 0,
             last_edt_frame_at: None,
+            next_host_hb: Instant::now(),
+            host_hb_seq: 0,
             last_freeze_report_at: None,
             edt_stop_pending: false,
             edt_stop_ctrl: None,
@@ -656,6 +662,10 @@ impl Engine {
                 if stream_running {
                     self.next_pump = now + Duration::from_millis(2); // 泵节拍：预提交窗口 16 帧覆盖间隙
                 }
+
+                // 3.5 主机保活心跳（RTT/UART 下行 2s 一拍）：目标 6s 无下行
+                // 即自停静默——引擎崩溃/拔线后目标不再空发
+                self.service_host_heartbeat(now);
 
                 // 4. 批量推送（33ms）——仅在示波激活或缓冲区存在未推送样本时调度，杜绝空转打断监视节拍
                 let scope_flush_active = scope_active || !self.scope_buffer.is_empty();
@@ -2485,6 +2495,47 @@ impl Engine {
             }
             Ok(None) => Err("下行缓冲满（目标未消费）".into()),
             Err(error) => Err(error),
+        }
+    }
+
+    /// 主机保活心跳（RTT 与 UART 下行统一语义）：每 2s 一拍，零载荷
+    /// HEARTBEAT 帧。目标侧 6s 无任何下行帧（心跳/SELECT）即判定主机
+    /// 断连：停止采样并完全静默——引擎崩溃/拔线后目标不再空发。
+    /// 连接期间尽力而为（失败不重试，下一拍再发）。
+    fn service_host_heartbeat(&mut self, now: Instant) {
+        if now < self.next_host_hb {
+            return;
+        }
+        self.next_host_hb = now + Duration::from_secs(2);
+        // 引擎未连接（无 Connect 参数）时无链路可言：静默跳过本拍
+        if self.params.is_none() {
+            return;
+        }
+        let frame = edt_source::heartbeat_frame(self.host_hb_seq);
+        self.host_hb_seq = self.host_hb_seq.wrapping_add(1);
+        match self.scope_source_kind {
+            2 => {
+                if let Some(u) = self.uart_source.as_mut() {
+                    let _ = u.send_selection(&frame);
+                }
+            }
+            1 => {
+                let ctrl = self
+                    .rtt_poller
+                    .as_ref()
+                    .and_then(|p| p.control.clone())
+                    .or_else(|| self.edt_stop_ctrl.clone());
+                if let Some(mut ctrl) = ctrl {
+                    if let Some(b) = self.backend.as_mut() {
+                        if let Ok(Some(published)) = ctrl.send_down(b.as_mut(), &frame) {
+                            if let Some(p) = self.rtt_poller.as_mut() {
+                                p.control_last_wr = Some(published);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

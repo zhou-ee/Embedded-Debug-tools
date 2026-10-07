@@ -1604,6 +1604,19 @@ fn edt_uart_selection_is_scope_only_watch_link_removed() {
 }
 
 #[test]
+fn edt_heartbeat_frame_structure() {
+    // 主机保活心跳（RTT/UART 下行统一）：零载荷 0x12 帧，CRC 覆盖 TYPE..LEN
+    let f = edt_source::heartbeat_frame(0xAB);
+    assert_eq!(&f[..2], &[edt_source::SYNC0, edt_source::SYNC1]);
+    assert_eq!(f[2], edt_source::TYPE_HEARTBEAT);
+    assert_eq!(f[3], 0xAB);
+    assert_eq!(u16::from_le_bytes([f[4], f[5]]), 0, "zero payload");
+    assert_eq!(f.len(), 8, "6 header + 2 crc");
+    let crc = u16::from_le_bytes([f[6], f[7]]);
+    assert_eq!(crc, edt_source::crc16_ccitt(&f[2..6]), "crc over TYPE..LEN");
+}
+
+#[test]
 fn edt_poll_without_backend_backs_off_instead_of_spinning() {
     // 断连后（backend=None）且示波目标仍在：early return 必须带退避，
     // 否则引擎主循环 next_scope 永远在过去，满速空转

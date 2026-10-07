@@ -11,6 +11,11 @@
 #define EDT_TYPE_SCOPE_RAW 0x06u
 #define EDT_TYPE_SELECT 0x10u
 #define EDT_TYPE_CONTROL_ERROR 0x11u
+/* 主机保活心跳（主机→下位机，零载荷）。主机 2s 一拍；超过 6s（3 拍+裕量）
+ * 无任何下行帧（心跳/SELECT）即判定主机断连：停止采样并完全静默，
+ * 收到 SELECT/心跳即恢复。RTT 与 UART 下行统一语义。 */
+#define EDT_TYPE_HEARTBEAT 0x12u
+#define EDT_HOST_TIMEOUT_MS 6000u
 #define EDT_MAX_PAYLOAD 200u
 
 static uint8_t ch_count;
@@ -25,6 +30,10 @@ static uint8_t dynamic_scope;
 static uint32_t generation, ch_addr[8], ch_size[8];
 static uint8_t control_rx[128];
 static size_t control_len;
+/* 主机保活：最近收到下行帧（心跳/SELECT）的 tick；0=从未收到 */
+static uint32_t last_host_ms;
+static uint8_t host_hb_seen;       /* control_parse 置位，任务态消费（无 now 上下文） */
+static uint8_t host_link_down;     /* 超时后置位：完全静默，SELECT 到达即清零 */
 volatile uint32_t edt_scope_dropped_frames, edt_log_dropped_frames;
 
 static uint16_t crc16(const uint8_t* d, uint32_t n) {
@@ -126,7 +135,10 @@ void edt_scope_bind_channel(uint8_t idx, const volatile float* source) {
 void edt_scope_set_channel(uint8_t idx, float v) {
   if (idx < ch_count) ch_value[idx] = v;
 }
+int edt_scope_host_link_down(void) { return host_link_down; }
+
 void edt_log_send(const char* text) {
+  if (host_link_down) return; /* 主机断连：空闲日志一并静默 */
   uint16_t n = 0;
   if (!text) return;
   while (n < EDT_MAX_PAYLOAD && text[n]) ++n;
@@ -177,7 +189,12 @@ static void control_parse(void) {
     if (crc16(control_rx + 2, (uint32_t)(4 + payload_len)) != expected) {
       memmove(control_rx, control_rx + 1, --control_len); continue;
     }
-    if (control_rx[2] == EDT_TYPE_SELECT) apply_selection(control_rx + 6, payload_len);
+    if (control_rx[2] == EDT_TYPE_SELECT) {
+        apply_selection(control_rx + 6, payload_len);
+        host_hb_seen = 1; /* SELECT 同样证明主机在线 */
+    } else if (control_rx[2] == EDT_TYPE_HEARTBEAT) {
+        host_hb_seen = 1;
+    }
     control_len -= total; memmove(control_rx, control_rx + total, control_len);
   }
 }
@@ -202,6 +219,20 @@ void edt_scope_task(uint32_t now_ms) {
   { /* UART 下行（PYRo 驱动 ISR 环 → 任务态解析），与 RTT 下行同一解析器 */
     extern void edt_uart_poll_control(void);
     edt_uart_poll_control();
+  }
+  if (host_hb_seen) {
+    host_hb_seen = 0;
+    last_host_ms = now_ms;
+    host_link_down = 0; /* 主机恢复：SELECT/心跳到达即解除静默 */
+  }
+  if (ch_count && last_host_ms && now_ms - last_host_ms > EDT_HOST_TIMEOUT_MS) {
+    /* 主机断连：停止采样并完全静默（CONFIG/LOG 心跳一并停止）。
+     * 配置保持不变——主机重连后的 SELECT 会重新应用并解除静默。 */
+    ch_count = 0;
+    host_link_down = 1;
+  }
+  if (host_link_down) {
+    return; /* 完全静默（下行解析已在上方运行，SELECT 可随时唤醒） */
   }
   if (!sent_config || config_dirty || now_ms - last_config_ms >= 1000u) {
     uint8_t cfg[12 + 8 * 8] = {0};

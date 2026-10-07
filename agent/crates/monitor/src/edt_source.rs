@@ -19,6 +19,10 @@ pub const TYPE_SCOPE_INDEXED: u8 = 0x05;
 pub const TYPE_SCOPE_RAW: u8 = 0x06;
 pub const TYPE_SELECT: u8 = 0x10;
 pub const TYPE_CONTROL_ERROR: u8 = 0x11;
+/// 主机保活心跳（主机→下位机）：RTT 与 UART 下行链路统一语义。
+/// 目标侧超过 3 拍无任何下行帧（心跳/SELECT）即判定主机断连，
+/// 停止采样并完全静默，收到 SELECT/心跳即恢复。
+pub const TYPE_HEARTBEAT: u8 = 0x12;
 pub const MAX_PAYLOAD: usize = 1024;
 
 /// CONFIG v1 uses byte 5 = 1, byte 6 = 4, and a u32 address per f32 channel.
@@ -103,6 +107,15 @@ pub fn selection_frame(generation: u32, rate_hz: u32, targets: &[(u32, u32)]) ->
     frame
 }
 
+/// 主机保活心跳帧（零载荷）：SYNC/TYPE=0x12/SEQ/LEN=0/CRC。
+/// RTT 与 UART 下行同帧同语义（链路行为统一）。
+pub fn heartbeat_frame(seq: u8) -> Vec<u8> {
+    let mut frame = vec![SYNC0, SYNC1, TYPE_HEARTBEAT, seq];
+    frame.extend(0u16.to_le_bytes());
+    frame.extend(crc16_ccitt(&frame[2..]).to_le_bytes());
+    frame
+}
+
 #[derive(Debug)]
 pub struct Frame {
     pub kind: u8,
@@ -110,7 +123,7 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
-fn crc16_ccitt(data: &[u8]) -> u16 {
+pub fn crc16_ccitt(data: &[u8]) -> u16 {
     let mut c: u16 = 0xFFFF;
     for &b in data {
         c ^= (b as u16) << 8;

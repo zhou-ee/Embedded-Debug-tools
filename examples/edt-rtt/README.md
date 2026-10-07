@@ -40,6 +40,8 @@ ORE 溢出，下行通路全断且无任何报错**（真机实测复现过）�
 `edt_uart.cpp/h` 提供与 RTT 同帧同 SEQ 的 UART 镜像：`edt_uart_init(&huart1)` 绑定实例后，`send_frame` 双路输出（RTT + UART），主机侧任选其一消费。
 **下行通路**（V1.2.77 新增）：主机的 SELECT 帧经 PYRo 驱动 ISR 回调只入环形缓冲（多协议回调链运行在中断上下文，必须轻量——在 ISR 里解析/外发会在 1KB 主栈上溢出并冻结目标，且 RTT 写与主循环互锁；真机实测复现），`edt_uart_poll_control()` 由 `edt_scope_task` 在主循环任务态排空并喂控制解析器。`pyro_uart_drv` 的 `poll_rx` 顺带补挂因 HAL 锁被阻塞 TX 占用而失败的接收重启（ISR 内重挂返回 BUSY 时置 pending，绝不让 RX 静默死亡）。`send_frame` 的"发送成功"语义为 RTT 与 UART 任一路接受即可——纯 UART 会话（无 RTT 消费者）下 RTT 满转 SKIP 不能否决 CONFIG 首发与 config_dirty 重试，否则任务在 CONFIG 门停摆、示波帧永不发出（真机实测复现）。g4_tool_test 经 CubeMX 启用 USART1：PA9=TX、PA10=RX，921600 8N1；三通道 f32@1kHz 占用 921600 波特容量的 78%，更多通道需降频或提高波特率。注意：UART 下行仅承载示波链路（SELECT 只含示波目标；V1.2.81 起监视链路不走 UART，监视值需 SWD/RTT 调试通路）。
 
+**主机保活心跳（V1.2.84，RTT/UART 下行统一）**：主机每 2s 发零载荷 `12` HEARTBEAT 帧（RTT 走 EDT_CTRL 环，UART 走 COM）；目标 6s 无任何下行帧（心跳/SELECT）即判定断连——停止采样并完全静默（含 CONFIG/LOG），SELECT 到达即恢复。停止采样=主机先发空选择再断链。
+
 ## 地址校验与变量读取
 
 `edt_scope_address_valid` 的 weak 默认实现只放行 STM32G431 的主 SRAM（0x20000000..0x20008000，32KB）与内部 FLASH。换板或使用 CCM SRAM（G4 为 0x10000000 起）时必须按目标内存映射覆写该函数，否则变量会被固件以 CONTROL_ERROR 2（内存范围）拒绝。`edt_scope_read_target` 对对齐的 1/2/4 字节使用原子宽度读取防止撕裂；32 位机不存在无写方配合的原子 64 位读，8 字节变量当前可能读到撕裂值，依赖防撕裂的场合应覆写该函数（如屏蔽中断或双缓冲+序号）。修改本目录源码后建议运行 `python scripts/edt_arm_syntax_check.py` 用真实交叉工具链做语法检查——宿主 gcc 通过不代表目标工具链通过。
