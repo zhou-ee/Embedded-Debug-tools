@@ -31,6 +31,8 @@ EDT_CTRL 下行流激活（CONFIG v2，带地址与 generation）时目标发送
 
 零载荷帧（SYNC/TYPE=12/SEQ/LEN=0/CRC）。主机每 **2s** 一拍，经各自下行链路发送：RTT 走 EDT_CTRL 下行环，UART 走 COM 口。目标侧超过 **6s**（3 拍+裕量）无任何下行帧（HEARTBEAT/SELECT 均算主机活动）即判定主机断连：停止采样并**完全静默**（SCOPE/CONFIG/LOG 一并停止，配置保持），收到 SELECT/心跳即恢复。这保证引擎崩溃/拔线/断连后目标不会无限空发——与"上位机发指令、下位机才发送"的模型闭环。
 
+**上行链路跟随（V1.2.85）**：目标跟踪主机活动链路（下行帧从 RTT 环来=RTT，从 UART 来=UART），上行帧（SCOPE/CONFIG/LOG）只发当前活动链路（从未收到主机帧前双路发发现帧）。换源/停止后旧链路立即静默；主机断连 6s 后连空闲 CONFIG/LOG 也一并静默；周期 CONFIG 重发仅在采样进行时保留（空闲时选择变更只应答一次）。
+
 ## 目标端写入与采样
 
 整帧组装后只调用一次 `SEGGER_RTT_Write`，使用 `SEGGER_RTT_MODE_NO_BLOCK_SKIP`。环形缓冲不足时丢弃整帧，不能分别写头、数据、CRC，否则可能留下半帧。RTT 初始化和额外通道配置只执行一次；再次调用 `SEGGER_RTT_Init` 会清掉额外通道。

@@ -34,6 +34,10 @@ static size_t control_len;
 static uint32_t last_host_ms;
 static uint8_t host_hb_seen;       /* control_parse 置位，任务态消费（无 now 上下文） */
 static uint8_t host_link_down;     /* 超时后置位：完全静默，SELECT 到达即清零 */
+/* 主机活动链路：0=未知（双路发现帧）/1=RTT/2=UART——下行帧从哪条链路来，
+ * 上行帧（SCOPE/CONFIG/LOG）就只往哪条链路发（V1.2.85 链路统一：
+ * 换源后旧链路立即静默，不再双路镜像空发） */
+static uint8_t host_link;
 volatile uint32_t edt_scope_dropped_frames, edt_log_dropped_frames;
 
 static uint16_t crc16(const uint8_t* d, uint32_t n) {
@@ -96,12 +100,16 @@ static int send_frame(uint8_t type, const uint8_t* payload, uint16_t len) {
   uint16_t crc = crc16(frame + 2, (uint32_t)(4u + len));
   frame[6 + len] = (uint8_t)crc;
   frame[7 + len] = (uint8_t)(crc >> 8);
-  size_t n = is_log ? edt_rtt_write_log(frame, len + 8u) : edt_rtt_write(frame, len + 8u);
-  /* UART 镜像：同一帧（同 SEQ）双路输出，主机侧任选 RTT 或 UART 消费；
-   * UART 不反压主循环（超时保护在 edt_uart_send 内部） */
-  size_t u = edt_uart_send(frame, len + 8u);
-  /* 双路全拒才算丢：纯 UART 会话（无 RTT 消费者）下 RTT 满转 SKIP，
-   * 但 UART 已送出——CONFIG 重试门与 config_dirty 语义不能被 RTT 单路否决 */
+  /* 上行只发主机当前活动链路（host_link 由下行帧来源驱动）：
+   * 未知=双路（首次发现的 CONFIG 探测帧），RTT=仅 RTT，UART=仅 UART。
+   * 换源后旧链路立即静默——心跳让"主机在线"成立但链路已切换。 */
+  size_t n = 0;
+  if (host_link != 2u)
+    n = is_log ? edt_rtt_write_log(frame, len + 8u) : edt_rtt_write(frame, len + 8u);
+  size_t u = 0;
+  if (host_link != 1u) u = edt_uart_send(frame, len + 8u);
+  /* 双路全拒才算丢：活动链路满/失败时 CONFIG 重试门与 config_dirty
+   * 语义不能被否决 */
   if (n != len + 8u && u != len + 8u) {
     if (is_log) ++edt_log_dropped_frames; else ++edt_scope_dropped_frames;
     return 0;
@@ -203,12 +211,14 @@ static void poll_control(void) {
   for (unsigned pass = 0; pass < 4; ++pass) {
     size_t got = edt_rtt_read_down(control_rx + control_len, sizeof(control_rx) - control_len);
     control_len += got;
+    if (got) host_link = 1u; /* RTT 下行活动：上行切换到 RTT 链路 */
     control_parse();
     if (!got) break;
   }
 }
 void edt_scope_control_feed(const uint8_t *data, size_t len) {
   /* PYRo UART 驱动回调链喂入：与 RTT 下行共用装配缓冲与解析器 */
+  if (len) host_link = 2u; /* UART 下行活动：上行切换到 UART 链路 */
   for (size_t i = 0; i < len; ++i) {
     if (control_len < sizeof(control_rx)) control_rx[control_len++] = data[i];
   }
@@ -225,8 +235,9 @@ void edt_scope_task(uint32_t now_ms) {
     last_host_ms = now_ms;
     host_link_down = 0; /* 主机恢复：SELECT/心跳到达即解除静默 */
   }
-  if (ch_count && last_host_ms && now_ms - last_host_ms > EDT_HOST_TIMEOUT_MS) {
+  if (last_host_ms && now_ms - last_host_ms > EDT_HOST_TIMEOUT_MS) {
     /* 主机断连：停止采样并完全静默（CONFIG/LOG 心跳一并停止）。
+     * 空闲态同样适用——换源/停止后旧链路 6s 内静默。
      * 配置保持不变——主机重连后的 SELECT 会重新应用并解除静默。 */
     ch_count = 0;
     host_link_down = 1;
@@ -234,7 +245,7 @@ void edt_scope_task(uint32_t now_ms) {
   if (host_link_down) {
     return; /* 完全静默（下行解析已在上方运行，SELECT 可随时唤醒） */
   }
-  if (!sent_config || config_dirty || now_ms - last_config_ms >= 1000u) {
+  if (!sent_config || config_dirty || (ch_count && now_ms - last_config_ms >= 1000u)) {
     uint8_t cfg[12 + 8 * 8] = {0};
     cfg[0] = ch_count;
     cfg[5] = dynamic_scope ? 2 : 1;
