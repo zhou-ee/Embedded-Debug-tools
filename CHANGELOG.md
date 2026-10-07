@@ -1,5 +1,11 @@
 # Changelog
 
+## [V1.2.81] — 移除 UART 实时变量监视链路（UART 只承载示波）
+
+- 按用户决策：UART 链路只承载示波（+日志镜像），监视值不再经 UART 帧流派生。选择帧只含示波目标——watch 不再参与 scope∪watch 联合选择（不再占用 UART 通道/挤占示波带宽，8 通道上限全部留给示波变量）。
+- 移除 `derive_uart_watch` 与 watch 目标的 UART 下行联动（UpdateWatchTargets 不再触发重发选择）。UART 源下监视列表不刷新（监视值需 SWD 调试态或 RTT 插帧），面板工具提示已同步。
+- 回归测试更新：`edt_uart_selection_is_scope_only_watch_link_removed`（选择=仅 scope 目标）。
+
 ## [V1.2.80] — sim 路径彻底不可见 + 打开 CLion 不再自动拉起引擎
 
 - [P1] **Watch/示波静默喂 sim 假值（用户实测）**：有效后端在连接时定型——sim 承载引擎下把源切到 SWD（或连接竞态导致 kind 停在 0），sim 信号区假值静默喂给 Watch/示波。修复双层：①连接参数新增 `carrierUart` 标志，引擎侧硬门禁 sim 假值（无论 kind 如何；显式选择 sim 后端的会话不受影响）；②`setScopeSource` 检测有效后端变化即重连引擎（sim 承载 ↔ openocd/probe-rs）。

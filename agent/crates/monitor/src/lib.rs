@@ -376,7 +376,6 @@ struct Engine {
     /// 目标侧丢弃计数器地址/最近读值（RTT 源 + 固件提供符号时有效）
     edt_target_drops_addr: Option<u32>,
     /// UART 源的 Watch 派生节流（与 watch_freq 一致，可选）
-    last_uart_watch_emit: Option<Instant>,
     edt_target_drops: Option<u32>,
     next_edt_drops_poll: Instant,
     /// 目标采样计数驱动时间轴；主机轮询延迟与真实缺样分别统计。
@@ -491,7 +490,6 @@ impl Engine {
             edt_stop_attempts: 0,
             edt_stop_next_try: None,
             edt_target_drops_addr: None,
-            last_uart_watch_emit: None,
             edt_target_drops: None,
             next_edt_drops_poll: Instant::now(),
             rtt_clock: edt_source::SampleClock::default(),
@@ -907,11 +905,6 @@ impl Engine {
                 self.watch_targets = targets;
                 if was_empty && !self.watch_targets.is_empty() {
                     self.next_watch = Instant::now();
-                }
-                // UART 源：监视变量参与 UART 下行选择（scope ∪ watch），
-                // 变更须重发选择帧
-                if self.scope_source_kind == 2 {
-                    self.mark_edt_selection_changed();
                 }
             }
             Command::UpdateScopeTargets(targets) => {
@@ -1852,9 +1845,8 @@ impl Engine {
 
     fn sample_watch(&mut self) {
         // sim 承载（UART 数据源的引擎载体）：sim 信号区是假值，绝不能喂给
-        // 用户造成"监视在刷新"的误判——Watch 值唯一来源是 UART 帧派生
-        // （derive_uart_watch）。carrier_uart 覆盖连接竞态与源切换中间态
-        // （承载中切 SWD 源：kind 已变 0 但后端还是 sim——静默喂假值）。
+        // 用户造成"监视在刷新"的误判。UART 源不承载监视链路（监视值仅
+        // SWD/RTT 插帧来源），此门禁防止承载中误入其它源的静默假值。
         // 显式选择 sim 后端的会话（carrier_uart=false）不受影响。
         if self.params.as_ref().is_some_and(|p| {
             p.kind == BackendKind::Sim && (p.carrier_uart || self.scope_source_kind == 2)
@@ -2366,9 +2358,6 @@ impl Engine {
         for t in &self.scope_targets {
             push(t.addr, t.size, &mut out);
         }
-        for t in &self.watch_targets {
-            push(t.addr, t.size, &mut out);
-        }
         out
     }
 
@@ -2387,9 +2376,6 @@ impl Engine {
             }
         };
         for t in &self.scope_targets {
-            push(t.addr, t.size, &mut out);
-        }
-        for t in &self.watch_targets {
             push(t.addr, t.size, &mut out);
         }
         // 通道映射按 UART 选择重建（scope 变量的取值走同一映射）
@@ -2452,32 +2438,6 @@ impl Engine {
 
     /// UART 源的 Watch 派生：从帧流的通道值按 watch 目标地址匹配，
     /// 以 watch_freq 节流发 WatchData（无 SWD 时监视的唯一来源）。
-    fn derive_uart_watch(&mut self, values: &HashMap<String, Vec<u8>>) {
-        if self.watch_targets.is_empty() {
-            return;
-        }
-        let interval = Duration::from_secs_f64(1.0 / self.watch_freq.clamp(1.0, 50.0));
-        if let Some(last) = self.last_uart_watch_emit {
-            if last.elapsed() < interval {
-                return;
-            }
-        }
-        self.last_uart_watch_emit = Some(Instant::now());
-        let mut watch_values = HashMap::new();
-        for t in &self.watch_targets {
-            let key = format!("0x{:08x}", t.addr);
-            if let Some(bytes) = values.get(&key) {
-                watch_values.insert(t.id.clone(), bytes.clone());
-            }
-        }
-        if !watch_values.is_empty() {
-            self.emit(Event::WatchData {
-                values: watch_values,
-                halted: false,
-            });
-        }
-    }
-
     /// 经下行控制通道发送停止帧（空选择）。poller 在位时顺带保存其控制
     /// 通道描述符，供数据源切换/poller 重建后继续重试。
     /// 返回 Ok(true) = 已写入；Ok(false) = 无 EDT_CTRL 通道（旧固件），
@@ -2812,11 +2772,6 @@ impl Engine {
                             })
                             .unwrap_or_default();
                         values.insert(format!("0x{:08x}", target.addr), value);
-                    }
-                    // UART 源：无 SWD/DAP 可读，Watch 值从同一帧流的通道派生
-                    // （UART 选择 = scope ∪ watch，监视变量必在通道里）
-                    if self.scope_source_kind == 2 {
-                        self.derive_uart_watch(&values);
                     }
                     self.scope_seq += 1;
                     self.perf_frames += 1;

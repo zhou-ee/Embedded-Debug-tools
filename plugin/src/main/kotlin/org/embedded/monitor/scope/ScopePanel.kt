@@ -135,7 +135,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         preferredSize = Dimension(JBUI.scale(96), JBUI.scale(22))
         font = JBFont.label().deriveFont(10.5f)
         toolTipText = "示波数据来源：SWD 轮询（默认）/ RTT（目标机经调试通道推送）/ UART（COM 口独立通路，" +
-                "同时驱动实时变量监视与日志；Watch 变量选择经 UART 下行下发）"
+                "承载示波与日志链路；实时变量监视不走 UART，仍需 SWD 调试态）"
         addActionListener {
             // init 的编程式选中（恢复持久化源）不触发切换——否则打开 CLion
             // 面板即自动拉起引擎（实测"调试默认开启"的根因）

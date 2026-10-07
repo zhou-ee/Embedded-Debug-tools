@@ -1568,7 +1568,9 @@ fn edt_target_drops_counter_flows_to_scope_perf() {
 /// `UartSource` 之外的路径驱动——这里直接测引擎逻辑（串口侧由
 /// repro_uart_source.py 真机验证）。
 #[test]
-fn edt_uart_selection_covers_watch_and_clears_dirty_on_send() {
+fn edt_uart_selection_is_scope_only_watch_link_removed() {
+    // V1.2.81：UART 链路只承载示波（+日志镜像）——监视链路已删除，
+    // 选择帧只含 scope 目标（watch 不再参与/不占用通道）
     let (mut e, _, _) = engine(true);
     e.scope_source_kind = 2;
     // 用 None 后端：UART 源不走 DebugBackend
@@ -1588,17 +1590,16 @@ fn edt_uart_selection_covers_watch_and_clears_dirty_on_send() {
         size: 4,
         auto_refresh: true,
     }]));
-    assert!(e.rtt_selection_dirty, "source/target changes mark dirty");
     let targets = e.edt_uart_requested_targets();
     assert_eq!(
         targets,
-        vec![(0x20005000, 4), (0x20005004, 4)],
-        "selection must be the union of scope and watch targets"
+        vec![(0x20005000, 4)],
+        "selection must contain scope targets only (watch link removed)"
     );
     assert_eq!(
         e.rtt_target_channels,
         vec![Some(0)],
-        "scope var maps to union channel 0 (watch var occupies channel 1)"
+        "scope var maps to channel 0 (watch var not in selection)"
     );
 }
 

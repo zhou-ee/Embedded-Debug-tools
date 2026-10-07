@@ -502,16 +502,17 @@ class LiveWatchPanel(private val project: Project) :
 
     val freqCombo = JComboBox(EmbeddedMonitorSettings.VALID_WATCH_FREQS.map { "$it Hz" }.toTypedArray())
 
-    /** 数据源下拉（与示波器面板共用同一全局设置）：Watch 只有 SWD 与 UART
-     *  两个源——UART 源时 Watch 从 UART 帧流派生（无 SWD 也可监视）。
+    /** 数据源下拉（与示波器面板共用同一全局设置）：UART 源只承载示波/
+     *  日志链路——监视值仍来自 SWD（调试态）或 RTT 插帧，UART 源下监视
+     *  值不会刷新（无 SWD 时为空）。
      *  示波器专属的 RTT 源下，监视值经 RTT 帧流插帧推送（同属调试通路，
      *  本下拉仍显示 SWD 项）。 */
     private val sourceCombo = JComboBox(arrayOf("SWD 轮询", "UART (COM 口)")).apply {
         preferredSize = Dimension(JBUI.scale(96), JBUI.scale(22))
         font = JBFont.label().deriveFont(10.5f)
         toolTipText = "数据源（与示波器共用，仅 SWD/UART 两项）：SWD 轮询（含 RTT 源下的" +
-                "帧流插帧推送——同属调试通路）/ UART（COM 口独立通路，无需 SWD——" +
-                "Watch 值经 UART 帧流派生，变量选择经 UART 下行下发）"
+                "帧流插帧推送——同属调试通路）/ UART（COM 口独立通路，仅承载示波与" +
+                "日志链路；监视值仍需 SWD 调试态，UART 源下监视列表不刷新）"
         addActionListener {
             // init 的编程式选中（恢复持久化源）不触发切换——否则打开 CLion
             // 面板即自动拉起引擎（实测"调试默认开启"的根因）
