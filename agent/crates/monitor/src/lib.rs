@@ -2032,6 +2032,16 @@ impl Engine {
                         message: format!("EDT Scope Stream：UART {} @{} 已打开", u.port, u.baud),
                     });
                     self.uart_source = Some(u);
+                    // 源丢弃期间目标可能重启过（空配置等待选择）——失配即重发
+                    if !self.scope_targets.is_empty()
+                        && self.rtt_config.as_ref().is_none_or(|c| {
+                            c.generation != Some(self.rtt_request_generation)
+                                || c.channel_count == 0
+                                || c.addresses.is_none()
+                        })
+                    {
+                        self.mark_edt_selection_changed();
+                    }
                 }
                 Err(e) => {
                     if self.rtt_scan_fail_streak == 0 {
@@ -2284,6 +2294,31 @@ impl Engine {
     /// UART 源的选择目标：scope ∪ watch（按 addr+size 去重，cap 8）——
     /// 无 SWD 时 watch 值也从同一帧流派生，监视变量必须在选择里。
     /// 同时更新 rtt_target_channels 映射（scope 变量的通道匹配）。
+    /// UART 选择目标列表（纯函数版：不重建通道映射——CONFIG 失配比对用，
+    /// 避免在借用 config 时触 发 &mut 自身）。
+    fn edt_uart_selection_list(&self) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        let push = |addr: u64, size: u32, out: &mut Vec<(u32, u32)>| {
+            let Ok(addr) = u32::try_from(addr) else { return };
+            if !(addr >= 0x1000 && matches!(size, 1 | 2 | 4 | 8)) {
+                return;
+            }
+            if addr.checked_add(size).is_none() {
+                return;
+            }
+            if !out.contains(&(addr, size)) && out.len() < 8 {
+                out.push((addr, size));
+            }
+        };
+        for t in &self.scope_targets {
+            push(t.addr, t.size, &mut out);
+        }
+        for t in &self.watch_targets {
+            push(t.addr, t.size, &mut out);
+        }
+        out
+    }
+
     fn edt_uart_requested_targets(&mut self) -> Vec<(u32, u32)> {
         let mut out: Vec<(u32, u32)> = Vec::new();
         let push = |addr: u64, size: u32, out: &mut Vec<(u32, u32)>| {
@@ -2632,8 +2667,27 @@ impl Engine {
                                 config.addresses.is_some()
                             ),
                         });
+                        let mismatched = config.addresses.as_ref().is_none_or(|addresses| {
+                            let selected: Vec<_> = addresses
+                                .iter()
+                                .copied()
+                                .zip(config.sizes.iter().copied())
+                                .collect();
+                            selected != self.edt_uart_selection_list()
+                        });
                         self.rtt_config = Some(config);
                         self.rebuild_edt_channel_map();
+                        // UART 源目标重启/配置失配自愈（对齐 RTT 路径的 ack 比对）：
+                        // 目标重启后固件回到空配置（ch_count=0、无地址映射），主机
+                        // 若不重发选择，目标永远停在空配置——示波冻结而主循环日志
+                        // 照常（真机实测：tick 继续走、波形停摆，停止/重启采样才
+                        // 恢复）。失配即重发（generation 由 mark 递增，幂等收敛）。
+                        if self.scope_source_kind == 2
+                            && !self.scope_targets.is_empty()
+                            && mismatched
+                        {
+                            self.mark_edt_selection_changed();
+                        }
                     }
                 }
                 edt_source::TYPE_SCOPE
