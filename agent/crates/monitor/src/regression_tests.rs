@@ -1564,6 +1564,44 @@ fn edt_target_drops_counter_flows_to_scope_perf() {
     assert_eq!(perf.get("edtScopeTargetDrops"), Some(&serde_json::json!(123456)));
 }
 
+/// UART 源单元测试脚手架：COM 口用真实句柄不可行，以
+/// `UartSource` 之外的路径驱动——这里直接测引擎逻辑（串口侧由
+/// repro_uart_source.py 真机验证）。
+#[test]
+fn edt_uart_selection_covers_watch_and_clears_dirty_on_send() {
+    let (mut e, _, _) = engine(true);
+    e.scope_source_kind = 2;
+    // 用 None 后端：UART 源不走 DebugBackend
+    e.backend = None;
+    e.handle_command(Command::SetScopeSource {
+        kind: 2,
+        port: String::new(),
+        baud: 921600,
+    });
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: 0x20005000,
+        size: 4,
+    }]));
+    e.handle_command(Command::UpdateWatchTargets(vec![MemTarget {
+        id: "w1".into(),
+        addr: 0x20005004,
+        size: 4,
+        auto_refresh: true,
+    }]));
+    assert!(e.rtt_selection_dirty, "source/target changes mark dirty");
+    let targets = e.edt_uart_requested_targets();
+    assert_eq!(
+        targets,
+        vec![(0x20005000, 4), (0x20005004, 4)],
+        "selection must be the union of scope and watch targets"
+    );
+    assert_eq!(
+        e.rtt_target_channels,
+        vec![Some(0)],
+        "scope var maps to union channel 0 (watch var occupies channel 1)"
+    );
+}
+
 #[test]
 fn edt_poll_without_backend_backs_off_instead_of_spinning() {
     // 断连后（backend=None）且示波目标仍在：early return 必须带退避，

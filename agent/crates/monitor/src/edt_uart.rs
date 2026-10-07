@@ -69,11 +69,38 @@ impl UartSource {
             to.ReadIntervalTimeout = 1;
             to.ReadTotalTimeoutMultiplier = 0;
             to.ReadTotalTimeoutConstant = 1; // 无数据时 ~1ms 返回
+            // 写总超时：对端停摆/驱动异常时 WriteFile 不无限阻塞（下行选择帧）
+            to.WriteTotalTimeoutConstant = 200;
+            to.WriteTotalTimeoutMultiplier = 0;
             if SetCommTimeouts(handle, &to) == 0 {
                 return Err("SetCommTimeouts 失败".into());
             }
         }
         Ok(source)
+    }
+
+    /// 下行通路：向 COM 口写选择帧（与 RTT EDT_CTRL 同帧格式：SYNC/TYPE/
+    /// LEN/payload/CRC）。写有 200ms 总超时保护；目标侧 UART RX 环 +
+    /// CRC 校验兜底。返回写入字节数。
+    pub fn send_selection(&mut self, frame: &[u8]) -> Result<usize, String> {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        let mut written: u32 = 0;
+        let ok = unsafe {
+            WriteFile(
+                self.handle as _,
+                frame.as_ptr(),
+                frame.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || written as usize != frame.len() {
+            return Err(format!(
+                "下行选择帧写入失败（写了 {written}/{} 字节）",
+                frame.len()
+            ));
+        }
+        Ok(written as usize)
     }
 
     /// 非阻塞读取当前可用的全部字节并解帧（引擎循环驱动）。

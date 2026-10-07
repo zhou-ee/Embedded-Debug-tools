@@ -73,6 +73,9 @@ pub struct Session {
     scope_source: Mutex<u8>,
     /// 目标侧 edt_scope_dropped_frames 地址（ELF 提供符号时解析；跨引擎重启持久）
     edt_target_drops_addr: Mutex<Option<u32>>,
+    /// UART 源的串口与波特率（跨引擎重启持久，engine_connect 重发）
+    uart_port: Mutex<String>,
+    uart_baud: Mutex<u32>,
     /// 收尾超时未能退出的旧泵线程：句柄 + 是否拥有探针 + 弃养标志。
     /// attach-only 共存模式下分离弃养（旧引擎不拥有探针，收尾降级为
     /// 仅断连）；owned 模式保持拒绝，避免新旧引擎抢占同一 USB probe
@@ -100,6 +103,8 @@ impl Session {
             watchpoints: Mutex::new(Vec::new()),
             scope_source: Mutex::new(0),
             edt_target_drops_addr: Mutex::new(None),
+            uart_port: Mutex::new(String::new()),
+            uart_baud: Mutex::new(921600),
             zombie_pumps: Mutex::new(Vec::new()),
             pump_meta: Mutex::new(None),
         }
@@ -157,8 +162,8 @@ impl Session {
         if src_kind != 0 {
             let _ = cmd_tx.send(Command::SetScopeSource {
                 kind: src_kind,
-                port: String::new(),
-                baud: 921600,
+                port: self.uart_port.lock().clone(),
+                baud: *self.uart_baud.lock(),
             });
         }
         // Some=下发地址；None=新 ELF 未提供符号，撤销旧地址
@@ -404,15 +409,27 @@ impl Session {
                 let kind = p
                     .get("kind")
                     .and_then(Value::as_str)
-                    .ok_or("缺少 kind（swd / rtt）")?;
+                    .ok_or("缺少 kind（swd / rtt / uart）")?;
                 let k = match kind {
                     "swd" => 0u8,
                     "rtt" => 1u8,
-                    other => return Err(format!("未知数据源: {other}（swd / rtt）")),
+                    "uart" => 2u8,
+                    other => return Err(format!("未知数据源: {other}（swd / rtt / uart）")),
                 };
                 *self.scope_source.lock() = k;
-                let port = String::new();
-                let baud = 921600u32;
+                // UART 源的 COM 口与波特率必须透传（此前丢弃导致 open("") 永远失败）
+                let port = p
+                    .get("port")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let baud = p
+                    .get("baud")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(921600);
+                *self.uart_port.lock() = port.clone();
+                *self.uart_baud.lock() = baud;
                 let _ = self.send_cmd(Command::SetScopeSource {
                     kind: k,
                     port,

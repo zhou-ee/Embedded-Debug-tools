@@ -1,5 +1,11 @@
 # Changelog
 
+## [V1.2.72] — UART 源端口透传与看门狗守卫修正
+
+- [P1] UART 源的 COM 口与波特率此前在会话分发层被丢弃（硬编码空端口+921600）——`set_scope_source` 打开 `""` 永远失败（真机复现"串口 打开失败"），UART 源完全不可用。修复：会话存储 `uart_port/uart_baud`（跨引擎重启持久、engine_connect 重发），分发层透传；引擎命令落地前的竞态打开会以空端口失败一次（限流日志），随后按真实端口重试。
+- [P2] 楔死看门狗双守卫：全部示波变量被移除（无样本流属正常）与调试重启窗口期间不触发强制重建。
+- [P2] `syncDebugAndEngineState` 的调试退出判定改为持续 ≥10s 确认（单拍命中曾清空连接意图，绕过退出确认窗口）。
+
 ## [V1.2.71] — UART 数据源真机通路（固件镜像传输）
 
 - 固件（g4_tool_test）经 CubeMX 启用 USART1（PA9=TX / PA10=RX，异步 921600 8N1，APB2 170MHz 下波特率误差 0.006%），`edt/edt_uart.c/h` 提供 UART 镜像传输：`send_frame` 把与 RTT 相同的 EDT 帧（同 SEQ/payload/CRC）双路输出，主机侧任选 RTT 或 UART 消费。921600 波特容量 92KB/s，三通道 f32@1kHz（72KB/s）占用 78%，更多通道需降频。

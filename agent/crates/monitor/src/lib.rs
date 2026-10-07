@@ -364,6 +364,8 @@ struct Engine {
     edt_stop_next_try: Option<Instant>,
     /// 目标侧丢弃计数器地址/最近读值（RTT 源 + 固件提供符号时有效）
     edt_target_drops_addr: Option<u32>,
+    /// UART 源的 Watch 派生节流（与 watch_freq 一致，可选）
+    last_uart_watch_emit: Option<Instant>,
     edt_target_drops: Option<u32>,
     next_edt_drops_poll: Instant,
     /// 目标采样计数驱动时间轴；主机轮询延迟与真实缺样分别统计。
@@ -471,6 +473,7 @@ impl Engine {
             edt_stop_attempts: 0,
             edt_stop_next_try: None,
             edt_target_drops_addr: None,
+            last_uart_watch_emit: None,
             edt_target_drops: None,
             next_edt_drops_poll: Instant::now(),
             rtt_clock: edt_source::SampleClock::default(),
@@ -848,6 +851,11 @@ impl Engine {
                 self.watch_targets = targets;
                 if was_empty && !self.watch_targets.is_empty() {
                     self.next_watch = Instant::now();
+                }
+                // UART 源：监视变量参与 UART 下行选择（scope ∪ watch），
+                // 变更须重发选择帧
+                if self.scope_source_kind == 2 {
+                    self.mark_edt_selection_changed();
                 }
             }
             Command::UpdateScopeTargets(targets) => {
@@ -2074,6 +2082,7 @@ impl Engine {
             }
         }
         self.service_edt_control();
+        self.service_uart_control();
         let poll_started = Instant::now();
         let poll_out = if self.scope_source_kind == 2 {
             match self.uart_source.as_mut() {
@@ -2192,6 +2201,115 @@ impl Engine {
             })
             .take(8)
             .collect()
+    }
+
+    /// UART 源的选择目标：scope ∪ watch（按 addr+size 去重，cap 8）——
+    /// 无 SWD 时 watch 值也从同一帧流派生，监视变量必须在选择里。
+    /// 同时更新 rtt_target_channels 映射（scope 变量的通道匹配）。
+    fn edt_uart_requested_targets(&mut self) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        let push = |addr: u64, size: u32, out: &mut Vec<(u32, u32)>| {
+            let Ok(addr) = u32::try_from(addr) else { return };
+            if !(addr >= 0x1000 && matches!(size, 1 | 2 | 4 | 8)) {
+                return;
+            }
+            if addr.checked_add(size).is_none() {
+                return;
+            }
+            if !out.contains(&(addr, size)) && out.len() < 8 {
+                out.push((addr, size));
+            }
+        };
+        for t in &self.scope_targets {
+            push(t.addr, t.size, &mut out);
+        }
+        for t in &self.watch_targets {
+            push(t.addr, t.size, &mut out);
+        }
+        // 通道映射按 UART 选择重建（scope 变量的取值走同一映射）
+        self.rtt_target_channels = self
+            .scope_targets
+            .iter()
+            .map(|target| {
+                out.iter()
+                    .position(|(a, sz)| *a as u64 == target.addr && *sz == target.size)
+            })
+            .collect();
+        out
+    }
+
+    /// UART 下行服务：脏选择经 COM 口下发（fire-and-forget——目标侧
+    /// CONFIG 周期重发不携带 ACK 语义，发送成功即视为已应用）。
+    fn service_uart_control(&mut self) {
+        if self.scope_source_kind != 2
+            || !self.rtt_selection_dirty
+            || self.uart_source.is_none()
+        {
+            return;
+        }
+        if let Some(sent_at) = self.rtt_control_sent_at {
+            if sent_at.elapsed() < Duration::from_millis(250) {
+                return;
+            }
+        }
+        let targets = self.edt_uart_requested_targets();
+        let frame = edt_source::selection_frame(
+            self.rtt_request_generation,
+            self.scope_freq.round().clamp(1.0, 5000.0) as u32,
+            &targets,
+        );
+        self.rtt_control_sent_at = Some(Instant::now());
+        match self
+            .uart_source
+            .as_mut()
+            .expect("uart_source checked")
+            .send_selection(&frame)
+        {
+            Ok(_) => {
+                self.rtt_selection_dirty = false;
+                self.rtt_control_sent_at = Some(Instant::now());
+            }
+            Err(error) => {
+                let now = Instant::now();
+                if self.last_error_text != error
+                    || now >= self.last_error_at + Duration::from_secs(1)
+                {
+                    self.last_error_text = error.clone();
+                    self.last_error_at = now;
+                    self.emit(Event::Log {
+                        message: format!("EDT Scope Stream：UART 下行配置失败，将重试：{error}"),
+                    });
+                }
+            }
+        }
+    }
+
+    /// UART 源的 Watch 派生：从帧流的通道值按 watch 目标地址匹配，
+    /// 以 watch_freq 节流发 WatchData（无 SWD 时监视的唯一来源）。
+    fn derive_uart_watch(&mut self, values: &HashMap<String, Vec<u8>>) {
+        if self.watch_targets.is_empty() {
+            return;
+        }
+        let interval = Duration::from_secs_f64(1.0 / self.watch_freq.clamp(1.0, 50.0));
+        if let Some(last) = self.last_uart_watch_emit {
+            if last.elapsed() < interval {
+                return;
+            }
+        }
+        self.last_uart_watch_emit = Some(Instant::now());
+        let mut watch_values = HashMap::new();
+        for t in &self.watch_targets {
+            let key = format!("0x{:08x}", t.addr);
+            if let Some(bytes) = values.get(&key) {
+                watch_values.insert(t.id.clone(), bytes.clone());
+            }
+        }
+        if !watch_values.is_empty() {
+            self.emit(Event::WatchData {
+                values: watch_values,
+                halted: false,
+            });
+        }
     }
 
     /// 经下行控制通道发送停止帧（空选择）。poller 在位时顺带保存其控制
@@ -2505,6 +2623,11 @@ impl Engine {
                             })
                             .unwrap_or_default();
                         values.insert(format!("0x{:08x}", target.addr), value);
+                    }
+                    // UART 源：无 SWD/DAP 可读，Watch 值从同一帧流的通道派生
+                    // （UART 选择 = scope ∪ watch，监视变量必在通道里）
+                    if self.scope_source_kind == 2 {
+                        self.derive_uart_watch(&values);
                     }
                     self.scope_seq += 1;
                     self.perf_frames += 1;
