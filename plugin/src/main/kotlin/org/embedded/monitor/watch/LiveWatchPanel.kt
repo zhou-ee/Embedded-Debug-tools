@@ -502,6 +502,24 @@ class LiveWatchPanel(private val project: Project) :
 
     val freqCombo = JComboBox(EmbeddedMonitorSettings.VALID_WATCH_FREQS.map { "$it Hz" }.toTypedArray())
 
+    /** 数据源下拉（与示波器面板共用同一全局设置）：Watch 值来源跟随
+     *  数据源——UART 源时 Watch 从 UART 帧流派生（无 SWD 也可监视）。 */
+    private val sourceCombo = JComboBox(arrayOf("SWD 轮询", "RTT 推送", "UART (COM 口)")).apply {
+        preferredSize = Dimension(JBUI.scale(96), JBUI.scale(22))
+        font = JBFont.label().deriveFont(10.5f)
+        toolTipText = "数据源（与示波器共用）：SWD 轮询 / RTT 推送 / UART（COM 口独立通路，" +
+                "无需 SWD——Watch 值经 UART 帧流派生，变量选择经 UART 下行下发）"
+        addActionListener {
+            val kind = when (selectedIndex) {
+                1 -> "rtt"; 2 -> "uart"; else -> "swd"
+            }
+            val ok = service.setScopeSource(kind)
+            if (!ok && kind != "swd") {
+                service.notify("数据源切换失败（引擎未连接或源暂不可用）", com.intellij.notification.NotificationType.WARNING)
+            }
+        }
+    }
+
     private val rootNode = DefaultMutableTreeNode("Root")
     private val treeModel = DefaultTreeModel(rootNode)
     private val tree = Tree(treeModel)
@@ -545,6 +563,12 @@ class LiveWatchPanel(private val project: Project) :
         addActionListener { service.resumeTarget() }
     }
     private val statusLabel = JBLabel("就绪")
+
+    init {
+        sourceCombo.selectedIndex = when (settings.scopeSource) {
+            "rtt" -> 1; "uart" -> 2; else -> 0
+        }
+    }
 
     private val uiTimer = Timer((1000.0 / watchRefreshFreq).roundToInt()) { tick() }
     private var elfCheckCounter = 0
@@ -671,6 +695,8 @@ class LiveWatchPanel(private val project: Project) :
                 }
             })
         }
+        bar.add(JBLabel("数据源").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+        bar.add(sourceCombo)
         bar.add(evaluateField, BorderLayout.CENTER)
 
         val evalActionBtn = JButton(AllIcons.Debugger.EvaluateExpression).apply {

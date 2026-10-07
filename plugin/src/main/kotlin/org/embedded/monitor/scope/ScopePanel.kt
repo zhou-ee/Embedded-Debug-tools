@@ -130,11 +130,12 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private val table = JBTable(tableModel)
 
     /** 曲线显示策略：连线/散点/阶梯/平滑（独立前端选择，仅影响渲染） */
-    /** 示波数据源：SWD 轮询 / RTT 推送 / UART（待硬件） */
-    private val scopeSourceCombo = JComboBox(arrayOf("SWD 轮询", "RTT 推送", "UART (待接入)")).apply {
+    /** 示波数据源：SWD 轮询 / RTT 推送 / UART（COM 口，同时供 Watch/日志） */
+    private val scopeSourceCombo = JComboBox(arrayOf("SWD 轮询", "RTT 推送", "UART (COM 口)")).apply {
         preferredSize = Dimension(JBUI.scale(96), JBUI.scale(22))
         font = JBFont.label().deriveFont(10.5f)
-        toolTipText = "示波数据来源：SWD 轮询（默认）/ RTT（目标机经调试通道推送）/ UART（需连接串口）"
+        toolTipText = "示波数据来源：SWD 轮询（默认）/ RTT（目标机经调试通道推送）/ UART（COM 口独立通路，" +
+                "同时驱动实时变量监视与日志；Watch 变量选择经 UART 下行下发）"
         addActionListener {
             val kind = when (selectedIndex) {
                 1 -> "rtt"; 2 -> "uart"; else -> "swd"

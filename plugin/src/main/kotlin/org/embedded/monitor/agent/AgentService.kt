@@ -1520,6 +1520,17 @@ class AgentService(private val project: Project) : Disposable {
             )
         }
 
+        // UART 数据源：引擎不需要 DAP——无调试态时以 sim 后端承载
+        // （COM 口独立于 DebugBackend 工作，示波/Watch/日志全部经 UART）。
+        // 调试态仍走 openocd attach-only（UART 与 GDB 共存）。
+        if (settings.scopeSource == "uart" && !isDebugging && !isOcdPortListening) {
+            return EffectiveBackendConfig(
+                backend = "sim",
+                attachOnly = false,
+                reason = "示波数据源为 UART：引擎以 sim 后端承载（无需 SWD/探针，数据经 COM 口）",
+            )
+        }
+
         // 独立模式（未调试、无已运行 OpenOCD）+ attach-only 设置：若能从 CLion
         // 运行配置解析出 board config 且配置了 openocd 路径，则自动降级为
         // **自启模式**（agent 自己拉起 OpenOCD）——否则 attach 到空端口必然失败

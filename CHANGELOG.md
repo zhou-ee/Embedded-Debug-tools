@@ -1,5 +1,11 @@
 # Changelog
 
+## [V1.2.74] — UART 源接入连接链路：Watch 面板源切换与 sim 承载
+
+- [P1] UART 源未接入连接链路：`determineEffectiveBackend` 无 UART 分支——无调试/无 OpenOCD 时按 probe-rs 连接（无探针即失败），引擎起不来，UART 源无数据。修复：示波数据源为 UART 且非调试态时以 **sim 后端承载引擎**（COM 口独立于 DebugBackend 工作，示波/Watch/日志全部经 UART；调试态仍 openocd attach-only 与 GDB 共存）。
+- 实时变量监视面板新增数据源下拉（与示波器面板共用同一全局设置，双向联动）——Watch 值在 UART 源下从 UART 帧流派生（无 SWD 也可监视），变量选择经 UART 下行下发。
+- 示波源下拉标签更新（"UART (COM 口)"），工具栏提示补充 UART 源的完整行为说明。
+
 ## [V1.2.73] — PYRo G4 UART 驱动接入与 NVIC 使能修复（真机端到端打通）
 
 - 固件 UART 底层接入 PYRo 驱动（G4 裸机适配版，架构复用自 PYRo-wl：静态映射 ISR 路由 + 多协议 RX 回调链 + IDLE 不定长接收；原版为 H7+FreeRTOS+DMA 双缓冲）。EDT 控制解析器经回调链消费下行选择帧。
