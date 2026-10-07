@@ -356,6 +356,8 @@ struct Engine {
     rtt_selection_dirty: bool,
     rtt_control_sent_at: Option<Instant>,
     rtt_scan_fail_streak: u32,
+    /// UART 读失败重开计数（独立于 RTT 扫描失败；成功后复位）
+    uart_fail_streak: u32,
     edt_stop_pending: bool,
     /// 切换数据源会销毁 poller，但目标端仍在采样；把控制通道描述符留下，
     /// 停止帧可经同一后端继续投递，不必让目标采样到缓冲溢出。
@@ -468,6 +470,7 @@ impl Engine {
             rtt_selection_dirty: true,
             rtt_control_sent_at: None,
             rtt_scan_fail_streak: 0,
+            uart_fail_streak: 0,
             edt_stop_pending: false,
             edt_stop_ctrl: None,
             edt_stop_attempts: 0,
@@ -951,6 +954,7 @@ impl Engine {
                 self.uart_port = port;
                 self.uart_baud = baud;
                 self.rtt_scan_fail_streak = 0;
+                self.uart_fail_streak = 0;
                 self.rebuild_edt_channel_map();
                 self.next_scope = Instant::now();
             }
@@ -1181,6 +1185,10 @@ impl Engine {
                                 params.speed_hz / 1000
                             )
                         }
+                        BackendKind::Sim if self.scope_source_kind == 2 => format!(
+                            "UART 数据源已连接（{} @{}）——无调试会话，数据经串口",
+                            self.uart_port, self.uart_baud
+                        ),
                         BackendKind::Sim => "仿真后端已连接（信号区 0x20000000-0x200000FF）".into(),
                     },
                 });
@@ -1778,6 +1786,14 @@ impl Engine {
     }
 
     fn sample_watch(&mut self) {
+        // UART 承载（sim 后端 + UART 源）：sim 信号区是假值，绝不能喂给
+        // 用户造成"监视在刷新"的误判——Watch 值唯一来源是 UART 帧派生
+        // （derive_uart_watch）。显式选择 sim 后端的会话不受影响。
+        if self.params.as_ref().is_some_and(|p| p.kind == BackendKind::Sim)
+            && self.scope_source_kind == 2
+        {
+            return;
+        }
         let halted = self.last_state.unwrap_or(false);
         let targets: Vec<MemTarget> = self
             .watch_targets
@@ -2006,9 +2022,21 @@ impl Engine {
                             message: format!("EDT Scope Stream：串口打开失败——{e}（持续重试）"),
                         });
                     }
+                    // 设备整体消失（重插拔后未回来）时同样要有阶段性提示，
+                    // 否则面板表现为静默冻结
+                    if self.rtt_scan_fail_streak == 20 || self.rtt_scan_fail_streak.is_multiple_of(100) {
+                        self.emit(Event::Log {
+                            message: format!(
+                                "EDT Scope Stream：串口持续打开失败（{} 次）——设备未枚举，请检查 USB 连接",
+                                self.rtt_scan_fail_streak
+                            ),
+                        });
+                    }
                     self.rtt_scan_fail_streak += 1;
-                    self.next_scope =
-                        Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
+                    self.next_scope = Instant::now()
+                        + Duration::from_millis(
+                            (2u64 << self.rtt_scan_fail_streak.min(10)).min(2000),
+                        );
                     return;
                 }
             }
@@ -2111,6 +2139,7 @@ impl Engine {
         let (mut frames, lines) = match poll_out {
             Ok(out) => {
                 self.rtt_scan_fail_streak = 0;
+                self.uart_fail_streak = 0;
                 out
             }
         Err(e) => {
@@ -2137,6 +2166,22 @@ impl Engine {
             self.rtt_poller = None;
             // 死掉的串口句柄必须丢弃才能重新 open（RTT 路径此字段本为 None）
             self.uart_source = None;
+            // UART 专用退避：CDC 驱动僵死（error 22/31，设备在但管道死）时
+            // 50ms 重开风暴只会让它更僵——指数退避到 2s 给驱动恢复窗口
+            if self.scope_source_kind == 2 {
+                self.uart_fail_streak = self.uart_fail_streak.saturating_add(1);
+                if self.uart_fail_streak == 20 || self.uart_fail_streak.is_multiple_of(100) {
+                    self.emit(Event::Log {
+                        message: format!(
+                            "EDT Scope Stream：串口读取持续失败（已重开 {} 次）——USB 适配器可能已掉线，恢复后自动重连",
+                            self.uart_fail_streak
+                        ),
+                    });
+                }
+                self.next_scope = Instant::now()
+                    + Duration::from_millis((2u64 << self.uart_fail_streak.min(10)).min(2000));
+                return;
+            }
             if self.backend.as_ref().is_some_and(|b| !b.is_connected()) {
                     self.on_backend_error(BackendError::ConnectionLost(e));
                     return;

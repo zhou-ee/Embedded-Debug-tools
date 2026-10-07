@@ -7,6 +7,10 @@
 - [P2] 纯 UART 会话任务停摆：`send_frame` 成功语义只看 RTT 写结果——无 RTT 消费者时 RTT 满转 SKIP，CONFIG 永远"失败"，任务在 CONFIG 门早退、示波帧/日志/样本索引全部停摆（真机实测：SELECT 生效后 sample_index 恒 0、UART 回显全是 CONFIG 重试洪泛）。修复：RTT 与 UART 任一路接受即成功。
 - 真机验证：SELECT 下发 → 目标 `generation=0x5678`、`ch_addr=0x2000009c/0xa0` 精确生效，UART 镜像帧流回传（43KB/0.5s）。
 - agent：串口枚举（注册表 SERIALCOMM）+ 未配置端口时自动取首个系统串口。
+- **sim 承载不再暴露给用户**：UART 源承载时连接描述显示"UART 数据源已连接（COMx @波特率）"而非"仿真后端"；sim 后端在 UART 承载下禁止向监视面板喂仿真信号区假值（Watch 值唯一来源 = UART 帧派生），避免误判。
+- [P1] **实时变量监视源下拉不可见（V1.2.76 布局 bug，真机实测）**：顶栏是 BorderLayout——"数据源"标签与下拉此前不带约束 add（默认进 CENTER），随后求值输入框以 CENTER 覆盖，下拉在面板上永远不可见。修复：包装为 WEST 区。
+- **实时变量监视源下拉只有两项（SWD/UART）**：示波器专属的 RTT 源下监视值经 RTT 帧流插帧推送（同属调试通路），下拉显示 SWD 项。
+- **UART 示波"跑一段时间静默冻结"加固（真机 CDC 僵尸态）**：①打开串口显式置 DTR/RTS ENABLE 并 PurgeComm 清遗留错误态（DAPLink CDC 桥需 DTR 才转发，真机实测 DTR 未拉起时双向静默）；②读失败重开退避从 50ms 上限改为指数到 2s（50ms 重开风暴只会让僵尸 CDC 更僵）；③持续失败里程碑上报控制台（20 次/每 100 次），不再静默冻结。
 - `COM5` 为 DAPLink 调试器 CDC 虚拟串口（VID 0D28），非独立 USB-UART 适配器；DAPLink CDC 在调试器重插拔后可能消失（注册表残影、设备不存在），需物理重插恢复。
 
 ## [V1.2.75] — 暂停清空恢复与 UART 读中止瞬态化

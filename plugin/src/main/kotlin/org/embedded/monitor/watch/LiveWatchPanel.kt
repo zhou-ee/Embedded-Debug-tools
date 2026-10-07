@@ -502,16 +502,19 @@ class LiveWatchPanel(private val project: Project) :
 
     val freqCombo = JComboBox(EmbeddedMonitorSettings.VALID_WATCH_FREQS.map { "$it Hz" }.toTypedArray())
 
-    /** 数据源下拉（与示波器面板共用同一全局设置）：Watch 值来源跟随
-     *  数据源——UART 源时 Watch 从 UART 帧流派生（无 SWD 也可监视）。 */
-    private val sourceCombo = JComboBox(arrayOf("SWD 轮询", "RTT 推送", "UART (COM 口)")).apply {
+    /** 数据源下拉（与示波器面板共用同一全局设置）：Watch 只有 SWD 与 UART
+     *  两个源——UART 源时 Watch 从 UART 帧流派生（无 SWD 也可监视）。
+     *  示波器专属的 RTT 源下，监视值经 RTT 帧流插帧推送（同属调试通路，
+     *  本下拉仍显示 SWD 项）。 */
+    private val sourceCombo = JComboBox(arrayOf("SWD 轮询", "UART (COM 口)")).apply {
         preferredSize = Dimension(JBUI.scale(96), JBUI.scale(22))
         font = JBFont.label().deriveFont(10.5f)
-        toolTipText = "数据源（与示波器共用）：SWD 轮询 / RTT 推送 / UART（COM 口独立通路，" +
-                "无需 SWD——Watch 值经 UART 帧流派生，变量选择经 UART 下行下发）"
+        toolTipText = "数据源（与示波器共用，仅 SWD/UART 两项）：SWD 轮询（含 RTT 源下的" +
+                "帧流插帧推送——同属调试通路）/ UART（COM 口独立通路，无需 SWD——" +
+                "Watch 值经 UART 帧流派生，变量选择经 UART 下行下发）"
         addActionListener {
             val kind = when (selectedIndex) {
-                1 -> "rtt"; 2 -> "uart"; else -> "swd"
+                1 -> "uart"; else -> "swd"
             }
             val ok = service.setScopeSource(kind)
             if (!ok && kind != "swd") {
@@ -565,13 +568,13 @@ class LiveWatchPanel(private val project: Project) :
     private val statusLabel = JBLabel("就绪")
 
     init {
-        sourceCombo.selectedIndex = when (settings.scopeSource) {
-            "rtt" -> 1; "uart" -> 2; else -> 0
-        }
+        // RTT 是示波器专属源：监视下拉只认 SWD/UART，RTT 显示为 SWD 项
+        // （该模式下监视值经 RTT 帧流插帧推送，同属调试通路）
+        sourceCombo.selectedIndex = if (settings.scopeSource == "uart") 1 else 0
         // 面板间同步：示波器面板切换源时更新本下拉
         service.scopeSourceListeners.add { kind ->
             java.awt.EventQueue.invokeLater {
-                val idx = when (kind) { "rtt" -> 1; "uart" -> 2; else -> 0 }
+                val idx = if (kind == "uart") 1 else 0
                 if (sourceCombo.selectedIndex != idx) sourceCombo.selectedIndex = idx
             }
         }
@@ -702,8 +705,15 @@ class LiveWatchPanel(private val project: Project) :
                 }
             })
         }
-        bar.add(JBLabel("数据源").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
-        bar.add(sourceCombo)
+        // V1.2.77 布局修复：bar 是 BorderLayout——标签与下拉此前不带约束
+        // add（默认进 CENTER），随后 evaluateField 以 CENTER 覆盖，下拉在
+        // 面板上永远不可见（真机实测：顶栏只剩求值框）。包装为 WEST 区。
+        val sourcePanel = JPanel(java.awt.FlowLayout(java.awt.FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
+            isOpaque = false
+            add(JBLabel("数据源").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+            add(sourceCombo)
+        }
+        bar.add(sourcePanel, BorderLayout.WEST)
         bar.add(evaluateField, BorderLayout.CENTER)
 
         val evalActionBtn = JButton(AllIcons.Debugger.EvaluateExpression).apply {

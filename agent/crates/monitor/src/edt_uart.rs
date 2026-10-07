@@ -95,6 +95,11 @@ impl UartSource {
             if BuildCommDCBW(dcb_str.as_ptr(), &mut dcb) == 0 {
                 return Err("BuildCommDCBW 失败".into());
             }
+            // DAPLink CDC 桥需要 DTR 置位才转发 UART（真机实测：DTR 未拉起时
+            // 两个方向都静默）。显式置 DTR/RTS ENABLE（bit4-5 / bit12-13），
+            // 不依赖 BuildCommDCBW 的默认值。
+            dcb._bitfield = (dcb._bitfield & !0x30) | (0x01 << 4); // DTR_CONTROL_ENABLE
+            dcb._bitfield = (dcb._bitfield & !0x3000) | (0x01 << 12); // RTS_CONTROL_ENABLE
             if SetCommState(handle, &dcb) == 0 {
                 return Err("SetCommState 失败".into());
             }
@@ -108,6 +113,14 @@ impl UartSource {
             if SetCommTimeouts(handle, &to) == 0 {
                 return Err("SetCommTimeouts 失败".into());
             }
+            // 清掉上次会话遗留的错误状态与残留字节（CDC 僵尸态的打开侧兜底）
+            use windows_sys::Win32::Devices::Communication::{
+                PurgeComm, PURGE_RXABORT, PURGE_RXCLEAR, PURGE_TXABORT, PURGE_TXCLEAR,
+            };
+            let _ = PurgeComm(
+                handle,
+                PURGE_TXABORT | PURGE_RXABORT | PURGE_TXCLEAR | PURGE_RXCLEAR,
+            );
         }
         Ok(source)
     }
