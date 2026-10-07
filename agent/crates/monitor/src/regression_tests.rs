@@ -1280,6 +1280,34 @@ fn edt_stop_is_delivered_and_pending_stays_clear() {
 }
 
 #[test]
+fn edt_switch_rtt_to_uart_stops_via_original_rtt_link() {
+    // 换源一律经"原链路"发停止指令（空选择）：RTT→UART 的停止必须走
+    // RTT 下行环（此前 rtt_to_uart 例外完全跳过停止，目标在 RTT 上继续
+    // 采样；且停止重试若跟随新源会经 UART 把刚恢复的采样停掉）
+    let (mut b, state) = control_fixture(0, 0);
+    let p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    let (mut e, _, _) = engine(true);
+    e.backend = Some(Box::new(b));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.rtt_poller = Some(p);
+    let writes_before = state.lock().unwrap().writes.len();
+    e.handle_command(Command::SetScopeSource {
+        kind: 2,
+        port: String::new(),
+        baud: 921600,
+    });
+    assert!(
+        state.lock().unwrap().writes.len() > writes_before,
+        "stop frame must be written via the original RTT down ring"
+    );
+    assert!(!e.edt_stop_pending, "stop delivered synchronously via RTT");
+}
+
+#[test]
 fn edt_stop_without_control_channel_is_silent_noop() {
     let (mut e, _, events) = engine(true);
     e.handle_command(Command::SetScopeSource {

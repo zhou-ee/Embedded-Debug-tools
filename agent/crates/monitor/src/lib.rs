@@ -375,6 +375,9 @@ struct Engine {
     /// 切换数据源会销毁 poller，但目标端仍在采样；把控制通道描述符留下，
     /// 停止帧可经同一后端继续投递，不必让目标采样到缓冲溢出。
     edt_stop_ctrl: Option<edt_source::RttChannel>,
+    /// 停止指令归属的原链路（2=UART/1=RTT）：换源后重试必须仍走原链路——
+    /// 否则重试会经新链路把刚恢复的采样停掉
+    edt_stop_link: u8,
     edt_stop_attempts: u32,
     edt_stop_next_try: Option<Instant>,
     /// 目标侧丢弃计数器地址/最近读值（RTT 源 + 固件提供符号时有效）
@@ -493,6 +496,7 @@ impl Engine {
             last_freeze_report_at: None,
             edt_stop_pending: false,
             edt_stop_ctrl: None,
+            edt_stop_link: 0,
             edt_stop_attempts: 0,
             edt_stop_next_try: None,
             edt_target_drops_addr: None,
@@ -803,6 +807,7 @@ impl Engine {
         let stop_outcome = if abandoned {
             Ok(())
         } else {
+            self.edt_stop_link = self.scope_source_kind;
             self.send_edt_stop().map(|_| ())
         };
         // 停流式采样（幂等；probe-rs detach 前必须释放共享端点）
@@ -983,13 +988,11 @@ impl Engine {
                 self.apply_breakpoints();
             }
             Command::SetScopeSource { kind, port, baud } => {
-                // RTT→UART 不停止目标：UART 源没有下行通道（无法重新下发
-                // 选择），其数据来自 send_frame 的 UART 镜像——目标保持
-                // 采样，镜像帧持续可用；RTT 环随后溢出由目标侧如实计数
-                let rtt_to_uart = self.scope_source_kind == 1 && kind == 2;
-                if !rtt_to_uart {
-                    self.stop_edt_target();
-                }
+                // 换源一律先经"原链路"发停止指令（空选择）——包括 RTT→UART
+                //（旧例外基于"UART 无下行/双路镜像"，均已过时：UART 有下行、
+                // 镜像已废）。原链路停止后，新链路的首条 SELECT 重新启动采样
+                //（目标侧 host_link 随下行帧来源翻转）。
+                self.stop_edt_target();
                 if let Some(b) = self.backend.as_mut() {
                     b.scope_stream_stop();
                     let _ = b.configure_buffered_scope(false);
@@ -2453,22 +2456,27 @@ impl Engine {
     /// 返回 Ok(true) = 已写入；Ok(false) = 无 EDT_CTRL 通道（旧固件），
     /// 无从停止也不该反复告警，按无事发生处理。
     fn send_edt_stop(&mut self) -> Result<bool, String> {
-        // UART 源：停止指令（空选择）与数据同链路经 COM 口下发——此前
-        // 停止帧只走 RTT EDT_CTRL 通道，UART 源点"停止采样"后目标从未
-        // 被告知，一直 1kHz 空发到断电/下次选择（真机行为核对发现的缺口）。
-        // 发送成功即视为已应用（与下行选择同语义：无 ACK 通路）。
-        if self.scope_source_kind == 2 {
-            if let Some(u) = self.uart_source.as_mut() {
-                let frame = edt_source::selection_frame(
-                    self.rtt_request_generation.wrapping_add(1),
-                    1000,
-                    &[],
-                );
-                return u.send_selection(&frame).map(|_| true);
+        // 停止指令固定走"归属原链路"（edt_stop_link 在发起停止时盖章）：
+        // 换源后 kind 已变，重试若跟随当前源会把刚恢复的采样停掉。
+        // UART：停止指令（空选择）与数据同链路经 COM 口下发——此前停止帧
+        // 只走 RTT EDT_CTRL 通道，UART 源点"停止采样"后目标从未被告知
+        // （真机行为核对发现的缺口）。发送成功即视为已应用（无 ACK 通路）。
+        match self.edt_stop_link {
+            2 => {
+                if let Some(u) = self.uart_source.as_mut() {
+                    let frame = edt_source::selection_frame(
+                        self.rtt_request_generation.wrapping_add(1),
+                        1000,
+                        &[],
+                    );
+                    return u.send_selection(&frame).map(|_| true);
+                }
+                // UART 源已不在（引擎早前已断）：无从停止，按"无事发生"
+                // 处理（目标保持空转直到断电/下次选择/心跳超时自停）
+                return Ok(false);
             }
-            // 源已不在（引擎早前已断）：无从经 UART 停止，按"无事发生"
-            // 处理（目标保持空转直到断电/下次选择）——与 RTT 旧固件语义一致
-            return Ok(false);
+            1 => {}
+            _ => return Ok(false),
         }
         if self.edt_stop_ctrl.is_none() {
             if let Some(ctrl) = self.rtt_poller.as_ref().and_then(|p| p.control.clone()) {
@@ -2540,9 +2548,18 @@ impl Engine {
     }
 
     /// 停止目标采样：立即尝试一次，失败则置位 pending 交引擎循环有界重试。
+    /// 停止指令归属当前（原）链路——换源后重试仍经原链路送达。
     fn stop_edt_target(&mut self) {
+        self.edt_stop_link = self.scope_source_kind;
         match self.send_edt_stop() {
-            Ok(_) => self.clear_edt_stop_state(),
+            Ok(true) => self.clear_edt_stop_state(),
+            Ok(false) => {
+                // 本链路无从停止（无控制通道/源不在）：若已有其它链路的
+                // 停止事务在途必须保留——本链路的 no-op 不得撤销它
+                if !self.edt_stop_pending {
+                    self.clear_edt_stop_state();
+                }
+            }
             Err(reason) => {
                 let first = !self.edt_stop_pending;
                 self.edt_stop_pending = true;
@@ -2582,6 +2599,7 @@ impl Engine {
         self.edt_stop_attempts = 0;
         self.edt_stop_next_try = None;
         self.edt_stop_ctrl = None;
+        self.edt_stop_link = 0;
     }
 
     fn service_edt_control(&mut self) {
