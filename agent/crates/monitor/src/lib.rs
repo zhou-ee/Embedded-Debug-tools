@@ -2443,6 +2443,23 @@ impl Engine {
     /// 返回 Ok(true) = 已写入；Ok(false) = 无 EDT_CTRL 通道（旧固件），
     /// 无从停止也不该反复告警，按无事发生处理。
     fn send_edt_stop(&mut self) -> Result<bool, String> {
+        // UART 源：停止指令（空选择）与数据同链路经 COM 口下发——此前
+        // 停止帧只走 RTT EDT_CTRL 通道，UART 源点"停止采样"后目标从未
+        // 被告知，一直 1kHz 空发到断电/下次选择（真机行为核对发现的缺口）。
+        // 发送成功即视为已应用（与下行选择同语义：无 ACK 通路）。
+        if self.scope_source_kind == 2 {
+            if let Some(u) = self.uart_source.as_mut() {
+                let frame = edt_source::selection_frame(
+                    self.rtt_request_generation.wrapping_add(1),
+                    1000,
+                    &[],
+                );
+                return u.send_selection(&frame).map(|_| true);
+            }
+            // 源已不在（引擎早前已断）：无从经 UART 停止，按"无事发生"
+            // 处理（目标保持空转直到断电/下次选择）——与 RTT 旧固件语义一致
+            return Ok(false);
+        }
         if self.edt_stop_ctrl.is_none() {
             if let Some(ctrl) = self.rtt_poller.as_ref().and_then(|p| p.control.clone()) {
                 self.edt_stop_ctrl = Some(ctrl);
