@@ -395,11 +395,15 @@ class AgentService(private val project: Project) : Disposable {
     /** 切换示波数据源（swd / rtt / uart）。UART 源可独立打开：引擎未起时
      *  自动拉起（UART 源路由到 sim 承载，数据经 COM 口，无需 SWD/探针）。 */
     fun setScopeSource(kind: String): Boolean {
-        // 设置先持久化：引擎未起时选择也不丢失（连接流程自动应用）
+        // 设置先持久化：引擎未起时选择也不丢失（连接流程自动应用）。
+        // 交互模型（用户定义）：换源=只做选择，不下发任何指令——上位机开始
+        // 调试（或用户显式开始监视/采样）后才连接引擎并下发 SELECT，目标
+        // 才开始发送。此前"换源即 connectEngine + 推目标"会让目标立刻开始
+        // 流式发送（未调试也如此），且呈现为"进入调试"的连接态。
         runCatching { settings.setScopeSource(kind) }
-        // 有效后端随源切换而变化（sim 承载 ↔ openocd/probe-rs）：必须重连。
-        // 否则 sim 承载引擎在 SWD 源下继续运行——sim 信号区假值静默喂给
-        // Watch/示波（用户永远不该见到 sim 路径）
+        // 有效后端随源切换而变化（sim 承载 ↔ openocd/probe-rs）：仅当引擎
+        // 已在运行（用户此前显式启动过）才重连——sim 承载引擎在 SWD 源下
+        // 继续运行会让 sim 假值静默喂给 Watch/示波
         if (agentRunning && engineState == "running") {
             val eff = runCatching { determineEffectiveBackend() }.getOrNull()
             if (eff != null && currentEffectiveBackend != eff.backend) {
@@ -407,10 +411,6 @@ class AgentService(private val project: Project) : Disposable {
                 disconnectEngine()
                 connectEngine(supervised = false)
             }
-        }
-        // 引擎未运行 → 独立拉起（UART 源经 determineEffectiveBackend 路由 sim）
-        if (!desiredRunning.get() || clientRef.get() == null || !agentRunning) {
-            connectEngine(supervised = false)
         }
         val client = clientRef.get() ?: return false
         val params = JsonObject().apply { addProperty("kind", kind) }
