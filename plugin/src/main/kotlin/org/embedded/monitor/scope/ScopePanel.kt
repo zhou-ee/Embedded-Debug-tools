@@ -188,8 +188,14 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
     }
 
+    /** true = UART 控件初始化/后台枚举期间（编程式选中同样触发
+     *  ItemListener——不抑制会把保存的非默认波特率覆盖回 921600，
+     *  并把空串口配置写死成 COM5，丢失自动枚举语义） */
+    private var suppressUartEvents = true
+
     /** 应用端口/波特率：持久化 + 源为 UART 时重发（驱动重开串口）。 */
     private fun applyUartPortBaud() {
+        if (suppressUartEvents) return
         val port = (uartPortCombo.selectedItem as? String)?.trim().orEmpty()
         val baud = (uartBaudCombo.selectedItem as? String)?.toIntOrNull() ?: 921600
         if (port.isEmpty()) return
@@ -232,10 +238,12 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         scopeSourceCombo.selectedIndex = when (settings.scopeSource) {
             "rtt" -> 1; "uart" -> 2; else -> 0
         }
+        // 恢复控件选中值期间抑制 UART 监听（编程式选中触发 SELECTED）
         uartPortCombo.selectedItem = settings.scopeSerialPort.ifEmpty { "COM5" }
         uartBaudCombo.selectedItem = settings.scopeSerialBaud.toString()
         updateUartControlsVisibility(settings.scopeSource)
         suppressSourceEvents = false
+        suppressUartEvents = false
         // 面板间同步：另一面板切换源时更新本下拉（避免双向监听回环）
         service.scopeSourceListeners.add { kind ->
             javax.swing.SwingUtilities.invokeLater {
@@ -255,10 +263,14 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 val ports = service.listUartPorts()
                 if (ports.isNotEmpty()) {
                     javax.swing.SwingUtilities.invokeLater {
+                        // 枚举重建条目同样触发 SELECTED 监听：抑制期间只改
+                        // UI，不持久化、不触发换源/重开串口
+                        suppressUartEvents = true
                         val current = uartPortCombo.selectedItem as? String
                         uartPortCombo.removeAllItems()
                         ports.forEach { uartPortCombo.addItem(it) }
                         current?.let { uartPortCombo.selectedItem = it }
+                        suppressUartEvents = false
                     }
                 }
             }

@@ -667,6 +667,13 @@ impl Engine {
                     self.next_pump = now + Duration::from_millis(2); // 泵节拍：预提交窗口 16 帧覆盖间隙
                 }
 
+                // 3.4 UART 下行服务常挂调度：选择重发/空选择停止不得依赖
+                // 采样目标非空（清空全部变量后采样入口早退，空 SELECT 将
+                // 永远发不出去，目标继续采样）
+                if self.scope_source_kind == 2 {
+                    self.service_uart_control();
+                }
+
                 // 3.5 主机保活心跳（RTT/UART 下行 2s 一拍）：目标 6s 无下行
                 // 即自停静默——引擎崩溃/拔线后目标不再空发
                 self.service_host_heartbeat(now);
@@ -867,6 +874,11 @@ impl Engine {
         self.last_state = None;
         self.scope_buffer.clear();
         if let Some(mut b) = self.backend.take() {
+            if abandoned {
+                // 弃养引擎只释放自身连接——不得恢复共享服务器的全局状态
+                //（quirk 等，新会话正依赖）
+                b.set_abandoned();
+            }
             b.disconnect();
         }
     }
@@ -1147,6 +1159,9 @@ impl Engine {
             }
             Command::SetEdtTargetDropsAddr(addr) => {
                 self.edt_target_drops_addr = addr;
+                // 地址撤销/变更即清缓存计数：旧固件的计数不得留在
+                // scope_perf 里误导故障判断
+                self.edt_target_drops = None;
                 self.next_edt_drops_poll = Instant::now();
             }
             Command::SetPollSuppression { enabled } => {
@@ -2072,7 +2087,7 @@ impl Engine {
 
     fn sample_scope_edt_inner(&mut self) {
         if self.scope_targets.is_empty() {
-            return;
+            return; // UART 选择服务已移至主循环常挂调度（空目标也要能发停止）
         }
         if self.scope_source_kind == 1 {
             if let Some(backend) = self.backend.as_mut() {
@@ -2195,7 +2210,6 @@ impl Engine {
             }
         }
         self.service_edt_control();
-        self.service_uart_control();
         let poll_started = Instant::now();
         let poll_out = if self.scope_source_kind == 2 {
             match self.uart_source.as_mut() {
@@ -2407,8 +2421,10 @@ impl Engine {
         out
     }
 
-    /// UART 下行服务：脏选择经 COM 口下发（fire-and-forget——目标侧
-    /// CONFIG 周期重发不携带 ACK 语义，发送成功即视为已应用）。
+    /// UART 下行服务：脏选择经 COM 口下发。**确认制**（对齐 RTT 语义）：
+    /// Windows 写成功只代表主机驱动接受字节，不代表目标已接收/通过 CRC/
+    /// 应用选择——dirty 保持到收到匹配 generation 的 CONFIG 才清除，
+    /// 未确认前按 250ms 节流重发（首条 SELECT 丢失不再永久停采）。
     fn service_uart_control(&mut self) {
         if self.scope_source_kind != 2
             || !self.rtt_selection_dirty
@@ -2435,7 +2451,11 @@ impl Engine {
             .send_selection(&frame)
         {
             Ok(_) => {
-                self.rtt_selection_dirty = false;
+                // 写入成功 ≠ 目标已应用：保持 dirty 等待匹配 generation 的
+                // CONFIG 确认（ingest CONFIG 分支），未确认前节流重发。
+                // 但选择已发出即撤销旧链路的在途停止意图（迟到的旧停止
+                // 重试不得停掉新选择）
+                self.clear_edt_stop_state();
                 self.rtt_control_sent_at = Some(Instant::now());
             }
             Err(error) => {
@@ -2554,13 +2574,17 @@ impl Engine {
     /// 停止目标采样：立即尝试一次，失败则置位 pending 交引擎循环有界重试。
     /// 停止指令归属当前（原）链路——换源后重试仍经原链路送达。
     fn stop_edt_target(&mut self) {
+        let prior_link = self.edt_stop_link;
         self.edt_stop_link = self.scope_source_kind;
         match self.send_edt_stop() {
             Ok(true) => self.clear_edt_stop_state(),
             Ok(false) => {
                 // 本链路无从停止（无控制通道/源不在）：若已有其它链路的
-                // 停止事务在途必须保留——本链路的 no-op 不得撤销它
-                if !self.edt_stop_pending {
+                // 停止事务在途必须保留——no-op 不得撤销它，也不得覆盖其
+                // 原链路归属（否则重试退化为 no-op，原停止永远无法送达）
+                if self.edt_stop_pending {
+                    self.edt_stop_link = prior_link;
+                } else {
                     self.clear_edt_stop_state();
                 }
             }
@@ -2778,6 +2802,13 @@ impl Engine {
                                 .collect();
                             selected != self.edt_uart_selection_list()
                         });
+                        // UART 选择确认制：目标 CONFIG 的 generation 与请求一致
+                        // = 选择已被应用 → 撤销重发（写成功不算数）
+                        if self.scope_source_kind == 2
+                            && config.generation == Some(self.rtt_request_generation)
+                        {
+                            self.rtt_selection_dirty = false;
+                        }
                         self.rtt_config = Some(config);
                         self.rebuild_edt_channel_map();
                         // UART 源目标重启/配置失配自愈（对齐 RTT 路径的 ack 比对）：

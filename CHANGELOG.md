@@ -1,5 +1,19 @@
 # Changelog
 
+## [V1.2.88] — 审查修复 11 项（dace6f0 复审）
+
+- [P1] **换源后旧停止重试停掉新采样**：新链路选择成功送达即撤销旧链路在途停止事务（与 RTT 同规则）；`stop_edt_target` 的 no-op 分支不再覆盖在途事务的原链路归属（否则重试退化为 no-op，原停止永远无法送达）。
+- [P1] **心跳超时后无法恢复**：超时清空 ch_count 使恢复心跳后无 CONFIG 无样本。修复：超时只置静默，**配置保持**——心跳恢复即按原配置继续采样（协议承诺兑现）。
+- [P1] **UART 首条 SELECT 丢失永久停采**：写成功≠目标已应用。修复：UART 选择改**确认制**——dirty 保持到收到匹配 generation 的 CONFIG，未确认按 250ms 节流重发。
+- [P1] **弃养引擎 disconnect 恢复共享 quirk**：新会话正依赖的 cmsis-dap quirk 被旧引擎收尾打回 disabled。修复：`DebugBackend::set_abandoned()`——弃养引擎 disconnect 只释放自身连接，跳过 quirk 恢复。
+- [P2] **单个无效 UART 字节切走 RTT 上行**：host_link 现只在**CRC 通过的 SELECT/HEARTBEAT** 时切换；RTT/UART 各用独立装配缓冲（半帧不再互相污染）。
+- [P2] **调试恢复未清退出计时**：有效调试恢复即清 `openOcdExitPendingSince`（残留时间戳曾使楔死检测失效 + 短重启窗被误判退出）。
+- [P2] **面板初始化覆盖 UART 波特率**：UART 控件监听器纳入抑制（init 恢复/后台枚举期间编程式选中不再持久化默认值；空串口配置不再被写死 COM5）。
+- [P2] **UART 发送失败报成功**：PYRo 驱动 `send` 返回 HAL 结果，`edt_uart_send` 据此返回 0/len——CONFIG 重试与丢帧统计消费真实结果。
+- [P2] **清空全部 UART 变量不发空选择**：UART 选择服务移至主循环常挂调度（不再依赖采样目标非空）。
+- [P2] **UART 丢帧统计混用 SEQ 空间**：只按 scope 序号空间统计（LOG 独立序号跳过），相邻差 ≥128 视为重启重置基线。
+- [P2] **撤销丢帧符号残留旧计数**：`SetEdtTargetDropsAddr` 变更/撤销即清缓存值。
+
 ## [V1.2.87] — 代码整理与文档更新
 
 - 清理过时注释/文档：`scope ∪ watch` 选择注释（监视链路已移除）、"双路镜像任选消费"表述（上行已跟随主机活动链路）、`实时变量监视始终走 DAP 链路` 等。

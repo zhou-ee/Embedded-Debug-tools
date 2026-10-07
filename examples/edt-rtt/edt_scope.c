@@ -28,8 +28,12 @@ static uint8_t sent_config;
 static uint8_t config_dirty;
 static uint8_t dynamic_scope;
 static uint32_t generation, ch_addr[8], ch_size[8];
-static uint8_t control_rx[128];
-static size_t control_len;
+/* 每条链路独立装配缓冲：共享缓冲会让一条链路的半帧混入另一链路的
+ * 字节，CRC 互相破坏（V1.2.88 审查问题 5） */
+static uint8_t ctrl_rtt[128];
+static size_t ctrl_rtt_len;
+static uint8_t ctrl_uart[128];
+static size_t ctrl_uart_len;
 /* 主机保活：最近收到下行帧（心跳/SELECT）的 tick；0=从未收到 */
 static uint32_t last_host_ms;
 static uint8_t host_hb_seen;       /* control_parse 置位，任务态消费（无 now 上下文） */
@@ -131,7 +135,8 @@ void edt_scope_init(uint32_t hz, uint8_t m) {
   generation = 0;
   memset(ch_addr, 0, sizeof(ch_addr));
   memset(ch_size, 0, sizeof(ch_size));
-  control_len = 0;
+  ctrl_rtt_len = 0;
+  ctrl_uart_len = 0;
   edt_scope_dropped_frames = edt_log_dropped_frames = 0;
 }
 void edt_scope_bind_channel(uint8_t idx, const volatile float* source) {
@@ -182,47 +187,52 @@ static void apply_selection(const uint8_t* p, size_t n) {
   }
   config_dirty = 1; /* Retry is idempotent; re-ACK without restarting time. */
 }
-static void control_parse(void) {
+static void control_parse(uint8_t *buf, size_t *len_io, uint8_t src) {
   /* Preserve fragmented frames and resync on CRC. */
-  while (control_len >= 2) {
-    if (control_rx[0] != EDT_SYNC0 || control_rx[1] != EDT_SYNC1) {
-      memmove(control_rx, control_rx + 1, --control_len); continue;
+  size_t len = *len_io;
+  while (len >= 2) {
+    if (buf[0] != EDT_SYNC0 || buf[1] != EDT_SYNC1) {
+      memmove(buf, buf + 1, --len); continue;
     }
-    if (control_len < 6) break;
-    size_t payload_len = control_rx[4] | ((size_t)control_rx[5] << 8);
-    if (payload_len > 76) { memmove(control_rx, control_rx + 1, --control_len); continue; }
+    if (len < 6) break;
+    size_t payload_len = buf[4] | ((size_t)buf[5] << 8);
+    if (payload_len > 76) { memmove(buf, buf + 1, --len); continue; }
     size_t total = payload_len + 8;
-    if (control_len < total) break;
-    uint16_t expected = control_rx[6 + payload_len] | ((uint16_t)control_rx[7 + payload_len] << 8);
-    if (crc16(control_rx + 2, (uint32_t)(4 + payload_len)) != expected) {
-      memmove(control_rx, control_rx + 1, --control_len); continue;
+    if (len < total) break;
+    uint16_t expected = buf[6 + payload_len] | ((uint16_t)buf[7 + payload_len] << 8);
+    if (crc16(buf + 2, (uint32_t)(4 + payload_len)) != expected) {
+      memmove(buf, buf + 1, --len); continue;
     }
-    if (control_rx[2] == EDT_TYPE_SELECT) {
-        apply_selection(control_rx + 6, payload_len);
-        host_hb_seen = 1; /* SELECT 同样证明主机在线 */
-    } else if (control_rx[2] == EDT_TYPE_HEARTBEAT) {
-        host_hb_seen = 1;
+    if (buf[2] == EDT_TYPE_SELECT) {
+      apply_selection(buf + 6, payload_len);
+      host_link = src; /* 有效 SELECT 才切换上行链路（噪声/半帧不算） */
+      host_hb_seen = 1; /* SELECT 同样证明主机在线 */
+    } else if (buf[2] == EDT_TYPE_HEARTBEAT) {
+      host_link = src; /* 有效心跳同样切换（CRC 已过） */
+      host_hb_seen = 1;
     }
-    control_len -= total; memmove(control_rx, control_rx + total, control_len);
+    len -= total; memmove(buf, buf + total, len);
   }
+  *len_io = len;
 }
 static void poll_control(void) {
   /* Bound the work per sample. RTT 下行（EDT_CTRL 环）。 */
   for (unsigned pass = 0; pass < 4; ++pass) {
-    size_t got = edt_rtt_read_down(control_rx + control_len, sizeof(control_rx) - control_len);
-    control_len += got;
-    if (got) host_link = 1u; /* RTT 下行活动：上行切换到 RTT 链路 */
-    control_parse();
+    size_t got = edt_rtt_read_down(ctrl_rtt + ctrl_rtt_len, sizeof(ctrl_rtt) - ctrl_rtt_len);
+    ctrl_rtt_len += got;
+    control_parse(ctrl_rtt, &ctrl_rtt_len, 1u);
     if (!got) break;
   }
 }
 void edt_scope_control_feed(const uint8_t *data, size_t len) {
-  /* PYRo UART 驱动回调链喂入：与 RTT 下行共用装配缓冲与解析器 */
-  if (len) host_link = 2u; /* UART 下行活动：上行切换到 UART 链路 */
-  for (size_t i = 0; i < len; ++i) {
-    if (control_len < sizeof(control_rx)) control_rx[control_len++] = data[i];
-  }
-  control_parse();
+  /* PYRo UART 驱动回调链喂入：独立装配缓冲 + 共用解析器。
+   * host_link 只在完整有效帧（CRC 通过的 SELECT/HEARTBEAT）时切换。 */
+  if (!len) return;
+  size_t space = sizeof(ctrl_uart) - ctrl_uart_len;
+  size_t take = len < space ? len : space;
+  memcpy(ctrl_uart + ctrl_uart_len, data, take);
+  ctrl_uart_len += take;
+  control_parse(ctrl_uart, &ctrl_uart_len, 2u);
 }
 void edt_scope_task(uint32_t now_ms) {
   poll_control();
@@ -236,10 +246,9 @@ void edt_scope_task(uint32_t now_ms) {
     host_link_down = 0; /* 主机恢复：SELECT/心跳到达即解除静默 */
   }
   if (last_host_ms && now_ms - last_host_ms > EDT_HOST_TIMEOUT_MS) {
-    /* 主机断连：停止采样并完全静默（CONFIG/LOG 心跳一并停止）。
-     * 空闲态同样适用——换源/停止后旧链路 6s 内静默。
-     * 配置保持不变——主机重连后的 SELECT 会重新应用并解除静默。 */
-    ch_count = 0;
+    /* 主机断连：完全静默（CONFIG/LOG 心跳一并停止）。**配置保持不变**
+     * （超时与配置解耦）：心跳恢复后按原配置继续采样——协议承诺
+     * "SELECT/心跳即恢复"。空闲态同样适用（换源/停止后旧链路 6s 静默）。 */
     host_link_down = 1;
   }
   if (host_link_down) {

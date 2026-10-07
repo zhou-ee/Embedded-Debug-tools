@@ -1258,6 +1258,10 @@ class AgentService(private val project: Project) : Disposable {
                 }
             } else {
                 // 场景 1：CLion 处于全速运行态，解除暂停锁定并恢复实时变量监视
+                // 有效调试恢复即清除退出候选计时——否则残留时间戳被看门狗
+                // 当作持续重启窗口（楔死检测失效），且超 10s 后一次短暂重启
+                // 空窗会被立即判为调试退出
+                openOcdExitPendingSince = 0L
                 if (isHaltedByDebug || (engineState == "halted" && currentEffectiveBackend == "openocd")) {
                     isHaltedByDebug = false
                     watchHalted = false

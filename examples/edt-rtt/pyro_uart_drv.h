@@ -48,8 +48,9 @@ public:
     void add_rx_event_callback(uint32_t owner, rx_event_func func);
     void remove_rx_event_callback(uint32_t owner);
 
-    /// 阻塞发送（waittime 单位 ms）。
-    void send(const uint8_t *p, uint16_t size, uint32_t waittime);
+    /// 阻塞发送（waittime 单位 ms）。返回传输是否完整成功（HAL_OK）——
+    /// 上层据此做 CONFIG 重试与丢帧统计，失败被吞会破坏两者（审查问题 8）。
+    bool send(const uint8_t *p, uint16_t size, uint32_t waittime);
 
     /// 启动 IDLE 不定长接收。
     void enable_rx();

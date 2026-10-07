@@ -57,6 +57,11 @@ pub trait DebugBackend: Send {
     fn disconnect(&mut self);
     fn is_connected(&self) -> bool;
 
+    /// 弃养标记（attach-only 共存模式被新会话接替的旧引擎）：disconnect
+    /// 只释放自身连接，**不得恢复共享服务器的全局状态**（如 cmsis-dap
+    /// quirk——新会话正依赖它，恢复会让新会话的缓冲采样静默失效）。
+    fn set_abandoned(&mut self) {}
+
     /// 是否复用外部调试器的连接；共享会话的暂停状态由外部调试器管理。
     fn is_shared(&self) -> bool {
         false

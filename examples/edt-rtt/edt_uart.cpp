@@ -41,8 +41,9 @@ bool edt_uart_ready(void) { return s_drv != nullptr; }
 
 size_t edt_uart_send(const uint8_t *data, size_t len) {
   if (!s_drv || !data || len == 0 || len > 0xFFFFu) return 0;
-  s_drv->send(data, static_cast<uint16_t>(len), 200);
-  return len;
+  // HAL_BUSY/TIMEOUT/ERROR 都不算发送成功：send_frame 据此做 CONFIG
+  // 重试与丢帧统计（返回 len 会把失败标成成功，审查问题 8）
+  return s_drv->send(data, static_cast<uint16_t>(len), 200) ? len : 0;
 }
 
 void edt_uart_poll_control(void) {

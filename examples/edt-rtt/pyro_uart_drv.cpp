@@ -46,9 +46,9 @@ void uart_drv_t::remove_rx_event_callback(uint32_t owner)
 }
 
 /* 发送 ----------------------------------------------------------------------*/
-void uart_drv_t::send(const uint8_t *p, uint16_t size, uint32_t waittime)
+bool uart_drv_t::send(const uint8_t *p, uint16_t size, uint32_t waittime)
 {
-    (void)HAL_UART_Transmit(_huart, const_cast<uint8_t *>(p), size, waittime);
+    return HAL_UART_Transmit(_huart, const_cast<uint8_t *>(p), size, waittime) == HAL_OK;
 }
 
 /* 接收：IDLE 不定长（ReceiveToIdle_IT 底座）--------------------------------*/

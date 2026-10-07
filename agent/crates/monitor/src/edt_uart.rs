@@ -180,12 +180,17 @@ impl UartSource {
             return Ok(Vec::new());
         }
         let mut frames = self.decoder.feed(&buf[..read as usize]);
+        // 丢帧统计只看 scope 序号空间：固件 LOG 用独立 log_seq，混算会把
+        // 一条日志插值解释成 255 帧丢失（完整收到 5 帧误报 255 的实测）。
+        // 相邻差 >=128 视为目标重启/序号回绕，重置基线不计丢失。
         for f in &frames {
-            if f.kind != edt_source::TYPE_CONFIG {
-                if let Some(prev) = self.last_seq {
-                    self.frames_lost = self
-                        .frames_lost
-                        .saturating_add(u32::from(f.seq.wrapping_sub(prev.wrapping_add(1))));
+            if f.kind == edt_source::TYPE_LOG {
+                continue;
+            }
+            if let Some(prev) = self.last_seq {
+                let delta = f.seq.wrapping_sub(prev.wrapping_add(1));
+                if delta < 0x80 {
+                    self.frames_lost = self.frames_lost.saturating_add(u32::from(delta));
                 }
             }
             self.last_seq = Some(f.seq);

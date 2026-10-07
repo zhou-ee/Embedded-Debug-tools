@@ -28,6 +28,8 @@ pub struct OpenOcdBackend {
     last_degrade_log: Option<Instant>,
     /// 示波全局帧计数（跨突发持续，监视插帧节拍用）
     watch_frame_counter: u64,
+    /// 弃养标记（新会话接替旧引擎）：disconnect 跳过共享 quirk 恢复
+    abandoned: bool,
     /// 同步路径全局连续网格的下一截止时刻（跨突发持久化，None = 下一突发
     /// 从当前时刻起锚）——突发边界不再是时间轴断点
     scope_grid_due: Option<Instant>,
@@ -62,6 +64,7 @@ impl OpenOcdBackend {
             child: None,
             stream: None,
             watch_frame_counter: 0,
+            abandoned: false,
             scope_grid_due: None,
             last_degrade_log: None,
             guarded_child: false,
@@ -360,8 +363,16 @@ impl DebugBackend for OpenOcdBackend {
         Ok(())
     }
 
+    fn set_abandoned(&mut self) {
+        self.abandoned = true;
+    }
+
     fn disconnect(&mut self) {
-        let _ = self.configure_buffered_scope(false);
+        // 弃养引擎：跳过 quirk 恢复——共享服务器上的全局状态现由新会话
+        // 依赖（旧会话恢复"原始值"会把新会话的缓冲采样静默打回 disabled）
+        if !self.abandoned {
+            let _ = self.configure_buffered_scope(false);
+        }
         // Close only our Tcl session. A shared CLion server must keep running.
         self.tcl_stream = None;
         if let Some(reader) = self.stream.take() {
