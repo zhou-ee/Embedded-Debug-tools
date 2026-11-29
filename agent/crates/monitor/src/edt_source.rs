@@ -216,9 +216,31 @@ fn find_sync(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w[0] == SYNC0 && w[1] == SYNC1)
 }
 
+const RTT_CB_SIGNATURE: &[u8; 16] = b"SEGGER RTT\0\0\0\0\0\0";
+
+/// 校验已知控制块地址处的 "SEGGER RTT" 签名（O(1) 探测，避免全 RAM 扫描）。
+pub fn verify_control_block(backend: &mut dyn DebugBackend, addr: u64) -> Option<u64> {
+    let bytes = read_exact(backend, addr, RTT_CB_SIGNATURE.len()).ok()?;
+    (bytes.as_slice() == RTT_CB_SIGNATURE).then_some(addr)
+}
+
+/// 优先按 ELF 提供的 `_SEGGER_RTT` 地址校验（支持 DTCMRAM/RAM_D1/CCM 等任意 RAM 段且零扫描开销），
+/// 未提供或未命中时退化扫描 `0x2000_0000` 起始最多 128 KB SRAM（遇到硬件 RAM 末尾读错即停）。
+pub fn find_control_block_with_hint(
+    backend: &mut dyn DebugBackend,
+    hint: Option<u32>,
+) -> Option<u64> {
+    if let Some(addr) = hint {
+        if let Some(found) = verify_control_block(backend, u64::from(addr)) {
+            return Some(found);
+        }
+    }
+    find_control_block(backend, 0x2000_0000, 0x2_0000)
+}
+
 /// 在 RAM 中扫描 "SEGGER RTT" 签名（批量读，限制扫描预算）。
 pub fn find_control_block(backend: &mut dyn DebugBackend, base: u64, size: u64) -> Option<u64> {
-    let sig = b"SEGGER RTT\0\0\0\0\0\0";
+    let sig = RTT_CB_SIGNATURE;
     let chunk = 256usize;
     let mut addr = base;
     let end = base.checked_add(size)?;

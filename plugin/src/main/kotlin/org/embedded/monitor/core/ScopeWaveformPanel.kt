@@ -721,24 +721,14 @@ class ScopeWaveformPanel : JPanel() {
         }
     }
 
-    private fun formatValue(value: Float): String {
-        if (value == 0f) return "0"
-        val a = abs(value)
-        return when {
-            a >= 1e6f || a < 1e-2f -> String.format(Locale.ROOT, "%.2e", value)
-            a >= 1000f -> String.format(Locale.ROOT, "%.0f", value)
-            else -> String.format(Locale.ROOT, "%.2f", value)
-        }
-    }
-
     private fun formatNum(v: Double): String {
         if (abs(v) < 1e-9) return "0"
         val a = abs(v)
         return when {
-            a >= 1e6 || a < 1e-3 -> String.format(Locale.ROOT, "%.1e", v)
+            a >= 1e6 || a < 1e-4 -> String.format(Locale.ROOT, "%.2e", v)
             a >= 1000.0 -> String.format(Locale.ROOT, "%.0f", v)
-            a >= 10.0 -> String.format(Locale.ROOT, "%.1f", v)
-            else -> String.format(Locale.ROOT, "%.2f", v)
+            a >= 10.0 -> String.format(Locale.ROOT, "%.2f", v)
+            else -> String.format(Locale.ROOT, "%.4f", v)
         }
     }
 
@@ -1102,7 +1092,7 @@ class ScopeWaveformPanel : JPanel() {
                 val valA = sampleValueAt(series, tA)
                 val color = ScopePalette.colorForVar(v)
                 val valStr = if (valB != null) formatValue(valB) else "-"
-                val deltaStr = if (valA != null && valB != null) String.format(Locale.ROOT, " [d%+.2f]", valB - valA) else ""
+                val deltaStr = if (valA != null && valB != null) String.format(Locale.ROOT, " [d%+.4f]", valB - valA) else ""
                 lines.add(TipLine("${v.name}: $valStr$deltaStr", color))
             }
         } else {
@@ -1293,6 +1283,17 @@ class ScopeWaveformPanel : JPanel() {
     }
 
     companion object {
+        /** 格式化示波器样本数值（保留 4 位小数；极值或极小数切换科学计数法）。 */
+        fun formatValue(value: Float): String {
+            if (value == 0f) return "0"
+            val a = abs(value)
+            return when {
+                a >= 1e6f || a < 1e-4f -> String.format(Locale.ROOT, "%.4e", value)
+                a >= 1000f -> String.format(Locale.ROOT, "%.0f", value)
+                else -> String.format(Locale.ROOT, "%.4f", value)
+            }
+        }
+
         /** 示波器 1-2-5 规范进位量程步进函数。 */
         fun niceUnit(raw: Double): Double {
             if (raw <= 0.0 || raw.isNaN() || raw.isInfinite()) return 1.0

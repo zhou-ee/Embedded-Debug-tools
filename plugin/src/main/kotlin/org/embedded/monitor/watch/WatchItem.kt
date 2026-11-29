@@ -49,6 +49,29 @@ data class WatchItem(
         this.node = node
     }
 
+    internal fun rebind(removeMissing: Boolean, resolve: (String) -> WatchItem?): WatchItem? {
+        // Complex expressions are evaluated by the new GDB session. Discard their previous
+        // evaluation, including any cached pointer address from a promoted memory watch.
+        if (evalOnly && !WatchExpressionParser.isMemberChain(expr.replace("->", "."))) {
+            return unbound(expr, autoRefresh, evalOnly = true)
+        }
+        return resolve(expr)?.apply { autoRefresh = this@WatchItem.autoRefresh }
+            ?: if (removeMissing) null else unbound(expr, autoRefresh, evalOnly)
+    }
+
+    companion object {
+        internal fun unbound(expr: String, autoRefresh: Boolean, evalOnly: Boolean): WatchItem =
+            WatchItem(
+                id = WatchValueFormatter.nextWatchId(),
+                expr = expr,
+                address = 0,
+                size = 0,
+                encoding = if (evalOnly) "eval" else "unsigned",
+                typeName = if (evalOnly) "CLion eval" else "未定位",
+                autoRefresh = autoRefresh,
+            ).apply { this.evalOnly = evalOnly }
+    }
+
     override fun equals(other: Any?): Boolean = other is WatchItem && other.id == id
     override fun hashCode(): Int = id.hashCode()
 }
@@ -139,12 +162,20 @@ object WatchValueFormatter {
      * - 指针：十六进制地址（如 0x20001000）
      * - 布尔：true / false
      */
-    fun formatNativeValue(node: SymbolNode, bytes: ByteArray): String {
+    fun formatNativeValue(node: SymbolNode, bytes: ByteArray): String =
+        formatNativeValue(node, bytes, null)
+
+    fun formatNativeValue(node: SymbolNode, bytes: ByteArray, formatOverride: String?): String {
+        if (formatOverride != null && !node.isCompositeNode()) {
+            return formatWithOverride(bytes, node.size, formatOverride)
+        }
         if (node.isPointer || node.encoding.equals("pointer", ignoreCase = true)) {
             return if (bytes.isEmpty()) "" else formatPointer(bytes, bytes.size)
         }
         if (node.encoding.equals("composite", ignoreCase = true) || node.members.isNotEmpty()) {
-            return ""
+            // 有子成员的复合类型保持空文本（仅展示 {TypeName}）；无成员的 .symtab 兜底复合变量展示前 8B 十六进制
+            if (node.members.isNotEmpty() || bytes.isEmpty()) return ""
+            return "0x" + bytes.take(8).joinToString("") { "%02X".format(it) } + if (bytes.size > 8) "…" else ""
         }
         if (bytes.isEmpty()) return ""
 
@@ -342,4 +373,67 @@ object WatchValueFormatter {
 
     fun hexOf(bytes: ByteArray): String =
         bytes.reversed().joinToString("") { "%02X".format(it) }
+
+    private fun SymbolNode.isCompositeNode(): Boolean =
+        (encoding.equals("composite", ignoreCase = true) || members.isNotEmpty()) && !isPointer
+
+    /** 支持在实时监视中按字节宽度手动切换的展示/解码格式。 */
+    fun supportedFormatOverrides(size: Int): List<Pair<String, String>> = when (size) {
+        1 -> listOf("I8" to "int8_t (I8)", "U8" to "uint8_t (U8)", "BOOL" to "bool", "HEX" to "十六进制 (Hex)")
+        2 -> listOf("I16" to "int16_t (I16)", "U16" to "uint16_t (U16)", "HEX" to "十六进制 (Hex)")
+        8 -> listOf("F64" to "double (F64)", "I64" to "int64_t (I64)", "U64" to "uint64_t (U64)", "HEX" to "十六进制 (Hex)")
+        else -> listOf("F32" to "float (F32)", "I32" to "int32_t (I32)", "U32" to "uint32_t (U32)", "HEX" to "十六进制 (Hex)")
+    }
+
+    fun overrideDisplayType(baseTypeName: String, formatOverride: String?): String = when (formatOverride?.uppercase()) {
+        "F32" -> "float"
+        "F64" -> "double"
+        "I8" -> "int8_t"
+        "U8" -> "uint8_t"
+        "I16" -> "int16_t"
+        "U16" -> "uint16_t"
+        "I32" -> "int32_t"
+        "U32" -> "uint32_t"
+        "I64" -> "int64_t"
+        "U64" -> "uint64_t"
+        "BOOL" -> "bool"
+        "HEX" -> "$baseTypeName [Hex]"
+        else -> baseTypeName
+    }
+
+    fun effectiveEncoding(node: SymbolNode, formatOverride: String?): String = when (formatOverride?.uppercase()) {
+        "F32", "F64" -> "float"
+        "I8", "I16", "I32", "I64" -> "signed"
+        "U8", "U16", "U32", "U64", "HEX" -> "unsigned"
+        "BOOL" -> "bool"
+        else -> node.encoding
+    }
+
+    private fun formatWithOverride(bytes: ByteArray, nodeSize: Int, formatOverride: String): String {
+        if (bytes.isEmpty()) return ""
+        val n = bytes.size.coerceAtMost(nodeSize.coerceAtLeast(1))
+        val slice = if (n == bytes.size) bytes else bytes.copyOf(n)
+        return when (formatOverride.uppercase()) {
+            "HEX" -> "0x" + hexOf(slice)
+            "BOOL" -> if ((slice[0].toInt() and 0xFF) != 0) "true" else "false"
+            "F32" -> ValueFormat.F32.decode(padBytes(slice, 4)).toString()
+            "F64" -> decoder64(ValueFormat.F64, slice).toString()
+            "I8" -> slice[0].toInt().toString()
+            "U8" -> (slice[0].toInt() and 0xFF).toString()
+            "I16" -> ByteBuffer.wrap(padBytes(slice, 2)).order(ByteOrder.LITTLE_ENDIAN).short.toString()
+            "U16" -> ByteBuffer.wrap(padBytes(slice, 2)).order(ByteOrder.LITTLE_ENDIAN).short.let { (it.toInt() and 0xFFFF).toString() }
+            "I32" -> ByteBuffer.wrap(padBytes(slice, 4)).order(ByteOrder.LITTLE_ENDIAN).int.toString()
+            "U32" -> ByteBuffer.wrap(padBytes(slice, 4)).order(ByteOrder.LITTLE_ENDIAN).int.let { (it.toLong() and 0xFFFFFFFFL).toString() }
+            "I64" -> ByteBuffer.wrap(padBytes(slice, 8)).order(ByteOrder.LITTLE_ENDIAN).long.toString()
+            "U64" -> ByteBuffer.wrap(padBytes(slice, 8)).order(ByteOrder.LITTLE_ENDIAN).long.let { java.lang.Long.toUnsignedString(it) }
+            else -> "0x" + hexOf(slice)
+        }
+    }
+
+    private fun padBytes(bytes: ByteArray, size: Int): ByteArray {
+        if (bytes.size >= size) return bytes
+        val padded = ByteArray(size)
+        System.arraycopy(bytes, 0, padded, 0, bytes.size)
+        return padded
+    }
 }

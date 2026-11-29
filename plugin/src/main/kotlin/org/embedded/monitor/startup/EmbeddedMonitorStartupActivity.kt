@@ -13,8 +13,10 @@ import org.embedded.monitor.cmake.ElfAutoResolver
 class EmbeddedMonitorStartupActivity : ProjectActivity {
     override suspend fun execute(project: Project) {
         ApplicationManager.getApplication().executeOnPooledThread {
+            val hasOverride = org.embedded.monitor.settings.EmbeddedMonitorSettings.getInstance(project)
+                .elfOverride.trim().let { it.isNotEmpty() && java.io.File(it).isFile }
             val candidates = runCatching { ElfAutoResolver.candidates(project) }.getOrDefault(emptyList())
-            if (candidates.isEmpty()) return@executeOnPooledThread
+            if (!hasOverride && candidates.isEmpty()) return@executeOnPooledThread
             // 嵌入式工程：预拉起 agent 并加载最优 ELF
             val service = AgentService.getInstance(project)
             runCatching { service.autoDetectElf().get(90, java.util.concurrent.TimeUnit.SECONDS) }

@@ -1178,15 +1178,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     }
 
     companion object {
-        fun formatValue(value: Float): String {
-            if (value == 0f) return "0"
-            val a = abs(value)
-            return when {
-                a >= 1e6f || a < 1e-2f -> String.format(Locale.ROOT, "%.2e", value)
-                a >= 1000f -> String.format(Locale.ROOT, "%.0f", value)
-                else -> String.format(Locale.ROOT, "%.2f", value)
-            }
-        }
+        fun formatValue(value: Float): String = ScopeWaveformPanel.formatValue(value)
     }
 }
 

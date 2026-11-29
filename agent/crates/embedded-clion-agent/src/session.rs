@@ -10,6 +10,7 @@ use crate::protocol::{event, parse_request, response_err, response_ok, Request};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use debug_core::probe;
 use debug_core::{BackendKind, ConnectParams, TargetState};
+use elf_info::ElfIndex;
 use monitor::{bandwidth, Command, Event, MemTarget, MonitorHandle, ScopeTarget};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -33,9 +34,20 @@ const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 /// 仍在插件的 connect 请求超时（12s）之内
 const ZOMBIE_REAP_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// elf_load 线程解析出的目标丢弃计数地址（暂存；Session 字段在
-/// dispatch 返回前同步——线程与调用方存在竞争，容忍一次延迟生效）
-static EDT_DROPS_ADDR_STAGING: parking_lot::Mutex<Option<u32>> = parking_lot::Mutex::new(None);
+#[derive(Default)]
+struct SessionElf {
+    request: u64,
+    active: Option<Arc<ElfIndex>>,
+    drops_addr: Option<u32>,
+    rtt_cb_addr: Option<u32>,
+}
+
+impl SessionElf {
+    fn send_addresses(&self, tx: &Sender<Command>) {
+        let _ = tx.send(Command::SetEdtTargetDropsAddr(self.drops_addr));
+        let _ = tx.send(Command::SetEdtRttCbAddr(self.rtt_cb_addr));
+    }
+}
 
 /// 僵尸泵条目：JoinHandle + 是否拥有探针/独占 COM + 弃养标志（弃养后收尾仅断连）
 pub struct ZombiePump {
@@ -54,7 +66,10 @@ pub struct SharedState {
     pub generation: std::sync::atomic::AtomicU64,
     /// 最近已知目标状态
     pub target_state: Mutex<TargetState>,
-    pub elf_cache: ElfCache,
+    elf_cache: ElfCache,
+    elf: Mutex<SessionElf>,
+    // 更新 ELF 与注册引擎均依次持有 elf、cmd_slot，避免发布地址时遗漏新引擎。
+    cmd_slot: Mutex<Option<Sender<Command>>>,
 }
 
 pub struct Session {
@@ -62,8 +77,6 @@ pub struct Session {
     shared: Arc<SharedState>,
     /// 连接令牌（main 生成、经就绪行交给插件，hello 握手校验）
     token: String,
-    /// 当前引擎的命令通道（None = 引擎未启动/已关闭）
-    cmd_slot: Mutex<Option<Sender<Command>>>,
     /// 引擎事件泵线程句柄：shutdown 时 join，保证引擎硬件收尾执行完再退进程
     pump_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     watch_freq: Mutex<Option<f64>>,
@@ -74,8 +87,6 @@ pub struct Session {
     watchpoints: Mutex<Vec<u64>>,
     /// 示波数据源（0=swd 1=rtt；跨引擎重启持久，engine_connect 重发）
     scope_source: Mutex<u8>,
-    /// 目标侧 edt_scope_dropped_frames 地址（ELF 提供符号时解析；跨引擎重启持久）
-    edt_target_drops_addr: Mutex<Option<u32>>,
     /// UART 源的串口与波特率（跨引擎重启持久，engine_connect 重发）
     uart_port: Mutex<String>,
     uart_baud: Mutex<u32>,
@@ -99,9 +110,10 @@ impl Session {
                 generation: std::sync::atomic::AtomicU64::new(0),
                 target_state: Mutex::new(TargetState::Disconnected),
                 elf_cache: ElfCache::default(),
+                elf: Mutex::new(SessionElf::default()),
+                cmd_slot: Mutex::new(None),
             }),
             token,
-            cmd_slot: Mutex::new(None),
             pump_join: Mutex::new(None),
             watch_freq: Mutex::new(None),
             scope_freq: Mutex::new(None),
@@ -109,7 +121,6 @@ impl Session {
             scope_targets: Mutex::new(None),
             watchpoints: Mutex::new(Vec::new()),
             scope_source: Mutex::new(0),
-            edt_target_drops_addr: Mutex::new(None),
             uart_port: Mutex::new(String::new()),
             uart_baud: Mutex::new(921600),
             zombie_pumps: Mutex::new(Vec::new()),
@@ -122,9 +133,6 @@ impl Session {
     /// Err = 旧引擎尚未退出（被慢操作阻塞）——此时新引擎必然抢不到 probe，
     /// 明确报错由插件侧监督重连稍后重试，绝不带病双开。
     fn engine_connect(&self, params: ConnectParams) -> Result<(), String> {
-        // elf_load 线程解析的地址经 staging 同步进会话字段；新 ELF 未提供
-        // 符号时同步 None——撤销旧地址（旧地址可能是新固件里的普通变量）
-        *self.edt_target_drops_addr.lock() = *EDT_DROPS_ADDR_STAGING.lock();
         // 先等旧引擎完全收尾（shutdown_engine 内 join 泵线程），避免新旧引擎
         // 短暂并存抢占同一 USB probe
         self.shutdown_engine();
@@ -145,7 +153,6 @@ impl Session {
         let handle = monitor::spawn_engine();
         let abandoned_flag = handle.abandoned.clone();
         let cmd_tx = handle.cmd_tx.clone();
-        *self.cmd_slot.lock() = Some(cmd_tx.clone());
         let writer = self.writer.clone();
         let shared = self.shared.clone();
         let pump = std::thread::Builder::new()
@@ -180,11 +187,10 @@ impl Session {
                 baud: *self.uart_baud.lock(),
             });
         }
-        // Some=下发地址；None=新 ELF 未提供符号，撤销旧地址
-        let _ = cmd_tx.send(Command::SetEdtTargetDropsAddr(
-            *self.edt_target_drops_addr.lock(),
-        ));
+        let elf = self.shared.elf.lock();
+        elf.send_addresses(&cmd_tx);
         let _ = cmd_tx.send(Command::Connect(params));
+        *self.shared.cmd_slot.lock() = Some(cmd_tx);
         Ok(())
     }
 
@@ -242,7 +248,7 @@ impl Session {
     }
 
     pub fn shutdown_engine(&self) {
-        if let Some(cmd_tx) = self.cmd_slot.lock().take() {
+        if let Some(cmd_tx) = self.shared.cmd_slot.lock().take() {
             let _ = cmd_tx.send(Command::Shutdown);
         }
         // 关键：等泵线程退出。泵线程 Drop MonitorHandle 时会 join 引擎线程，
@@ -394,7 +400,7 @@ impl Session {
                 self.send(response_ok(id, Value::Null));
             }
             "disconnect" => {
-                if let Some(cmd_tx) = self.cmd_slot.lock().as_ref() {
+                if let Some(cmd_tx) = self.shared.cmd_slot.lock().as_ref() {
                     let _ = cmd_tx.send(Command::Disconnect);
                 }
                 *self.shared.target_state.lock() = TargetState::Disconnected;
@@ -483,7 +489,7 @@ impl Session {
             }
             "read_watchpoints" => {
                 let cmd_tx = self
-                    .cmd_slot
+                    .shared.cmd_slot
                     .lock()
                     .clone()
                     .ok_or("引擎未启动，先调用 connect")?;
@@ -538,7 +544,7 @@ impl Session {
                 // 请求-应答语义：写失败（探针未连接/地址不可写）必须回错误——
                 // 此前发完命令立即回 ok，写入结果在引擎侧被丢弃，插件端误报成功
                 let cmd_tx = self
-                    .cmd_slot
+                    .shared.cmd_slot
                     .lock()
                     .clone()
                     .ok_or("引擎未启动，先调用 connect")?;
@@ -556,7 +562,7 @@ impl Session {
             }
             "scope_perf" => {
                 let cmd_tx = self
-                    .cmd_slot
+                    .shared.cmd_slot
                     .lock()
                     .clone()
                     .ok_or("引擎未启动，先调用 connect")?;
@@ -574,7 +580,7 @@ impl Session {
                     .and_then(Value::as_bool)
                     .ok_or("缺少 enabled")?;
                 let cmd_tx = self
-                    .cmd_slot
+                    .shared.cmd_slot
                     .lock()
                     .clone()
                     .ok_or("引擎未启动，先调用 connect")?;
@@ -606,23 +612,34 @@ impl Session {
                 let path = p.get("path").and_then(Value::as_str).ok_or("缺少 path")?;
                 self.elf_load_async(id, PathBuf::from(path));
             }
+            "elf_clear" => {
+                let mut elf = self.shared.elf.lock();
+                *elf = SessionElf {
+                    request: elf.request + 1,
+                    ..SessionElf::default()
+                };
+                *self.watch_targets.lock() = Some(Vec::new());
+                *self.scope_targets.lock() = Some(Vec::new());
+                if let Some(tx) = self.shared.cmd_slot.lock().as_ref() {
+                    let _ = tx.send(Command::UpdateWatchTargets(Vec::new()));
+                    let _ = tx.send(Command::UpdateScopeTargets(Vec::new()));
+                    elf.send_addresses(tx);
+                }
+                self.send(response_ok(id, Value::Null));
+            }
             "elf_resolve_runtime" => {
                 let expr = p
                     .get("expr")
                     .and_then(Value::as_str)
                     .ok_or("缺少 expr")?
                     .to_string();
-                let path = self
-                    .shared
-                    .elf_cache
-                    .loaded_path()
-                    .ok_or("尚未加载 ELF，先调用 elf_load")?;
+                let index = self.active_elf()?;
                 let cmd_tx = self
-                    .cmd_slot
+                    .shared.cmd_slot
                     .lock()
                     .clone()
                     .ok_or("引擎未启动，先调用 connect")?;
-                self.elf_query_async(id, path, move |index| {
+                self.elf_query_async(id, index, move |index| {
                     let node = index.resolve_member_chain_runtime(&expr, |addr| {
                         validate_mem_range(addr, 4)?;
                         let (reply_tx, reply_rx) = bounded(1);
@@ -648,25 +665,16 @@ impl Session {
                     .and_then(Value::as_str)
                     .ok_or("缺少 expr")?
                     .to_string();
-                let path = self
-                    .shared
-                    .elf_cache
-                    .loaded_path()
-                    .ok_or("尚未加载 ELF，先调用 elf_load")?;
-                // 缓存未命中时 ElfIndex::load 需数百毫秒，异步执行避免读循环停摆
-                self.elf_query_async(id, path, move |index| {
+                let index = self.active_elf()?;
+                self.elf_query_async(id, index, move |index| {
                     let node = index.resolve_member_chain(&expr);
                     serde_json::to_value(node).map_err(|e| format!("序列化失败: {e}"))
                 });
             }
             "elf_type_at_addr" => {
                 let addr = p.get("addr").and_then(Value::as_u64).ok_or("缺少 addr")?;
-                let path = self
-                    .shared
-                    .elf_cache
-                    .loaded_path()
-                    .ok_or("尚未加载 ELF，先调用 elf_load")?;
-                self.elf_query_async(id, path, move |index| {
+                let index = self.active_elf()?;
+                self.elf_query_async(id, index, move |index| {
                     let t = index.type_at_addr(addr).map(|(type_name, size, encoding)| {
                         json!({"typeName": type_name, "size": size, "encoding": encoding})
                     });
@@ -685,7 +693,7 @@ impl Session {
     }
 
     fn send_cmd(&self, cmd: Command) -> Result<(), String> {
-        let cmd_tx = self.cmd_slot.lock().clone();
+        let cmd_tx = self.shared.cmd_slot.lock().clone();
         match cmd_tx {
             Some(tx) => {
                 let _ = tx.send(cmd);
@@ -697,7 +705,7 @@ impl Session {
 
     fn read_mem_sync(&self, id: u64, addr: u64, size: usize) -> Result<(), String> {
         let cmd_tx = self
-            .cmd_slot
+            .shared.cmd_slot
             .lock()
             .clone()
             .ok_or("引擎未启动，先调用 connect")?;
@@ -723,20 +731,21 @@ impl Session {
     /// ELF 查询（elf_resolve / elf_type_at_addr）异步化：缓存未命中时
     /// ElfIndex::load 需数百毫秒，此前在读循环线程同步执行，期间所有请求
     /// （含 ping / read_mem）无响应，客户端超时误判 agent 死亡。
-    fn elf_query_async<F>(&self, id: u64, path: PathBuf, f: F)
+    fn active_elf(&self) -> Result<Arc<ElfIndex>, String> {
+        self.shared.elf.lock().active.clone()
+            .ok_or_else(|| "尚未加载 ELF，先调用 elf_load".into())
+    }
+
+    fn elf_query_async<F>(&self, id: u64, index: Arc<ElfIndex>, f: F)
     where
         F: FnOnce(&elf_info::ElfIndex) -> Result<Value, String> + Send + 'static,
     {
         let writer = self.writer.clone();
-        let shared = self.shared.clone();
         let spawned = std::thread::Builder::new()
             .name("agent-elf-query".into())
             .spawn(move || {
-                let resp = match shared.elf_cache.get(&path) {
-                    Ok(index) => match f(&index) {
-                        Ok(v) => response_ok(id, v),
-                        Err(e) => response_err(id, e),
-                    },
+                let resp = match f(&index) {
+                    Ok(v) => response_ok(id, v),
                     Err(e) => response_err(id, e),
                 };
                 let _ = writer.send(resp);
@@ -750,12 +759,19 @@ impl Session {
     fn elf_load_async(&self, id: u64, path: PathBuf) {
         let writer = self.writer.clone();
         let shared = self.shared.clone();
-        let cmd_tx = self.cmd_slot.lock().clone();
+        let request = {
+            let mut elf = shared.elf.lock();
+            elf.request += 1;
+            elf.request
+        };
         let spawned = std::thread::Builder::new()
             .name("agent-elf-load".into())
             .spawn(move || {
-                let resp = match shared.elf_cache.get(&path) {
-                    Ok(index) => {
+                let load_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    shared.elf_cache.get(&path)
+                }));
+                let resp = match load_res {
+                    Ok(Ok(index)) => {
                         // 目标侧丢弃计数地址：固件提供符号时下发引擎，每秒
                         // 读取供 perf 面板判别缺样来源（缓冲溢出 vs 任务饥饿）
                         let drops_addr = index
@@ -763,11 +779,23 @@ impl Session {
                             .map(|node| node.address)
                             .filter(|a| *a >= 0x1000 && *a <= 0xFFFF_FFFF)
                             .map(|a| a as u32);
-                        // 新 ELF 提供符号 → 下发地址；未提供 → 下发 None 撤销
-                        // （旧地址在新固件里可能是普通变量，误读会误判缓冲溢出）
-                        *EDT_DROPS_ADDR_STAGING.lock() = drops_addr;
-                        if let Some(tx) = &cmd_tx {
-                            let _ = tx.send(Command::SetEdtTargetDropsAddr(drops_addr));
+                        let rtt_cb_addr = index
+                            .resolve_member_chain("_SEGGER_RTT")
+                            .map(|node| node.address)
+                            .filter(|a| *a >= 0x1000 && *a <= 0xFFFF_FFFF)
+                            .map(|a| a as u32);
+                        {
+                            let mut elf = shared.elf.lock();
+                            if request != elf.request {
+                                let _ = writer.send(response_err(id, "ELF 加载已被更新请求取代"));
+                                return;
+                            }
+                            elf.active = Some(Arc::clone(&index));
+                            elf.drops_addr = drops_addr;
+                            elf.rtt_cb_addr = rtt_cb_addr;
+                            if let Some(tx) = shared.cmd_slot.lock().as_ref() {
+                                elf.send_addresses(tx);
+                            }
                         }
                         response_ok(
                             id,
@@ -780,7 +808,11 @@ impl Session {
                             }),
                         )
                     }
-                    Err(e) => response_err(id, e),
+                    Ok(Err(e)) => response_err(id, e),
+                    Err(_) => response_err(
+                        id,
+                        format!("ELF 解析发生内部异常: {}", path.display()),
+                    ),
                 };
                 let _ = writer.send(resp);
             });

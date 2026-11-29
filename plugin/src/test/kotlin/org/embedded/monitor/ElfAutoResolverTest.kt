@@ -77,4 +77,23 @@ class ElfAutoResolverTest {
         assertTrue(resolved.isFile)
         assertEquals(4, resolved.length())
     }
+
+    @Test
+    fun candidateBuildDirsIncludesWorkspaceXmlAndOutBuildPresets() {
+        val root = tmp.newFolder("proj")
+        File(root, "cmake-build-release").mkdirs()
+        val outPreset = File(root, "out/build/Release").apply { mkdirs() }
+        File(outPreset, "CMakeCache.txt").writeText("CMAKE_BUILD_TYPE:STRING=Release\n")
+        val customRelease = File(root, "custom-release").apply { mkdirs() }
+        File(root, ".idea").mkdirs()
+        File(root, ".idea/workspace.xml").writeText(
+            """<project><component name="CMakeSettings"><configurations>
+               <configuration PROFILE_NAME="Release" GENERATION_DIR="${'$'}PROJECT_DIR${'$'}/custom-release" />
+               </configurations></component></project>""",
+        )
+        val dirs = ElfAutoResolver.candidateBuildDirs(root).map { it.canonicalPath }
+        assertTrue(dirs.contains(File(root, "cmake-build-release").canonicalPath))
+        assertTrue(dirs.contains(outPreset.canonicalPath))
+        assertTrue(dirs.contains(customRelease.canonicalPath))
+    }
 }

@@ -1,5 +1,24 @@
 # Changelog
 
+## [V1.2.94] — LiveWatch 随调试固件迁移与 RTT 重绑定
+
+- **LiveWatch 随调试固件同步**：使用当前 CLion 调试会话指定的 ELF。烧录和索引期间暂停旧地址的监视与写入，完成后按名称重新绑定地址和类型，移除新固件中不存在的符号。显式地址与复杂 GDB 表达式仍可用，旧的求值结果会清空。
+- **ELF 加载和 RTT 重绑定**：活动调试会话固定使用本次加载的 ELF 索引，过期请求无法覆盖当前符号。引擎重连时会收到最新 RTT 地址，已有连接可在新控制块就绪后切换。
+- **Release 符号与示波**：支持从源码恢复的静态数组元素重新绑定示波，按命名空间解析类型别名，并保留同地址的不同 ELF 符号名。
+
+## [V1.2.93] — RTT 控制块 ELF 符号直查与示波 4 位小数精度
+
+- **RTT 控制块 ELF `_SEGGER_RTT` 直查与 128 KB 退化扫描**：`elf_load_async` 在加载 ELF 时自动解析 `_SEGGER_RTT` 控制块地址并通过 `Command::SetEdtRttCbAddr` 下发监控引擎；`edt_source::find_control_block_with_hint` 优先对该地址做 `O(1)` 签名校验（兼容 STM32H723 DTCMRAM `0x2000e11c` 及 `RAM_D1`/`RAM_D2`/`CCM` 等任意内存段），未提供或未命中时退化扫描 `0x2000_0000` 起最多 128 KB SRAM（此前硬编码 32 KB 会漏掉 H723 等大内存芯片的 RTT 控制块）。
+- **示波器数值显示精度提升至 4 位小数**：`ScopeWaveformPanel.formatValue` / `ScopePanel.formatValue` 及游标差值格式化调整为保留小数点后 4 位（`%.4f`），科学计数法切换阈值同步调整为 `1e-4`（`< 0.0001` 时使用 `%.4e`）；`ScopeWaveformPanel.formatNum` 同步细化小量程 Y 轴刻度精度。
+
+## [V1.2.92] — 非 Debug 构建（Release / MinSizeRel / RelWithDebInfo / LTO）符号表加载修复
+
+- **`.symtab` 数据符号兜底（支持无 `-g` / `-g0` 构建）**：`elf-info` 在 `ElfIndex::load` 中新增提取 `.symtab` 的 `SymbolKind::Data`（`size > 0`、`address >= 0x1000`），过滤映射符号（`$*`/`.` 开头）、非变量段（`.init_array` 等）及 C++ 元数据（`_ZTV`/`_ZTT`/`_ZTI`/`_ZTS`/`_ZGV`/vtable/typeinfo/guard），与 DWARF 变量按名称和地址去重合并，同地址的不同符号名仍可查询。`Release`（`-Os -g0` / `-O3 -DNDEBUG`）与 `MinSizeRel`（`-Os -DNDEBUG`）等无 DWARF 调试信息产物现在可正常提取全部全局与静态变量；无成员的复合大小符号在 LiveWatch 中显示前 8 字节十六进制预览。
+- **修复 `-flto` 跨 CU 引用越界 Panic**：`dwarf.rs` Pass 1 拆分为先为全部编译单元构建 `cu_local_files`，再扫描 DIE 并改用 `.get()` 安全索引，修复 LTO 下 Unit 0 通过 `DW_AT_abstract_origin` 向前引用 Unit 1 导致的线程崩溃；`static_address` 同步增强支持大端/小端 `DW_OP_addr`、DWARF 5 `DW_OP_addrx` 与 `DW_OP_plus_uconst`；`session.rs` `elf_load_async` 增加 `catch_unwind` 防止解析异常造成请求超时挂起。
+- **构建目录探测与跨配置自动切换**：
+  - `ElfAutoResolver` 新增解析 `.idea/workspace.xml` 的 `GENERATION_DIR`（支持 `$PROJECT_DIR$`/`$MODULE_DIR$` 展开）与 `out/build/<preset>` 两级目录。
+  - 修复 `AgentService.subscribeVfsElfChanges()` 中 `"\$n"` 转义缺陷（改 `"\\$n"`）并纳入 `VFileCreateEvent`；开启 `elfAuto` 且未绑定目标固件时，构建更新和周期刷新会自动选择最新的构建产物（如 Debug ↔ Release / MinSizeRel）；`StartupActivity`、`autoDetectElf`、`checkElfRefresh` 与设置页 `apply()` 统一支持 `elfOverride` 覆盖与即时重载。
+
 ## [V1.2.91] — UART 复审修复第二轮：恢复调度/动态所有权/事件宽限（1154a69 复审）
 
 - [P1] **空目标仍被外层提前返回**：`sample_scope_edt` 的空目标早退使 CONFIG ACK 无法摄取、`next_scope` 不推进——主循环反复纳入过期截止时间造成 ~93% CPU 空转（隔离实测 150ms 墙钟/140ms CPU）。修复：移除早退，完整调用链允许空目标服务（样本转换在内层按目标门禁）。

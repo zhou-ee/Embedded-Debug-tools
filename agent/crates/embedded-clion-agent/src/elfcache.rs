@@ -5,6 +5,7 @@ use elf_info::ElfIndex;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 struct Entry {
@@ -14,17 +15,12 @@ struct Entry {
 
 pub struct ElfCache {
     entries: Mutex<HashMap<PathBuf, Entry>>,
-    /// 最近一次 elf_load 的路径（多路径加载后查询仍指向正确的索引）
-    last: Mutex<Option<PathBuf>>,
 }
-
-use std::sync::Arc;
 
 impl Default for ElfCache {
     fn default() -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
-            last: Mutex::new(None),
         }
     }
 }
@@ -38,13 +34,10 @@ impl ElfCache {
             .map_err(|e| format!("ELF 路径不存在: {} ({e})", path.display()))?;
         let mtime = std::fs::metadata(&canonical).ok().and_then(|m| m.modified().ok());
         // 快路径：命中且未变，直接返回。
-        // 必须同步更新 last——elf_resolve/elf_type_at_addr 以 loaded_path() 取索引，
-        // A→B→A 重新加载时若不更新，后续查询会静默地在 B 的索引上解析
         {
             let entries = self.entries.lock();
             if let Some(entry) = entries.get(&canonical) {
                 if entry.mtime == mtime {
-                    *self.last.lock() = Some(canonical);
                     return Ok(entry.index.clone());
                 }
             }
@@ -58,33 +51,17 @@ impl ElfCache {
         // 双检：加载期间其他线程可能已重建同一索引，复用避免重复持有两份
         if let Some(entry) = entries.get(&canonical) {
             if entry.mtime == mtime {
-                *self.last.lock() = Some(canonical);
                 return Ok(entry.index.clone());
             }
         }
-        // 简单容量上限：长会话加载大量不同路径时防止内存单调增长。
-        // 只逐出一个非活跃条目——clear() 全清会连 last 指向的当前索引一起删，
-        // 下一条查询立刻未命中、在读循环线程上重新全量解析（自我破坏缓存）
+        // 活动索引由会话持有，逐出缓存项不影响正在使用的快照。
         if entries.len() >= MAX_ENTRIES && !entries.contains_key(&canonical) {
-            let last_path = self.last.lock().clone();
-            let victim = entries
-                .keys()
-                .find(|k| Some(k.as_path()) != last_path.as_deref())
-                .cloned();
-            match victim {
-                Some(v) => {
-                    entries.remove(&v);
-                }
-                // 理论不可达（last 只是其中之一），兜底防死循环
-                None => entries.clear(),
+            if let Some(victim) = entries.keys().next().cloned() {
+                entries.remove(&victim);
             }
         }
         entries.insert(canonical.clone(), Entry { index: index.clone(), mtime });
-        *self.last.lock() = Some(canonical);
         Ok(index)
     }
 
-    pub fn loaded_path(&self) -> Option<PathBuf> {
-        self.last.lock().clone()
-    }
 }

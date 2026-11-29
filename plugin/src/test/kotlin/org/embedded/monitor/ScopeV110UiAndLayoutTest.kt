@@ -97,9 +97,12 @@ class ScopeV110UiAndLayoutTest {
     @Test
     fun testFormatValueOutput() {
         assertEquals("0", ScopePanel.formatValue(0.0f))
-        assertEquals("42.00", ScopePanel.formatValue(42.0f))
+        assertEquals("42.0000", ScopePanel.formatValue(42.0f))
+        assertEquals("0.0050", ScopePanel.formatValue(0.005f))
+        assertEquals("-0.1234", ScopePanel.formatValue(-0.1234f))
         assertEquals("1235", ScopePanel.formatValue(1234.5f))
         assertTrue(ScopePanel.formatValue(1e7f).contains("e"))
+        assertTrue(ScopePanel.formatValue(1e-5f).contains("e"))
     }
 
     @Test

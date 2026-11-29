@@ -118,6 +118,8 @@ pub enum Command {
     /// 引擎每秒读一次 4 字节，供 perf 面板区分"缓冲溢出丢帧"与"任务速率
     /// 低于配置速率"——两者在主机侧都表现为缺样递增
     SetEdtTargetDropsAddr(Option<u32>),
+    /// 目标侧 _SEGGER_RTT 控制块地址（ELF 提供符号时解析，覆盖 >32KB DTCM/RAM_D1 等场景）
+    SetEdtRttCbAddr(Option<u32>),
     Shutdown,
 }
 
@@ -356,6 +358,7 @@ struct Engine {
     rtt_selection_dirty: bool,
     rtt_control_sent_at: Option<Instant>,
     rtt_scan_fail_streak: u32,
+    rtt_hint_retry_at: Instant,
     /// UART 读失败重开计数（独立于 RTT 扫描失败；真实收到帧才复位）
     uart_fail_streak: u32,
     /// 连续读中止（995）计数：达到阈值升级为句柄重建
@@ -386,6 +389,8 @@ struct Engine {
     edt_stop_next_try: Option<Instant>,
     /// 目标侧丢弃计数器地址/最近读值（RTT 源 + 固件提供符号时有效）
     edt_target_drops_addr: Option<u32>,
+    /// 目标侧 `_SEGGER_RTT` 控制块地址（ELF 提供符号时解析；优先用于 O(1) 定位）
+    edt_rtt_cb_addr: Option<u32>,
     /// UART 源的 Watch 派生节流（与 watch_freq 一致，可选）
     edt_target_drops: Option<u32>,
     next_edt_drops_poll: Instant,
@@ -489,6 +494,7 @@ impl Engine {
             rtt_selection_dirty: true,
             rtt_control_sent_at: None,
             rtt_scan_fail_streak: 0,
+            rtt_hint_retry_at: Instant::now(),
             uart_fail_streak: 0,
             uart_995_streak: 0,
             uart_write_fail_streak: 0,
@@ -506,6 +512,7 @@ impl Engine {
             edt_stop_attempts: 0,
             edt_stop_next_try: None,
             edt_target_drops_addr: None,
+            edt_rtt_cb_addr: None,
             edt_target_drops: None,
             next_edt_drops_poll: Instant::now(),
             rtt_clock: edt_source::SampleClock::default(),
@@ -1190,6 +1197,17 @@ impl Engine {
                 // scope_perf 里误导故障判断
                 self.edt_target_drops = None;
                 self.next_edt_drops_poll = Instant::now();
+            }
+            Command::SetEdtRttCbAddr(addr) => {
+                if self.edt_rtt_cb_addr != addr {
+                    self.edt_rtt_cb_addr = addr;
+                    self.rtt_scan_fail_streak = 0;
+                    self.rtt_hint_retry_at = Instant::now();
+                    self.next_scope = self.rtt_hint_retry_at;
+                    if addr.is_none() && self.rtt_poller.take().is_some() {
+                        self.reset_rtt_attachment();
+                    }
+                }
             }
             Command::SetPollSuppression { enabled } => {
                 self.poll_suppressed = enabled;
@@ -2164,9 +2182,11 @@ impl Engine {
                 }
             }
         }
+        if self.scope_source_kind == 1 {
+            self.try_switch_rtt_hint();
+        }
         if self.scope_source_kind == 1 && self.rtt_poller.is_none() {
-            // 扫描 RAM 定位控制块（G431: 0x20000000-0x20007FFF 32KB），
-            // 失败按指数退避重试，成功后清 streak
+            // 无附着时优先验证 ELF 地址，否则扫描默认 SRAM。
             let result = match self.backend.as_mut() {
                 None => {
                     self.rtt_scan_fail_streak += 1;
@@ -2176,43 +2196,16 @@ impl Engine {
                         Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
                     return;
                 }
-                Some(b) => match edt_source::find_control_block(b.as_mut(), 0x2000_0000, 0x8000) {
+                Some(b) => match edt_source::find_control_block_with_hint(
+                    b.as_mut(),
+                    self.edt_rtt_cb_addr,
+                ) {
                     Some(a) => edt_source::RttPoller::attach(b.as_mut(), a).map(Some),
                     None => Ok(None),
                 },
             };
             match result {
-                Ok(Some(p)) => {
-                    self.emit(Event::Log {
-                        message: format!(
-                            "EDT Scope Stream：RTT 控制块已定位 @0x{:08x}（通道 {}）",
-                            p.cb_addr, p.scope.name
-                        ),
-                    });
-                    self.rtt_poller = Some(p);
-                    // 未送达的停止帧改用新 poller 的控制通道（固件/布局可能已变）
-                    if self.edt_stop_pending {
-                        if let Some(ctrl) =
-                            self.rtt_poller.as_ref().and_then(|p| p.control.clone())
-                        {
-                            self.edt_stop_ctrl = Some(ctrl);
-                        }
-                    }
-                    // A new attachment may be a different firmware instance.
-                    // Wait for its own CONFIG instead of reusing stale addresses.
-                    self.rtt_config = None;
-                    self.rtt_selection_dirty = true;
-                    self.rtt_control_sent_at = None;
-                    self.rebuild_edt_channel_map();
-                    if !self.rtt_clock.is_started() {
-                        // Drain bytes queued before recording began while still
-                        // decoding CONFIG. They must not become new live samples
-                        // followed by a false-looking startup gap after overflow.
-                        self.scope_discard_until =
-                            Some(Instant::now() + Duration::from_millis(150));
-                    }
-                    self.rtt_scan_fail_streak = 0;
-                }
+                Ok(Some(p)) => self.install_rtt_poller(p),
                 ok_failed => {
                     let e = match &ok_failed {
                         Err(e) => e.clone(),
@@ -2391,6 +2384,55 @@ impl Engine {
             }
         }
         self.next_scope = Instant::now() + Duration::from_millis(2);
+    }
+
+    fn try_switch_rtt_hint(&mut self) {
+        let Some(addr) = self.edt_rtt_cb_addr.map(u64::from) else { return };
+        if !self.rtt_poller.as_ref().is_some_and(|p| p.cb_addr != addr)
+            || Instant::now() < self.rtt_hint_retry_at
+        {
+            return;
+        }
+        // 固件可能尚在复位或初始化 RTT。保留已验证的通道，并限频探测新地址。
+        self.rtt_hint_retry_at = Instant::now() + Duration::from_millis(250);
+        let Some(backend) = self.backend.as_deref_mut() else { return };
+        if let Ok(poller) = edt_source::RttPoller::attach(backend, addr) {
+            self.reset_rtt_attachment();
+            self.install_rtt_poller(poller);
+        }
+    }
+
+    fn reset_rtt_attachment(&mut self) {
+        self.scope_buffer.clear();
+        self.rtt_clock.reset_index_base();
+        self.rtt_rate_hz = 1000.0;
+        self.rtt_config = None;
+        self.edt_stop_ctrl = None;
+        self.mark_edt_selection_changed();
+        self.rebuild_edt_channel_map();
+        self.scope_discard_until = Some(Instant::now() + Duration::from_millis(150));
+    }
+
+    fn install_rtt_poller(&mut self, poller: edt_source::RttPoller) {
+        self.emit(Event::Log {
+            message: format!(
+                "EDT Scope Stream：RTT 控制块已定位 @0x{:08x}（通道 {}）",
+                poller.cb_addr, poller.scope.name
+            ),
+        });
+        if self.edt_stop_pending && self.edt_stop_link == 1 {
+            self.edt_stop_ctrl = poller.control.clone();
+        }
+        self.rtt_poller = Some(poller);
+        // A new attachment must receive its own CONFIG and selection acknowledgement.
+        self.rtt_config = None;
+        self.rtt_selection_dirty = true;
+        self.rtt_control_sent_at = None;
+        self.rebuild_edt_channel_map();
+        if !self.rtt_clock.is_started() {
+            self.scope_discard_until = Some(Instant::now() + Duration::from_millis(150));
+        }
+        self.rtt_scan_fail_streak = 0;
     }
 
     fn mark_edt_selection_changed(&mut self) {

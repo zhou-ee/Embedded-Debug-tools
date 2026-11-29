@@ -10,7 +10,7 @@ pub use types::*;
 
 use object::{Object, ObjectSection, ObjectSymbol};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
@@ -60,20 +60,19 @@ impl ElfIndex {
         let data = std::fs::read(path)?;
         let file = object::File::parse(&*data)?;
 
-        // ---- 函数符号（.symtab）----
+        // ---- 函数符号 & 数据符号兜底（.symtab）----
+        // Release（-Os -g0 / -O3 -DNDEBUG）或部分未带 -g 的编译单元缺少 DWARF 变量树，
+        // 预先收集 .symtab 中 STT_OBJECT（SymbolKind::Data）作为兜底变量源。
         let mut functions = Vec::new();
+        let mut symtab_vars: Vec<SymbolNode> = Vec::new();
         for sym in file.symbols() {
+            let raw_name = sym.name().unwrap_or("");
+            if raw_name.is_empty() || raw_name.starts_with('$') {
+                continue;
+            }
             if sym.kind() == object::SymbolKind::Text && sym.size() > 0 {
-                let raw_name = sym.name().unwrap_or("");
-                if raw_name.is_empty() || raw_name.starts_with("$") {
-                    continue;
-                }
                 let name = demangle(raw_name);
-                // 过滤 guard/vtable/typeinfo 噪音
-                if name.starts_with("guard variable")
-                    || name.starts_with("vtable for")
-                    || name.starts_with("typeinfo")
-                {
+                if is_internal_cpp_metadata(raw_name, &name) {
                     continue;
                 }
                 let start = sym.address() & !1;
@@ -84,6 +83,49 @@ impl ElfIndex {
                     end: start + sym.size(),
                     file: None,
                     line: None,
+                });
+            } else if sym.kind() == object::SymbolKind::Data
+                && sym.size() > 0
+                && sym.address() >= 0x1000
+            {
+                if raw_name.starts_with('.') {
+                    continue;
+                }
+                if let Some(sec_idx) = sym.section_index() {
+                    if let Ok(sec) = file.section_by_index(sec_idx) {
+                        if let Ok(sec_name) = sec.name() {
+                            if is_non_variable_data_section(sec_name) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let name = demangle(raw_name);
+                if name.is_empty() || is_internal_cpp_metadata(raw_name, &name) {
+                    continue;
+                }
+                let size = sym.size().min(u32::MAX as u64) as u32;
+                let (type_name, encoding) = match size {
+                    1 => ("uint8_t (sym)".to_string(), ValueEncoding::Unsigned),
+                    2 => ("uint16_t (sym)".to_string(), ValueEncoding::Unsigned),
+                    4 => ("uint32_t (sym)".to_string(), ValueEncoding::Unsigned),
+                    8 => ("uint64_t (sym)".to_string(), ValueEncoding::Unsigned),
+                    _ => (format!("sym ({size}B)"), ValueEncoding::Composite),
+                };
+                symtab_vars.push(SymbolNode {
+                    name,
+                    type_name,
+                    address: sym.address(),
+                    size,
+                    encoding,
+                    is_pointer: false,
+                    pointee_size: 0,
+                    pointee_type: String::new(),
+                    pointee_encoding: ValueEncoding::Unsigned,
+                    enum_values: Vec::new(),
+                    members: Vec::new(),
+                    decl_file: None,
+                    decl_line: None,
                 });
             }
         }
@@ -161,6 +203,16 @@ impl ElfIndex {
 
         // 变量按名称排序，地址 < 0x1000 的丢弃（对照原版）
         variables.retain(|v| v.address >= 0x1000);
+        // 用 .symtab 数据符号补全 DWARF 未覆盖的变量（Release -g0 / 部分模块无调试信息）
+        let mut seen: HashSet<(u64, String)> = variables
+            .iter()
+            .map(|v| (v.address, v.name.clone()))
+            .collect();
+        for sv in symtab_vars {
+            if seen.insert((sv.address, sv.name.clone())) {
+                variables.push(sv);
+            }
+        }
         variables.sort_by_key(|a| a.name.to_lowercase());
 
         // 展平地址索引
@@ -402,6 +454,35 @@ impl ElfIndex {
         }
         Some(node.clone())
     }
+}
+
+fn is_internal_cpp_metadata(raw_name: &str, demangled: &str) -> bool {
+    raw_name.starts_with("_ZTV")
+        || raw_name.starts_with("_ZTT")
+        || raw_name.starts_with("_ZTI")
+        || raw_name.starts_with("_ZTS")
+        || raw_name.starts_with("_ZGV")
+        || demangled.starts_with("guard variable")
+        || demangled.starts_with("vtable for")
+        || demangled.starts_with("typeinfo")
+        || demangled.starts_with("{vtable(")
+        || demangled.starts_with("{typeinfo")
+}
+
+fn is_non_variable_data_section(sec_name: &str) -> bool {
+    matches!(
+        sec_name,
+        ".init_array"
+            | ".fini_array"
+            | ".preinit_array"
+            | ".ARM.exidx"
+            | ".ARM.extab"
+            | ".eh_frame"
+            | ".tdata"
+            | ".tbss"
+            | ".comment"
+    ) || sec_name.starts_with(".note")
+        || sec_name.starts_with(".debug")
 }
 
 fn find_child_member<'a>(node: &'a SymbolNode, name: &str) -> Option<&'a SymbolNode> {
@@ -767,5 +848,160 @@ mod path_tests {
         } else {
             panic!("Could not resolve g_ctx_alias.data[0].vx or [1].vx");
         }
+    }
+
+    #[test]
+    fn loads_symtab_data_symbols_without_dwarf() {
+        fn push_u16(buf: &mut Vec<u8>, v: u16) {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn push_u32(buf: &mut Vec<u8>, v: u32) {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn add_str(tab: &mut Vec<u8>, s: &str) -> u32 {
+            let off = tab.len() as u32;
+            tab.extend_from_slice(s.as_bytes());
+            tab.push(0);
+            off
+        }
+        fn push_sym(buf: &mut Vec<u8>, name: u32, value: u32, size: u32, info: u8, shndx: u16) {
+            push_u32(buf, name);
+            push_u32(buf, value);
+            push_u32(buf, size);
+            buf.push(info);
+            buf.push(0);
+            push_u16(buf, shndx);
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn push_shdr(
+            buf: &mut Vec<u8>,
+            name: u32,
+            sh_type: u32,
+            flags: u32,
+            addr: u32,
+            offset: u32,
+            size: u32,
+            link: u32,
+            entsize: u32,
+        ) {
+            push_u32(buf, name);
+            push_u32(buf, sh_type);
+            push_u32(buf, flags);
+            push_u32(buf, addr);
+            push_u32(buf, offset);
+            push_u32(buf, size);
+            push_u32(buf, link);
+            push_u32(buf, 0);
+            push_u32(buf, 4);
+            push_u32(buf, entsize);
+        }
+
+        let mut strtab = vec![0u8];
+        let s_main = add_str(&mut strtab, "main");
+        let s_cnt = add_str(&mut strtab, "g_counter");
+        let s_foo = add_str(&mut strtab, "_ZN2ns5g_fooE");
+        let s_map = add_str(&mut strtab, "$d");
+        let s_init = add_str(&mut strtab, "__init_entry");
+        let s_vtable = add_str(&mut strtab, "_ZTV3Foo");
+
+        let mut shstrtab = vec![0u8];
+        let n_text = add_str(&mut shstrtab, ".text");
+        let n_data = add_str(&mut shstrtab, ".data");
+        let n_init = add_str(&mut shstrtab, ".init_array");
+        let n_sym = add_str(&mut shstrtab, ".symtab");
+        let n_str = add_str(&mut shstrtab, ".strtab");
+        let n_shstr = add_str(&mut shstrtab, ".shstrtab");
+
+        let mut symtab = Vec::new();
+        push_sym(&mut symtab, 0, 0, 0, 0, 0);
+        // STT_FUNC=2, STT_OBJECT=1, STB_GLOBAL=1 => info=(1<<4)|kind
+        push_sym(&mut symtab, s_main, 0x0800_0000, 0x20, (1 << 4) | 2, 1);
+        push_sym(&mut symtab, s_cnt, 0x2000_0000, 4, (1 << 4) | 1, 2);
+        push_sym(&mut symtab, s_foo, 0x2000_0004, 12, (1 << 4) | 1, 2);
+        push_sym(&mut symtab, s_map, 0x2000_0010, 4, (1 << 4) | 1, 2);
+        push_sym(&mut symtab, s_init, 0x0800_1000, 4, (1 << 4) | 1, 3);
+        push_sym(&mut symtab, s_vtable, 0x2000_0014, 8, (1 << 4) | 1, 2);
+
+        let mut elf = Vec::new();
+        // ELF32 header (52 bytes); shoff will be patched
+        elf.extend_from_slice(&[0x7F, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        push_u16(&mut elf, 2); // ET_EXEC
+        push_u16(&mut elf, 40); // EM_ARM
+        push_u32(&mut elf, 1); // EV_CURRENT
+        push_u32(&mut elf, 0x0800_0000); // e_entry
+        push_u32(&mut elf, 0); // e_phoff
+        let shoff_pos = elf.len();
+        push_u32(&mut elf, 0); // e_shoff placeholder
+        push_u32(&mut elf, 0); // e_flags
+        push_u16(&mut elf, 52); // e_ehsize
+        push_u16(&mut elf, 0); // e_phentsize
+        push_u16(&mut elf, 0); // e_phnum
+        push_u16(&mut elf, 40); // e_shentsize
+        push_u16(&mut elf, 7); // e_shnum
+        push_u16(&mut elf, 6); // e_shstrndx
+
+        let text_off = elf.len() as u32;
+        elf.resize(elf.len() + 0x20, 0);
+        let data_off = elf.len() as u32;
+        elf.resize(elf.len() + 0x20, 0);
+        let init_off = elf.len() as u32;
+        elf.resize(elf.len() + 4, 0);
+        while elf.len() % 4 != 0 {
+            elf.push(0);
+        }
+        let sym_off = elf.len() as u32;
+        elf.extend_from_slice(&symtab);
+        let str_off = elf.len() as u32;
+        elf.extend_from_slice(&strtab);
+        let shstr_off = elf.len() as u32;
+        elf.extend_from_slice(&shstrtab);
+        while elf.len() % 4 != 0 {
+            elf.push(0);
+        }
+        let shoff = elf.len() as u32;
+        elf[shoff_pos..shoff_pos + 4].copy_from_slice(&shoff.to_le_bytes());
+
+        // 0: NULL
+        push_shdr(&mut elf, 0, 0, 0, 0, 0, 0, 0, 0);
+        // 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+        push_shdr(&mut elf, n_text, 1, 6, 0x0800_0000, text_off, 0x20, 0, 0);
+        // 2: .data (SHT_PROGBITS=1, SHF_WRITE|SHF_ALLOC=3)
+        push_shdr(&mut elf, n_data, 1, 3, 0x2000_0000, data_off, 0x20, 0, 0);
+        // 3: .init_array (SHT_INIT_ARRAY=14, SHF_WRITE|SHF_ALLOC=3)
+        push_shdr(&mut elf, n_init, 14, 3, 0x0800_1000, init_off, 4, 0, 4);
+        // 4: .symtab (SHT_SYMTAB=2, link=5)
+        push_shdr(&mut elf, n_sym, 2, 0, 0, sym_off, symtab.len() as u32, 5, 16);
+        // 5: .strtab (SHT_STRTAB=3)
+        push_shdr(&mut elf, n_str, 3, 0, 0, str_off, strtab.len() as u32, 0, 0);
+        // 6: .shstrtab (SHT_STRTAB=3)
+        push_shdr(&mut elf, n_shstr, 3, 0, 0, shstr_off, shstrtab.len() as u32, 0, 0);
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "edt_symtab_only_{}.elf",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, &elf).expect("write temp elf");
+        let index = crate::ElfIndex::load(&tmp_path).expect("load symtab-only elf");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        assert_eq!(index.functions.len(), 1);
+        assert_eq!(index.functions[0].name, "main");
+        assert_eq!(
+            index.variables.len(),
+            2,
+            "got variables: {:?}",
+            index.variables.iter().map(|v| &v.name).collect::<Vec<_>>()
+        );
+        let cnt = index
+            .resolve_member_chain("g_counter")
+            .expect("g_counter resolved from .symtab");
+        assert_eq!(cnt.address, 0x2000_0000);
+        assert_eq!(cnt.size, 4);
+        let foo = index
+            .resolve_member_chain("ns::g_foo")
+            .expect("ns::g_foo demangled and resolved from .symtab");
+        assert_eq!(foo.address, 0x2000_0004);
+        assert_eq!(foo.size, 12);
+        assert_eq!(foo.encoding, crate::types::ValueEncoding::Composite);
     }
 }

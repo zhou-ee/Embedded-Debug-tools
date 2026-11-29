@@ -59,6 +59,9 @@ object ElfAutoResolver {
         }
     }
 
+    /** 返回工程内容根目录列表（供 ELF 探测与源码类型兜底扫描使用）。 */
+    fun projectRoots(project: Project): List<File> = contentRoots(project)
+
     private fun contentRoots(project: Project): List<File> {
         val roots = ArrayList<File>()
         try {
@@ -66,11 +69,14 @@ object ElfAutoResolver {
         } catch (e: Exception) {
             log.warn("contentRoots 获取失败", e)
         }
-        return roots.distinctBy { it.canonicalPath }
+        if (roots.isEmpty()) {
+            project.basePath?.let { File(it) }?.takeIf { it.isDirectory }?.let { roots.add(it) }
+        }
+        return roots.distinctBy { f -> runCatching { f.canonicalPath }.getOrElse { f.absolutePath } }
     }
 
-    /** 候选构建目录（去重，包含 preset 的 build/<name> 一级子目录）。 */
-    private fun candidateBuildDirs(root: File): List<File> {
+    /** 候选构建目录（去重，包含 preset 的 build/<name> / out/build/<name> 与 CLion CMake 配置目录）。 */
+    fun candidateBuildDirs(root: File): List<File> {
         val dirs = ArrayList<File>()
         val children = root.listFiles() ?: return dirs
         for (c in children) {
@@ -80,27 +86,44 @@ object ElfAutoResolver {
                 dirs.add(c)
             } else if (n == "build" || n == "out") {
                 dirs.add(c)
-                // presets binaryDir：${sourceDir}/build/<presetName>
-                c.listFiles()?.filterTo(dirs) { it.isDirectory && File(it, "CMakeCache.txt").isFile }
-            }
-        }
-        // .idea/cmake.xml 的 generationDir
-        val cmakeXml = File(root, ".idea/cmake.xml")
-        if (cmakeXml.isFile) {
-            runCatching {
-                val text = cmakeXml.readText()
-                Regex("""generationDir="([^"]+)"""", RegexOption.IGNORE_CASE).findAll(text).forEach { m ->
-                    val dir = File(m.groupValues[1])
-                    if (dir.isDirectory) dirs.add(dir)
-                    else {
-                        val rel = File(root, m.groupValues[1])
-                        if (rel.isDirectory) dirs.add(rel)
+                // presets binaryDir：${sourceDir}/build/<presetName> 或 ${sourceDir}/out/build/<presetName>
+                c.listFiles()?.forEach { sub ->
+                    if (!sub.isDirectory) return@forEach
+                    if (isCmakeBuildDir(sub)) {
+                        dirs.add(sub)
+                    } else {
+                        sub.listFiles()?.filterTo(dirs) { it.isDirectory && isCmakeBuildDir(it) }
                     }
                 }
             }
         }
-        return dirs.distinctBy { it.canonicalPath }
+        // .idea/cmake.xml 的 generationDir 与 .idea/workspace.xml 的 GENERATION_DIR
+        val rootPath = runCatching { root.canonicalPath }.getOrDefault(root.absolutePath)
+        for (xmlName in listOf(".idea/cmake.xml", ".idea/workspace.xml")) {
+            val xmlFile = File(root, xmlName)
+            if (!xmlFile.isFile) continue
+            runCatching {
+                val text = xmlFile.readText()
+                Regex("""(?:generationDir|GENERATION_DIR)="([^"]+)"""", RegexOption.IGNORE_CASE)
+                    .findAll(text)
+                    .forEach { m ->
+                        val raw = m.groupValues[1]
+                            .replace("\$PROJECT_DIR\$", rootPath)
+                            .replace("\$MODULE_DIR\$", rootPath)
+                        val dir = File(raw)
+                        if (dir.isDirectory) dirs.add(dir)
+                        else {
+                            val rel = File(root, raw)
+                            if (rel.isDirectory) dirs.add(rel)
+                        }
+                    }
+            }
+        }
+        return dirs.distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
     }
+
+    private fun isCmakeBuildDir(dir: File): Boolean =
+        File(dir, "CMakeCache.txt").isFile || File(dir, ".cmake/api/v1/reply").isDirectory
 
     /** CMake File API：codemodel 里 type=EXECUTABLE 的目标 artifacts。 */
     private fun fileApiExecutables(buildDir: File): List<File> {

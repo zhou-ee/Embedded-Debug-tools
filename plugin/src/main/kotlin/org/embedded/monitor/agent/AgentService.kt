@@ -7,6 +7,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
+import org.embedded.monitor.cmake.DebugFirmwareElf
 import org.embedded.monitor.cmake.ElfAutoResolver
 import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.SampleSeries
@@ -17,14 +18,14 @@ import org.embedded.monitor.settings.EmbeddedMonitorSettings
 import org.embedded.monitor.watch.WatchExpressionParser
 import org.embedded.monitor.watch.WatchItem
 import org.embedded.monitor.watch.WatchValueFormatter
-import com.intellij.execution.ExecutionListener
-import com.intellij.execution.ExecutionManager
-import com.intellij.execution.runners.ExecutionEnvironment
+import com.intellij.xdebugger.XDebugProcess
 import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.util.PathUtil
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -159,11 +160,13 @@ class AgentService(private val project: Project) : Disposable {
 
     /** 对全部 evalOnly 监视项执行一轮 CLion 求值并刷新 UI（断点暂停时调用）。 */
     private fun refreshEvalOnlyItems() {
+        if (watchBindingsSuspended) return
         val items = synchronized(watchItems) { watchItems.filter { it.evalOnly } }
         for (item in items) {
             evaluateViaClion(item.expr) { value, error ->
                 // 闩锁等待放后台线程，结果回填后统一刷新 UI
                 ApplicationManager.getApplication().executeOnPooledThread {
+                    if (!hasCurrentWatchItem(item)) return@executeOnPooledThread
                     when {
                         value != null -> {
                             val pres = ClionEvalBridge.capturePresentation(
@@ -251,10 +254,39 @@ class AgentService(private val project: Project) : Disposable {
         private set
     @Volatile var elfMtime: Long = 0
     @Volatile var elfSource: String = ""
-    private val elfVariables = CopyOnWriteArrayList<SymbolNode>()
+    @Volatile private var elfVariables: List<SymbolNode> = emptyList()
+    @Volatile private var cachedSourceTypeIndex: SymtabSourceTypeResolver.SourceTypeIndex? = null
+    private val gson = com.google.gson.Gson()
+    private val elfLoadLock = Any()
+    private var elfDiscoveryFuture: CompletableFuture<File?>? = null
+    private val elfLoadExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "embedded-monitor-elf").apply { isDaemon = true }
+    }
+    @Volatile private var elfRequest = 0L
+    @Volatile private var elfLoadFuture: CompletableFuture<Boolean>? = null
+    @Volatile private var debugElfProcess: XDebugProcess? = null
+    @Volatile private var watchBindingsSuspended = false
+    val isElfBindingPending: Boolean get() = elfLoadFuture?.isDone == false
+    @Volatile var watchBindingEpoch: Long = 0
+        private set
+
+    /** LiveWatch 节点展示格式手动覆盖（key = fullPath；值如 F32/I32/U32/HEX/BOOL）。 */
+    val watchFormatOverrides = ConcurrentHashMap<String, String>()
+
+    fun watchFormatOverride(fullPath: String): String? = watchFormatOverrides[fullPath]
+
+    fun setWatchFormatOverride(fullPath: String, format: String?) {
+        if (format.isNullOrBlank()) {
+            watchFormatOverrides.remove(fullPath)
+        } else {
+            watchFormatOverrides[fullPath] = format
+        }
+    }
 
     // ---------- 监视 / 示波 ----------
-    val watchItems = CopyOnWriteArrayList<WatchItem>()
+    val watchItems = CopyOnWriteArrayList(settings.watchItems.map { saved ->
+        WatchItem.unbound(saved.expr, saved.autoRefresh, saved.evalOnly)
+    })
     val scopeVariables = CopyOnWriteArrayList<ScopeVariable>()
     private val colorSeq = AtomicInteger(0)
 
@@ -286,12 +318,13 @@ class AgentService(private val project: Project) : Disposable {
         stateListeners.remove(listener)
     }
 
-    fun updateDynamicWatchTargets(targets: Collection<DynamicWatchTarget>) {
+    fun updateDynamicWatchTargets(targets: Collection<DynamicWatchTarget>, bindingEpoch: Long) {
         val validTargets = targets.filter { it.address >= 0x1000L }
         val newMap = validTargets.associateBy { it.id }
         var changed = false
         val newAddedTargets = mutableListOf<DynamicWatchTarget>()
         synchronized(dynamicWatchTargets) {
+            if (bindingEpoch != watchBindingEpoch || watchBindingsSuspended) return
             if (dynamicWatchTargets != newMap) {
                 val removedIds = dynamicWatchTargets.keys - newMap.keys
                 for ((id, target) in newMap) {
@@ -312,7 +345,9 @@ class AgentService(private val project: Project) : Disposable {
                 for (target in newAddedTargets) {
                     if (!watchValues.containsKey(target.id) && target.address >= 0x1000L) {
                         readMem(target.address, target.size).whenComplete { bytes, err ->
-                            if (err == null && bytes.isNotEmpty()) {
+                            if (err == null && bytes.isNotEmpty() && bindingEpoch == watchBindingEpoch &&
+                                dynamicWatchTargets[target.id] == target
+                            ) {
                                 watchValues[target.id] = bytes
                                 watchDataListeners.forEach { runCatching { it() } }
                             }
@@ -831,6 +866,7 @@ class AgentService(private val project: Project) : Disposable {
                 ) {
                     currentSession?.let {
                         attachDebugSession(it, isNewProcess = false)
+                        bindDebugFirmware(it.debugProcess)
                         registerLiveWatchDebugTab(it)
                         registerRegisterDebugTab(it)
                     }
@@ -841,6 +877,7 @@ class AgentService(private val project: Project) : Disposable {
         // 启动时检查已有调试会话并挂载监听器
         runCatching {
             val mgr = com.intellij.xdebugger.XDebuggerManager.getInstance(project) ?: return
+            mgr.currentSession?.takeUnless { it.isStopped }?.let { bindDebugFirmware(it.debugProcess) }
             for (s in mgr.debugSessions) {
                 if (!s.isStopped) {
                     attachDebugSession(s, isNewProcess = false)
@@ -1063,6 +1100,8 @@ class AgentService(private val project: Project) : Disposable {
         attachDebugSession(process.session, isNewProcess = true)
         registerLiveWatchDebugTab(process.session)
 
+        bindDebugFirmware(process)
+
         // 关键防护：若插件正通过 probe-rs 连接硬件，必须立即断开释放 USB 端口，否则导致 OpenOCD 竞争崩溃（cannot read IDR）
         if (currentEffectiveBackend == "probe-rs" && (engineState == "running" || engineState == "connecting")) {
             logLine("检测到 CLion 启动调试，立即断开 probe-rs 后端释放硬件 USB 探针")
@@ -1192,6 +1231,14 @@ class AgentService(private val project: Project) : Disposable {
             com.intellij.xdebugger.XDebuggerManager.getInstance(project)
                 .debugSessions.filter { !it.isStopped && it != session }
         }.getOrNull() ?: emptyList()
+        synchronized(elfLoadLock) {
+            if (debugElfProcess?.session === session) {
+                debugElfProcess = null
+                if (elfLoadFuture?.isDone == false) elfRequest++
+                remaining.firstOrNull { DebugFirmwareElf.supports(it.debugProcess) }
+                    ?.let { bindDebugFirmware(it.debugProcess) }
+            }
+        }
         val isStillDebugging = remaining.isNotEmpty() || attachedSessions.any { !it.isStopped }
         if (!isStillDebugging) {
             isHaltedByDebug = false
@@ -1325,6 +1372,8 @@ class AgentService(private val project: Project) : Disposable {
 
     /** 目标暂停瞬间执行一次全监视项快照采样。包含未勾选自动刷新的条目（未勾选时仅在暂停时读取）。 */
     fun sampleWatchOnceOnPause() {
+        if (watchBindingsSuspended) return
+        val bindingEpoch = watchBindingEpoch
         val client = clientRef.get() ?: return
         if (!agentRunning) return
         val itemsToSample = mutableListOf<Triple<String, Long, Int>>()
@@ -1352,7 +1401,7 @@ class AgentService(private val project: Project) : Disposable {
                 var anyUpdated = false
                 for ((id, addr, size) in itemsToSample) {
                     // 若目标已恢复全速运行，提前终止快照采样
-                    if (!isHaltedByDebug && engineState == "running") break
+                    if (bindingEpoch != watchBindingEpoch || (!isHaltedByDebug && engineState == "running")) break
                     runCatching {
                         val p = JsonObject()
                         p.addProperty("addr", addr)
@@ -1364,7 +1413,7 @@ class AgentService(private val project: Project) : Disposable {
                             if (res != null && res.isJsonArray) {
                                 val arr = res.asJsonArray
                                 val bytes = ByteArray(arr.size()) { arr[it].asByte }
-                                if (bytes.isNotEmpty()) {
+                                if (bytes.isNotEmpty() && bindingEpoch == watchBindingEpoch) {
                                     watchValues[id] = bytes
                                     anyUpdated = true
                                 }
@@ -1383,33 +1432,14 @@ class AgentService(private val project: Project) : Disposable {
         }
     }
 
-    /** 订阅 VFS：ELF 构建产物一落盘就重载（替代轮询）。 */
+    /** 文件构建事件只触发离线探测。活动目标继续使用已加载的 ELF 快照。 */
     private fun subscribeVfsElfChanges() {
         project.messageBus.connect(this).subscribe(
             com.intellij.openapi.vfs.VirtualFileManager.VFS_CHANGES,
             object : com.intellij.openapi.vfs.newvfs.BulkFileListener {
                 override fun after(events: MutableList<out com.intellij.openapi.vfs.newvfs.events.VFileEvent>) {
-                    val current = elfPath ?: return
-                    for (e in events) {
-                        val vf = when (e) {
-                            is com.intellij.openapi.vfs.newvfs.events.VFileContentChangeEvent -> e.file
-                            is com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent -> e.file
-                            else -> continue
-                        }
-                        val n = vf.name.lowercase()
-                        if (!n.endsWith(".elf") && !n.endsWith(".axf")) continue
-                        // 预筛：文件名不同则不可能与当前 ELF 同路径。canonicalPath 是
-                        // 磁盘 IO 且 VFS 刷新期可能回调在 EDT，仅文件名相同时才精确比较
-                        val sameName = current.endsWith("/$n", true) || current.endsWith("\$n", true)
-                        if (!sameName) continue
-                        val same = runCatching {
-                            java.io.File(vf.path).canonicalPath.equals(current, ignoreCase = true)
-                        }.getOrDefault(false)
-                        if (same) {
-                            ApplicationManager.getApplication().executeOnPooledThread {
-                                runCatching { loadElf(java.io.File(vf.path), "构建更新") }
-                            }
-                        }
+                    if (events.any { ElfAutoResolver.isElfName(it.path.substringAfterLast('/').substringAfterLast('\\')) }) {
+                        ApplicationManager.getApplication().executeOnPooledThread { checkElfRefresh() }
                     }
                 }
             },
@@ -1913,7 +1943,14 @@ class AgentService(private val project: Project) : Disposable {
                     engineState = targetState
                 }
                 watchHalted = ev.halted || isDebuggerPaused
-                ev.values.forEach { (id, bytes) -> watchValues[id] = bytes }
+                synchronized(watchItems) {
+                    if (!watchBindingsSuspended) {
+                        val currentIds = watchItems.mapTo(HashSet()) { it.id }
+                        ev.values.forEach { (id, bytes) ->
+                            if (id in currentIds || dynamicWatchTargets.containsKey(id)) watchValues[id] = bytes
+                        }
+                    }
+                }
                 synchronized(watchItems) {
                     watchItems.forEach { it.halted = watchHalted }
                 }
@@ -1938,7 +1975,7 @@ class AgentService(private val project: Project) : Disposable {
                     engineState = targetState
                 }
                 watchHalted = isDebuggerPaused || isHaltedByDebug
-                if (!isScopePaused) {
+                if (!isScopePaused && !watchBindingsSuspended) {
                     synchronized(bufLock) {
                         val variables = scopeVariables.filter { it.resolved }
                         // 空档判定周期优先用本批数据自带的采样间隔——配置切换期间的
@@ -2079,110 +2116,255 @@ class AgentService(private val project: Project) : Disposable {
 
     // ================= ELF =================
 
-    /** 自动探测 ELF（设置 elfAuto 时调用），成功则加载。 */
-    fun autoDetectElf(): CompletableFuture<File?> {
-        if (!settings.elfAuto) return CompletableFuture.completedFuture(null)
+    private fun bindDebugFirmware(process: XDebugProcess, retry: Boolean = false) {
+        if (process.session.isStopped || !DebugFirmwareElf.supports(process)) return
+        synchronized(elfLoadLock) {
+            if (debugElfProcess === process && !retry) return
+            debugElfProcess = process
+            queueElfLoad("调试固件", process) {
+                DebugFirmwareElf.resolve(process) ?: configuredElf()
+            }
+        }
+    }
+
+    private fun configuredElf(): File? =
+        settings.elfOverride.trim().takeIf { it.isNotEmpty() }?.let(::File)?.takeIf { it.isFile }
+
+    private fun automaticElfAllowed(): Boolean =
+        debugElfProcess == null && elfSource != "调试固件" && engineState in listOf("disconnected", "error")
+
+    /** 活动会话持有已经解析的符号文件快照，包括同一路径上尚未烧录的新构建。 */
+    fun autoDetectElf(): CompletableFuture<File?> = discoverElf(refresh = false)
+
+    private fun discoverElf(refresh: Boolean): CompletableFuture<File?> {
         val future = CompletableFuture<File?>()
+        val request = synchronized(elfLoadLock) {
+            if (!refresh && debugElfProcess != null && !elfLoaded && elfLoadFuture?.isDone != false) {
+                debugElfProcess?.let { bindDebugFirmware(it, retry = true) }
+            }
+            val pending = elfLoadFuture
+            if (pending != null && !pending.isDone) return pending.thenApply { ok -> elfPath?.takeIf { ok }?.let(::File) }
+            if (!automaticElfAllowed()) return CompletableFuture.completedFuture(elfPath?.let(::File))
+            elfDiscoveryFuture?.takeUnless { it.isDone }?.let { return it }
+            elfDiscoveryFuture = future
+            elfRequest
+        }
         ApplicationManager.getApplication().executeOnPooledThread {
-            val found = runCatching { ElfAutoResolver.autoDetect(project) }.getOrNull()
-            if (found != null) {
-                loadElf(found, "自动探测").whenComplete { _, _ -> future.complete(found) }
-            } else {
-                future.complete(null)
+            try {
+                val configured = configuredElf()
+                val current = elfPath?.let(::File)
+                val found = configured ?: when {
+                    elfSource == "手动切换" -> current?.takeIf { it.isFile }
+                    settings.elfAuto -> ElfAutoResolver.autoDetect(project)
+                    else -> current?.takeIf { refresh && it.isFile }
+                }
+                val load = synchronized(elfLoadLock) {
+                    if (found == null || request != elfRequest || !automaticElfAllowed()) {
+                        future.complete(null)
+                        return@executeOnPooledThread
+                    }
+                    val path = found.canonicalFile
+                    if (elfLoaded && path.path == elfPath && path.lastModified() == elfMtime) {
+                        future.complete(path)
+                        return@executeOnPooledThread
+                    }
+                    val source = when {
+                        configured != null -> "手动指定"
+                        elfSource == "手动切换" -> "手动切换"
+                        refresh -> "构建更新"
+                        else -> "自动探测"
+                    }
+                    queueElfLoad(source) { path }
+                }
+                load.whenComplete { ok, err ->
+                    if (err != null) future.completeExceptionally(err)
+                    else future.complete(found.takeIf { ok })
+                }
+            } catch (e: Exception) {
+                future.completeExceptionally(e)
             }
         }
         return future
     }
 
-    /** 手动/自动选择 ELF 列表（供下拉框）。 */
     fun listElfCandidates(): List<ElfAutoResolver.Candidate> =
         runCatching { ElfAutoResolver.candidates(project) }.getOrElse { emptyList() }
 
-    /** 加载 ELF 到 agent 并缓存变量树；成功后重解析监视项、恢复持久化配置。 */
-    fun loadElf(file: File, source: String): CompletableFuture<Boolean> {
-        val future = CompletableFuture<Boolean>()
-        ensureAgent().whenComplete { _, err ->
-            val client = clientRef.get()
-            if (err != null || client == null) {
-                // client 为 null：ensureAgent 成功后 agent 恰好被关闭。必须异常完成，
-                // 否则调用方 get(60s/90s) 只能干等超时
-                future.completeExceptionally(err ?: IllegalStateException("agent 已关闭，无法加载 ELF"))
-                return@whenComplete
+    fun loadElf(file: File, source: String): CompletableFuture<Boolean> = synchronized(elfLoadLock) {
+        val debug = debugElfProcess
+        if (debug != null) {
+            if (elfLoaded) {
+                val matches = runCatching { file.canonicalPath == elfPath }.getOrDefault(false)
+                if (!matches) notify("当前调试会话使用已烧录固件的符号，请结束调试后切换 ELF。")
+                return@synchronized CompletableFuture.completedFuture(matches)
             }
-            ApplicationManager.getApplication().executeOnPooledThread {
-                try {
-                    val p = JsonObject()
-                    p.addProperty("path", file.canonicalPath)
-                    val resp = client.requestSync("elf_load", p, timeoutMs = 60_000)
-                    if (resp.get("ok")?.asBoolean != true) {
-                        throw IllegalStateException(resp.get("error")?.asString ?: "elf_load 失败")
+            if (elfLoadFuture?.isDone != false) bindDebugFirmware(debug, retry = true)
+            return@synchronized elfLoadFuture ?: CompletableFuture.completedFuture(false)
+        }
+        val label = if (source == "手动重载" && elfSource == "手动切换") elfSource else source
+        queueElfLoad(label, removeMissing = true) { file }
+    }
+
+    /** 调用方持有 elfLoadLock。串行下发加载，过期任务无法发布变量或恢复旧监视目标。 */
+    private fun queueElfLoad(
+        source: String,
+        debug: XDebugProcess? = null,
+        removeMissing: Boolean = debug != null,
+        locate: () -> File?,
+    ): CompletableFuture<Boolean> {
+        if (disposed) return CompletableFuture.completedFuture(false)
+        val request = ++elfRequest
+        val future = CompletableFuture<Boolean>()
+        elfLoadFuture = future
+        watchBindingsSuspended = true
+        elfLoaded = false
+        watchBindingEpoch++
+        watchValues.clear()
+        synchronized(dynamicWatchTargets) { dynamicWatchTargets.clear() }
+        watchStructureRevision++
+        pushWatchTargets()
+        pushScopeTargets()
+        if (debug != null) {
+            elfPath = null
+            elfSource = source
+        }
+        elfLoadExecutor.execute {
+            fun current() = !disposed && request == elfRequest && (debug == null || !debug.session.isStopped)
+            try {
+                if (!current()) {
+                    future.complete(false)
+                    return@execute
+                }
+                if (debug != null) {
+                    clientRef.get()?.let(::clearAgentElf)
+                }
+                val file = locate()?.canonicalFile
+                    ?: throw IllegalStateException("无法确定调试会话使用的 ELF，请在设置中指定符号文件")
+                val attributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+                if (debug != null) {
+                    val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(90)
+                    while (current() && DebugFirmwareElf.ready(debug) == false) {
+                        check(System.nanoTime() < deadline) { "等待 CLion 完成固件加载超时" }
+                        Thread.sleep(100)
                     }
-                    // 响应体在 result 包装层：{"id","ok","result":{...,"variables":[...]}}
-                    val result = resp.getAsJsonObject("result")
-                        ?: throw IllegalStateException("elf_load 响应缺少 result")
-                    val variables = result.getAsJsonArray("variables")
-                        ?: throw IllegalStateException("elf_load 响应缺少 variables")
-                    val list = ArrayList<SymbolNode>(variables.size())
-                    for (v in variables) {
-                        list.add(gson.fromJson(v, SymbolNode::class.java))
+                }
+                if (!current()) {
+                    future.complete(false)
+                    return@execute
+                }
+                ensureAgent().get(30, java.util.concurrent.TimeUnit.SECONDS)
+                val client = clientRef.get() ?: throw IllegalStateException("agent 已关闭，无法加载 ELF")
+                if (!current()) {
+                    future.complete(false)
+                    return@execute
+                }
+                val p = JsonObject().apply { addProperty("path", file.path) }
+                val resp = client.requestSync("elf_load", p, timeoutMs = 60_000)
+                check(resp.get("ok")?.asBoolean == true) { resp.get("error")?.asString ?: "elf_load 失败" }
+                val indexedAttributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+                check(attributes.lastModifiedTime() == indexedAttributes.lastModifiedTime() &&
+                    attributes.size() == indexedAttributes.size() && attributes.fileKey() == indexedAttributes.fileKey()
+                ) { "加载期间 ELF 已被重新构建，请重新加载或调试" }
+                val variables = resp.getAsJsonObject("result")?.getAsJsonArray("variables")
+                    ?: throw IllegalStateException("elf_load 响应缺少 variables")
+                val raw = variables.map { gson.fromJson(it, SymbolNode::class.java) }
+                val sourceIndex = if (raw.any { SymtabSourceTypeResolver.isSymtabFallback(it) }) {
+                    runCatching { SymtabSourceTypeResolver.buildIndex(ElfAutoResolver.projectRoots(project)) }.getOrNull()
+                } else null
+                val symbols = if (sourceIndex == null) raw else raw.map { SymtabSourceTypeResolver.enrichNode(it, sourceIndex) }
+                val watchSnapshot = synchronized(watchItems) { watchItems.toList() }
+                val resolved = watchSnapshot.associate { item ->
+                    if (!current()) {
+                        future.complete(false)
+                        return@execute
                     }
-                    synchronized(scopeResolveLock) {
-                        elfVariables.clear()
-                        elfVariables.addAll(list)
-                        scopeVariables.filter { it.expression != null }.forEach { it.resolved = false }
+                    item.id to item.rebind(removeMissing) { expr ->
+                        try {
+                            resolveWatchBlocking(expr, symbols, sourceIndex)
+                        } catch (_: WatchSymbolMissing) {
+                            null
+                        }
                     }
-                    elfPath = file.canonicalPath
-                    elfMtime = runCatching { file.lastModified() }.getOrDefault(0L)
+                }
+                synchronized(elfLoadLock) {
+                    if (!current() || clientRef.get() !== client) {
+                        future.complete(false)
+                        return@execute
+                    }
+                    synchronized(watchItems) {
+                        val rebound = watchItems.mapNotNull { item ->
+                            resolved[item.id]?.apply { autoRefresh = item.autoRefresh }
+                        }
+                        watchItems.clear()
+                        watchItems.addAll(rebound)
+                        persistWatches()
+                    }
+                    watchValues.clear()
+                    watchFormatOverrides.clear()
+                    synchronized(bufLock) {
+                        scopeVariables.filter { it.expression != null }.forEach {
+                            it.resolved = false
+                            scopeSeries.remove(it.address)
+                        }
+                        scopeVersion++
+                    }
+                    cachedSourceTypeIndex = sourceIndex
+                    elfVariables = symbols
+                    elfPath = file.path
+                    elfMtime = attributes.lastModifiedTime().toMillis()
                     elfSource = source
                     elfLoaded = true
-                    logLine("ELF 已加载: ${file.name}（${list.size} 个全局变量）")
-                    // 监视项重解析 + 持久化恢复
-                    ApplicationManager.getApplication().executeOnPooledThread {
-                        reResolveWatches()
-                        restorePersisted()
-                        reResolveScopeVariables()
-                        pushScopeTargets()
-                    }
-                    future.complete(true)
-                } catch (e: Exception) {
+                    watchBindingsSuspended = false
+                    watchStructureRevision++
+                    lastAgentError = null
+                    logLine("ELF 已加载: ${file.name}（${symbols.size} 个全局变量）")
+                }
+                restorePersistedScope()
+                pushWatchTargets()
+                pushScopeTargets()
+                if (isHaltedByDebug) {
+                    sampleWatchOnceOnPause()
+                    refreshEvalOnlyItems()
+                }
+                watchDataListeners.forEach { runCatching { it() } }
+                future.complete(true)
+            } catch (e: Exception) {
+                if (current()) {
+                    clientRef.get()?.let(::clearAgentElf)
                     lastAgentError = "ELF 加载失败: ${e.message}"
                     logLine(lastAgentError!!)
-                    future.completeExceptionally(e)
+                    if (debug != null) notify(lastAgentError!!)
                 }
+                future.completeExceptionally(e)
             }
         }
         return future
     }
 
-    /** ELF 文件 mtime 变化检测（UI 定时器调用），变了就重载。 */
-    fun checkElfRefresh(): Boolean {
-        val path = elfPath ?: return false
-        val f = File(path)
-        if (!f.isFile) return false
-        val m = f.lastModified()
-        if (m != elfMtime) {
-            elfMtime = m
-            loadElf(f, elfSource.ifEmpty { "自动重载" })
-            return true
-        }
-        return false
+    private fun clearAgentElf(client: AgentClient) {
+        runCatching { client.requestSync("elf_clear", timeoutMs = 3000) }
+            .onFailure { log.debug("清除 Agent ELF 失败", it) }
     }
 
-    private val gson = com.google.gson.Gson()
+    fun checkElfRefresh(): Boolean {
+        if (!automaticElfAllowed() || elfLoadFuture?.isDone == false) return false
+        discoverElf(refresh = true)
+        return true
+    }
 
     // ================= 监视项 =================
 
     /** 检查某表达式是否已存在于实时变量监视列表中。 */
     fun isWatchItemAdded(expr: String): Boolean {
         val trimmed = expr.trim()
-        return watchItems.any { it.expr.equals(trimmed, ignoreCase = true) }
+        return watchItems.any { it.expr == trimmed }
     }
 
     /** 添加监视（解析表达式 → agent 解析 → 目标推送）。在后台线程完成，回调在 EDT。
      *  已存在的变量自动拦截不重复添加。ELF 未加载时先自动探测加载。 */
     fun addWatch(expr: String, autoRefresh: Boolean = true): CompletableFuture<WatchItem> {
         val trimmed = expr.trim()
-        val existing = watchItems.firstOrNull { it.expr.equals(trimmed, ignoreCase = true) }
+        val existing = watchItems.firstOrNull { it.expr == trimmed }
         if (existing != null) {
             notify("变量「${existing.expr}」已在实时变量监视列表中", com.intellij.notification.NotificationType.INFORMATION)
             return CompletableFuture.completedFuture(existing)
@@ -2194,9 +2376,10 @@ class AgentService(private val project: Project) : Disposable {
                 // 无超时 get() 会在 agent 启动挂死时永久占用 pooled 线程
                 ensureAgent().get(20, java.util.concurrent.TimeUnit.SECONDS)
                 if (!elfLoaded) {
-                    autoDetectElf().get(60, java.util.concurrent.TimeUnit.SECONDS)
+                    autoDetectElf().get(120, java.util.concurrent.TimeUnit.SECONDS)
                 }
-                if (!elfLoaded) {
+                val bindingEpoch = watchBindingEpoch
+                if (!elfLoaded || watchBindingsSuspended) {
                     throw IllegalStateException(
                         "未能自动加载 ELF：请打开「实时变量监视」窗口检查符号表下拉框，" +
                             "或在设置 → Embedded Monitor 中指定 ELF 路径（工程构建一次后重试）。",
@@ -2233,15 +2416,18 @@ class AgentService(private val project: Project) : Disposable {
                     }
                 }
                 item.autoRefresh = autoRefresh
-                val dup = watchItems.firstOrNull { it.expr.equals(item.expr, ignoreCase = true) }
-                if (dup != null) {
-                    notify("变量「${dup.expr}」已在实时变量监视列表中", com.intellij.notification.NotificationType.INFORMATION)
-                    future.complete(dup)
-                    return@executeOnPooledThread
+                synchronized(watchItems) {
+                    check(bindingEpoch == watchBindingEpoch && !watchBindingsSuspended) { "固件已切换，请重新添加监视" }
+                    val dup = watchItems.firstOrNull { it.expr == item.expr }
+                    if (dup != null) {
+                        notify("变量「${dup.expr}」已在实时变量监视列表中", com.intellij.notification.NotificationType.INFORMATION)
+                        future.complete(dup)
+                        return@executeOnPooledThread
+                    }
+                    watchItems.add(item)
+                    persistWatches()
                 }
-                watchItems.add(item)
                 pushWatchTargets()
-                persistWatches()
                 // 已处于断点暂停态时，求值型监视项立即出值（否则要等下一次断点）
                 if (item.evalOnly && isHaltedByDebug) {
                     refreshEvalOnlyItems()
@@ -2255,66 +2441,66 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     fun removeWatch(id: String) {
-        watchItems.removeIf { it.id == id }
-        watchValues.remove(id)
+        synchronized(watchItems) {
+            watchItems.removeIf { it.id == id }
+            watchValues.remove(id)
+            persistWatches()
+        }
         pushWatchTargets()
-        persistWatches()
     }
 
     fun setWatchAutoRefresh(id: String, value: Boolean) {
-        watchItems.firstOrNull { it.id == id }?.let { item ->
-            item.autoRefresh = value
-            pushWatchTargets()
-            persistWatches()
+        synchronized(watchItems) {
+            watchItems.firstOrNull { it.id == id }?.let { item ->
+                item.autoRefresh = value
+                persistWatches()
+            }
         }
+        pushWatchTargets()
     }
 
     fun clearWatches() {
-        watchItems.clear()
-        watchValues.clear()
-        synchronized(dynamicWatchTargets) {
-            dynamicWatchTargets.clear()
+        synchronized(watchItems) {
+            watchItems.clear()
+            watchValues.clear()
+            synchronized(dynamicWatchTargets) { dynamicWatchTargets.clear() }
+            persistWatches()
         }
         pushWatchTargets()
-        persistWatches()
     }
 
-    fun watchValue(id: String): ByteArray? = watchValues[id]
+    fun visibleWatchItems(): List<WatchItem> =
+        synchronized(watchItems) { if (watchBindingsSuspended) emptyList() else watchItems.toList() }
 
-    fun addWatchItemDirectly(item: WatchItem) {
-        val dup = watchItems.firstOrNull { it.expr.equals(item.expr, ignoreCase = true) }
-        if (dup != null) {
-            notify("变量「${dup.expr}」已在实时变量监视列表中", com.intellij.notification.NotificationType.INFORMATION)
-            return
-        }
-        watchItems.add(item)
-        pushWatchTargets()
-        persistWatches()
-    }
+    fun hasCurrentWatchItem(item: WatchItem): Boolean =
+        !watchBindingsSuspended && watchItems.any { it === item }
 
-    /** ELF 重新加载后按表达式重解析全部监视项。 */
-    private fun reResolveWatches() {
-        for (item in watchItems) {
-            runCatching { resolveWatchBlocking(item.expr) }.getOrNull()?.let { r ->
-                item.address = r.address
-                item.size = r.size
-                item.encoding = r.encoding
-                item.typeName = r.typeName
-                item.node = r.node
+    fun watchValue(id: String): ByteArray? = if (watchBindingsSuspended) null else watchValues[id]
+
+    fun addWatchItemDirectly(item: WatchItem, parent: WatchItem): Boolean {
+        synchronized(watchItems) {
+            if (!hasCurrentWatchItem(parent)) return false
+            val dup = watchItems.firstOrNull { it.expr == item.expr }
+            if (dup != null) {
+                notify("变量「${dup.expr}」已在实时变量监视列表中", com.intellij.notification.NotificationType.INFORMATION)
+                return false
             }
+            watchItems.add(item)
+            persistWatches()
         }
-        // 就地改写后必须发布：volatile 递增同时提供 happens-before（EDT 可见新布局）
-        // 与重建触发（ELF 重载后变量数不变时 elfVariableCount 判据会漏）
-        watchStructureRevision++
         pushWatchTargets()
+        return true
     }
 
     /** 从已加载的 ELF 全局变量树中递归检索成员/数组元素（避免无谓 IPC 且全面支持嵌套结构体与数组）。 */
-    fun findNodeInElf(expr: String): SymbolNode? {
+    fun findNodeInElf(expr: String): SymbolNode? =
+        if (watchBindingsSuspended) null else findNodeInElf(expr, elfVariables)
+
+    private fun findNodeInElf(expr: String, variables: List<SymbolNode>): SymbolNode? {
         val tokens = WatchExpressionParser.splitMemberPath(expr)
         if (tokens.isEmpty()) return null
         val rootName = tokens[0]
-        var current = elfVariables.firstOrNull { it.name == rootName } ?: return null
+        var current = variables.firstOrNull { it.name == rootName } ?: return null
         for (i in 1 until tokens.size) {
             val token = tokens[i]
             val next = current.members.firstOrNull {
@@ -2365,13 +2551,19 @@ class AgentService(private val project: Project) : Disposable {
         return null
     }
 
-    private fun resolveWatchBlocking(expr: String): WatchItem {
-        val parsed = WatchExpressionParser.parse(expr)
-            ?: throw IllegalArgumentException("无法解析表达式 '$expr'")
+    private class WatchSymbolMissing(message: String) : IllegalArgumentException(message)
+
+    private fun resolveWatchBlocking(
+        expr: String,
+        variables: List<SymbolNode> = elfVariables,
+        sourceIndex: SymtabSourceTypeResolver.SourceTypeIndex? = cachedSourceTypeIndex,
+    ): WatchItem {
+        val parsed = WatchExpressionParser.parse(expr.replace("->", "."))
+            ?: throw WatchSymbolMissing("无法解析表达式 '$expr'")
         val client = clientRef.get()
         return when (parsed.kind) {
             WatchExpressionParser.Kind.MEMBER_CHAIN -> {
-                val foundInElf = findNodeInElf(expr)
+                val foundInElf = findNodeInElf(expr, variables)
                 val node = if (foundInElf != null) {
                     foundInElf
                 } else {
@@ -2379,15 +2571,16 @@ class AgentService(private val project: Project) : Disposable {
                     val resp = client?.requestSync("elf_resolve", JsonObject().apply { addProperty("expr", normalized) }, 15_000)
                         ?: throw IllegalStateException("agent 未启动")
                     if (resp.get("ok")?.asBoolean != true) throw IllegalStateException(resp.get("error")?.asString ?: "解析失败")
-                    resp.get("result")?.takeIf { !it.isJsonNull }?.let { gson.fromJson(it, SymbolNode::class.java) }
-                        ?: throw IllegalArgumentException("未找到符号 '$expr'（ELF 是否已加载？）")
+                    val rawNode = resp.get("result")?.takeIf { !it.isJsonNull }?.let { gson.fromJson(it, SymbolNode::class.java) }
+                        ?: throw WatchSymbolMissing("未找到符号 '$expr'（ELF 是否已加载？）")
+                    sourceIndex?.let { SymtabSourceTypeResolver.enrichNode(rawNode, it) } ?: rawNode
                 }
                 var effectiveAddress = node.address
                 if (node.address < 0x1000L) {
                     val tokens = WatchExpressionParser.splitMemberPath(expr)
                     if (tokens.isNotEmpty()) {
                         val rootName = tokens[0]
-                        val rootNode = elfVariables.firstOrNull { it.name == rootName }
+                        val rootNode = variables.firstOrNull { it.name == rootName }
                         if (rootNode != null && rootNode.isPointer) {
                             val ptrAddr = resolvePointerAddress(rootNode)
                             if (ptrAddr != null && ptrAddr >= 0x1000L) {
@@ -2425,6 +2618,14 @@ class AgentService(private val project: Project) : Disposable {
                                 size = o.get("size")?.asInt ?: size
                                 encoding = o.get("encoding")?.asString ?: encoding
                             }
+                        }
+                    }
+                    if (typeName.endsWith(" (sym)") || typeName.startsWith("sym (")) {
+                        val enriched = variables.firstOrNull { it.address == parsed.address }
+                        if (enriched != null && !SymtabSourceTypeResolver.isSymtabFallback(enriched)) {
+                            typeName = enriched.typeName.ifEmpty { typeName }
+                            if (enriched.size > 0) size = enriched.size
+                            encoding = enriched.encoding
                         }
                     }
                 }
@@ -2741,7 +2942,7 @@ class AgentService(private val project: Project) : Disposable {
         return future
     }
 
-    fun writeMem(addr: Long, data: ByteArray): CompletableFuture<Void> {
+    fun writeMem(addr: Long, data: ByteArray, watchItem: WatchItem? = null): CompletableFuture<Void> {
         if (addr < 0x1000L) {
             return CompletableFuture.failedFuture(IllegalArgumentException("拒绝写入非法低地址: 0x%08X".format(Locale.ROOT, addr)))
         }
@@ -2758,7 +2959,13 @@ class AgentService(private val project: Project) : Disposable {
                 val arr = JsonArray()
                 data.forEach { arr.add(it.toInt() and 0xFF) }
                 p.add("data", arr)
-                val resp = client.requestSync("write_mem", p, 5000)
+                val response = if (watchItem == null) {
+                    client.request("write_mem", p, 5000)
+                } else synchronized(elfLoadLock) {
+                    check(hasCurrentWatchItem(watchItem)) { "固件或监视项已切换，请重新选择变量" }
+                    client.request("write_mem", p, 5000)
+                }
+                val resp = response.get(6, java.util.concurrent.TimeUnit.SECONDS)
                 val ok = resp.get("ok")?.asBoolean ?: false
                 if (!ok) {
                     val err = resp.get("error")?.asString ?: "write_mem 失败"
@@ -2790,6 +2997,7 @@ class AgentService(private val project: Project) : Disposable {
 
     private fun doPushWatchTargets() {
         val client = clientRef.get() ?: return
+        val epoch = watchBindingEpoch
         val arr = JsonArray()
         // 1. 顶层监视项（防御非法低地址）
         watchItems.forEach { item ->
@@ -2816,9 +3024,12 @@ class AgentService(private val project: Project) : Disposable {
             }
         }
         ApplicationManager.getApplication().executeOnPooledThread {
-            runCatching {
-                client.requestSync("set_watch_targets", JsonObject().apply { add("targets", arr) }, 5000)
-            }.onFailure { log.warn("set_watch_targets 失败", it) }
+            synchronized(elfLoadLock) {
+                if (epoch != watchBindingEpoch || clientRef.get() !== client) return@executeOnPooledThread
+                val targets = if (watchBindingsSuspended) JsonArray() else arr
+                client.request("set_watch_targets", JsonObject().apply { add("targets", targets) }, 5000)
+                    .whenComplete { _, error -> if (error != null) log.warn("set_watch_targets 失败", error) }
+            }
         }
         val isDebuggerPaused = org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
         if (isDebuggerPaused && settings.pausePollingOnBreakpoint) {
@@ -2838,15 +3049,16 @@ class AgentService(private val project: Project) : Disposable {
 
     private fun doPushScopeTargets() {
         val client = clientRef.get() ?: return
+        val epoch = watchBindingEpoch
         reResolveScopeVariables()
         val isDebuggerPaused = org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
-        if (isDebuggerPaused && settings.pausePollingOnBreakpoint) {
+        if (!watchBindingsSuspended && isDebuggerPaused && settings.pausePollingOnBreakpoint) {
             // 目标正处于断点暂停态：挂起示波器高频轮询（避免打扰 GDB 单步与上下文恢复）
             return
         }
         val arr = JsonArray()
         scopeVariables.forEach { v ->
-            if (v.resolved && v.address >= 0x1000L) {
+            if (!watchBindingsSuspended && v.resolved && v.address >= 0x1000L) {
                 val o = JsonObject()
                 o.addProperty("addr", v.address)
                 o.addProperty("size", v.size)
@@ -2854,9 +3066,16 @@ class AgentService(private val project: Project) : Disposable {
             }
         }
         // pushExecutor 串行发布，防止多个 pooled 请求把旧地址覆盖回新地址。
-        runCatching {
-            client.requestSync("set_scope_targets", JsonObject().apply { add("targets", arr) }, 5000)
-        }.onFailure { log.warn("set_scope_targets 失败", it) }
+        val response = synchronized(elfLoadLock) {
+            if (epoch != watchBindingEpoch || clientRef.get() !== client) {
+                pushScopeTargets()
+                return
+            }
+            val targets = if (watchBindingsSuspended) JsonArray() else arr
+            client.request("set_scope_targets", JsonObject().apply { add("targets", targets) }, 5000)
+        }
+        runCatching { response.get(6, java.util.concurrent.TimeUnit.SECONDS) }
+            .onFailure { log.warn("set_scope_targets 失败", it) }
         checkScopeBandwidth(arr)
     }
 
@@ -2864,16 +3083,21 @@ class AgentService(private val project: Project) : Disposable {
     private fun reResolveScopeVariables() = synchronized(scopeResolveLock) {
         if (!elfLoaded) return@synchronized
         val client = clientRef.get()
+        val epoch = watchBindingEpoch
         var changed = false
         for (old in scopeVariables.toList()) {
             val expression = old.expression ?: continue
-            val node = if (client == null || engineState !in listOf("running", "halted")) null else {
+            val staticNode = ScopeTargetResolver.resolve(expression, elfVariables) { null }
+            val node = if (staticNode != null) staticNode else if (client == null ||
+                engineState !in listOf("running", "halted")
+            ) null else {
                 val response = runCatching {
                     client.requestSync("elf_resolve_runtime", JsonObject().apply { addProperty("expr", expression) }, 5000)
                 }.getOrNull()
                 response?.takeIf { it.get("ok")?.asBoolean == true }?.get("result")
                     ?.takeIf { it.isJsonObject }?.let { gson.fromJson(it, SymbolNode::class.java) }
             }
+            if (epoch != watchBindingEpoch || watchBindingsSuspended) return@synchronized
             synchronized(scopeVariables) channel@{
                 val idx = scopeVariables.indexOfFirst { it === old }
                 if (idx < 0) return@channel
@@ -2969,34 +3193,9 @@ class AgentService(private val project: Project) : Disposable {
         }
     }
 
-    /** ELF 加载后恢复持久化的监视与示波配置。 */
-    private fun restorePersisted() {
+    /** ELF 加载后恢复持久化的示波配置。 */
+    private fun restorePersistedScope() {
         val s = settings.state
-        for (w in s.watchItems) {
-            if (watchItems.none { it.expr == w.expr }) {
-                if (w.evalOnly) {
-                    // CLion 求值型监视：无地址，不走 ELF 解析，直接恢复
-                    val item = WatchItem(
-                        id = WatchValueFormatter.nextWatchId(),
-                        expr = w.expr,
-                        address = 0,
-                        size = 0,
-                        encoding = "eval",
-                        typeName = "CLion eval",
-                    ).apply {
-                        evalOnly = true
-                        autoRefresh = w.autoRefresh
-                    }
-                    watchItems.add(item)
-                    continue
-                }
-                runCatching { resolveWatchBlocking(w.expr) }.getOrNull()?.let { item ->
-                    item.autoRefresh = w.autoRefresh
-                    watchItems.add(item)
-                }
-            }
-        }
-        pushWatchTargets()
         for (c in s.scopeChannels) {
             val expression = ScopeTargetResolver.binding(c.name, c.address, c.expression, c.fixedAddress)
             if (scopeVariables.none { it.name == c.name && it.expression == expression }) {
@@ -3021,15 +3220,20 @@ class AgentService(private val project: Project) : Disposable {
 
     fun elfVariableCount(): Int = elfVariables.size
 
-    fun elfVariables(): List<SymbolNode> = elfVariables.toList()
+    fun elfVariables(): List<SymbolNode> = if (watchBindingsSuspended) emptyList() else elfVariables
 
 
 
     override fun dispose() {
-        disposed = true
+        synchronized(elfLoadLock) {
+            disposed = true
+            elfRequest++
+            elfLoadFuture?.complete(false)
+        }
         closeAgent()
         // 监督/推送调度器若不关闭，项目关闭后仍会周期性访问已 dispose 的 project
         supervisor.shutdownNow()
         pushExecutor.shutdownNow()
+        elfLoadExecutor.shutdownNow()
     }
 }

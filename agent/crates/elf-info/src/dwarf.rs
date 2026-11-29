@@ -98,12 +98,14 @@ pub(crate) fn index_dwarf<'a>(
         units.push(unit);
     }
 
-    // 2. Pass 1: 行号表、每 CU 本地文件映射、全局类型图纸预扫描、函数声明位置
+    // 2. Pass 1a: 先为全部 CU 建立行号表与本地文件映射。
+    // LTO（-flto）下早期 CU 的 subprogram 会通过 DW_AT_abstract_origin 向前引用
+    // 后续 CU 的文件表，若在同一轮遍历中索引 cu_local_files[dref.unit_idx] 会越界 panic。
     let mut cu_local_files: Vec<HashMap<u64, u32>> = Vec::with_capacity(units.len());
     let mut die_qualified_names: HashMap<DieRef, String> = HashMap::new();
     let mut global_type_defs: HashMap<String, DieRef> = HashMap::new();
 
-    for (unit_idx, unit) in units.iter().enumerate() {
+    for unit in &units {
         // 行号表及文件映射
         let mut local_files: HashMap<u64, u32> = HashMap::new();
         if let Some(program) = unit.line_program.clone() {
@@ -167,6 +169,10 @@ pub(crate) fn index_dwarf<'a>(
             }
         }
         cu_local_files.push(local_files);
+    }
+
+    // Pass 1b: 全局类型图纸预扫描与函数声明位置（全部 cu_local_files 已就绪）
+    for (unit_idx, unit) in units.iter().enumerate() {
 
         // DIE 预扫描（维护作用域栈，记录类型限定名及完整定义）
         let mut entries = unit.entries();
@@ -265,6 +271,7 @@ pub(crate) fn index_dwarf<'a>(
                     // .ok() 容错对齐同文件其余读取：单个畸形 DIE 不中止整个索引
                     let low_pc = match entry.attr_value(gimli::DW_AT_low_pc).ok().flatten() {
                         Some(AttributeValue::Addr(a)) => Some(a),
+                        Some(AttributeValue::DebugAddrIndex(idx)) => dwarf.address(unit, idx).ok(),
                         _ => None,
                     };
                     if let Some(low_pc) = low_pc {
@@ -274,7 +281,7 @@ pub(crate) fn index_dwarf<'a>(
                         };
                         let chain = resolve_specification_chain(&units, &unit_ranges, fn_ref);
                         for &dref in &chain {
-                            let u = &units[dref.unit_idx];
+                            let Some(u) = units.get(dref.unit_idx) else { continue };
                             if let Ok(e) = u.entry(dref.offset) {
                                 if let Ok(Some(attr)) = e.attr_value(gimli::DW_AT_decl_file) {
                                     let fi = match attr {
@@ -282,7 +289,9 @@ pub(crate) fn index_dwarf<'a>(
                                         _ => attr.udata_value(),
                                     };
                                     if let Some(fi) = fi {
-                                        if let Some(global_idx) = cu_local_files[dref.unit_idx].get(&fi) {
+                                        if let Some(global_idx) =
+                                            cu_local_files.get(dref.unit_idx).and_then(|m| m.get(&fi))
+                                        {
                                             if let Some(path) = files.get(*global_idx as usize) {
                                                 let line = e
                                                     .attr_value(gimli::DW_AT_decl_line)
@@ -315,7 +324,7 @@ pub(crate) fn index_dwarf<'a>(
         while let Some((delta, entry)) = entries.next_dfs()? {
             depth += delta;
             if entry.tag() == gimli::DW_TAG_variable {
-                let Some(addr) = static_address(entry, unit) else { continue };
+                let Some(addr) = static_address(dwarf, entry, unit) else { continue };
 
                 // 纯前向声明跳过
                 if matches!(
@@ -392,7 +401,9 @@ pub(crate) fn index_dwarf<'a>(
                                     _ => attr.udata_value(),
                                 };
                                 if let Some(fi) = fi {
-                                    if let Some(global_idx) = cu_local_files[dref.unit_idx].get(&fi) {
+                                    if let Some(global_idx) =
+                                        cu_local_files.get(dref.unit_idx).and_then(|m| m.get(&fi))
+                                    {
                                         node.decl_file = files.get(*global_idx as usize).cloned();
                                     }
                                 }
@@ -468,21 +479,53 @@ fn is_absolute(p: &str) -> bool {
     p.starts_with('/') || (p.len() >= 2 && p.as_bytes()[1] == b':')
 }
 
-/// 提取 DW_OP_addr 静态地址（其余 location 表达式跳过，对照原版）。
-fn static_address(entry: &Die<'_, '_>, unit: &Unit<R<'_>>) -> Option<u64> {
+/// 提取静态变量地址（支持 DW_OP_addr / DWARF5 DW_OP_addrx 以及可选尾部 DW_OP_plus_uconst）。
+fn static_address<'a>(
+    dwarf: &Dwarf<R<'a>>,
+    entry: &Die<'_, '_>,
+    unit: &Unit<R<'a>>,
+) -> Option<u64> {
     let attr = entry.attr_value(gimli::DW_AT_location).ok()??;
     let AttributeValue::Exprloc(expr) = attr else { return None };
+    let endian = expr.0.endian();
     let bytes = expr.0.slice();
-    if bytes.is_empty() || bytes[0] != gimli::DW_OP_addr.0 {
+    if bytes.is_empty() {
         return None;
     }
-    let addr_size = unit.header.address_size() as usize;
-    if bytes.len() < 1 + addr_size {
+    let (mut addr, rest) = if bytes[0] == gimli::DW_OP_addr.0 {
+        let addr_size = unit.header.address_size() as usize;
+        if bytes.len() < 1 + addr_size || addr_size > 8 {
+            return None;
+        }
+        let mut a: u64 = 0;
+        if endian == RunTimeEndian::Big {
+            for b in &bytes[1..1 + addr_size] {
+                a = (a << 8) | (*b as u64);
+            }
+        } else {
+            for (i, b) in bytes[1..1 + addr_size].iter().enumerate() {
+                a |= (*b as u64) << (8 * i);
+            }
+        }
+        (a, &bytes[1 + addr_size..])
+    } else if bytes[0] == gimli::DW_OP_addrx.0 {
+        let mut reader = gimli::EndianSlice::new(&bytes[1..], endian);
+        let idx = reader.read_uleb128().ok()?;
+        let a = dwarf
+            .address(unit, gimli::DebugAddrIndex(idx as usize))
+            .ok()?;
+        (a, reader.slice())
+    } else {
         return None;
-    }
-    let mut addr: u64 = 0;
-    for (i, b) in bytes[1..1 + addr_size].iter().enumerate() {
-        addr |= (*b as u64) << (8 * i);
+    };
+
+    if let Some(&op) = rest.first() {
+        if op == gimli::DW_OP_plus_uconst.0 {
+            let mut reader = gimli::EndianSlice::new(&rest[1..], endian);
+            if let Ok(off) = reader.read_uleb128() {
+                addr = addr.saturating_add(off);
+            }
+        }
     }
     Some(addr)
 }

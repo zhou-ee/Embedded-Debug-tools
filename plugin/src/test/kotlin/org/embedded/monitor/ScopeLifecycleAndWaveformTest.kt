@@ -415,7 +415,7 @@ class ScopeLifecycleAndWaveformTest {
         assertEquals(ValueFormat.F32, model.getValueAt(0, 2))
         assertEquals("0x20000000", model.getValueAt(0, 3))
         assertEquals("4 B", model.getValueAt(0, 4))
-        assertEquals("42.00", model.getValueAt(0, 5))
+        assertEquals("42.0000", model.getValueAt(0, 5))
 
         // 验证单元格可编辑性（仅第2列格式可编辑，第0列由鼠标单次点击直接处理）
         assertFalse("复选框列严禁通过默认表格编辑器编辑", model.isCellEditable(0, 0))

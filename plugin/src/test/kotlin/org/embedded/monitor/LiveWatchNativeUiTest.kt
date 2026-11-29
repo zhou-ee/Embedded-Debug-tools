@@ -8,6 +8,8 @@ import org.embedded.monitor.watch.WatchNodeData
 import org.embedded.monitor.watch.WatchValueFormatter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -15,6 +17,43 @@ import java.nio.ByteOrder
 import kotlin.math.roundToInt
 
 class LiveWatchNativeUiTest {
+
+    @Test
+    fun firmwareRebindReplacesAddressAndTypeAndDropsMissingWatch() {
+        val old = WatchItem("old", "speed", 0x20000004, 4, "unsigned", "uint32_t", autoRefresh = false)
+        old.lastBytes = byteArrayOf(1, 2, 3, 4)
+        val replacement = SymbolNode("speed", "double", 0x20004400, 8, "float")
+        val rebound = old.rebind(removeMissing = true) { expr ->
+            assertEquals("speed", expr)
+            WatchItem("new", expr, replacement.address, replacement.size, replacement.encoding, replacement.typeName, node = replacement)
+        }!!
+        assertNotEquals(old.id, rebound.id)
+        assertEquals(replacement.address, rebound.address)
+        assertEquals(8, rebound.size)
+        assertEquals("float", rebound.encoding)
+        assertFalse(rebound.autoRefresh)
+        assertNull(rebound.lastBytes)
+        assertNull(old.rebind(removeMissing = true) { null })
+
+        val waiting = old.rebind(removeMissing = false) { null }!!
+        assertEquals("speed", waiting.expr)
+        assertEquals(0L, waiting.address)
+        assertNull(waiting.node)
+    }
+
+    @Test
+    fun firmwareRebindDiscardsOldGdbEvaluationAndPointerAddress() {
+        val old = WatchItem("old", "(float*)opaque_handle", 0x20000100, 4, "pointer", "float *")
+        old.evalOnly = true
+        old.evalValue = "0x20000100"
+        old.evalXValue = Any()
+
+        val fresh = old.rebind(removeMissing = true) { error("Complex expressions are resolved by GDB") }!!
+        assertTrue(fresh.evalOnly)
+        assertEquals(0L, fresh.address)
+        assertNull(fresh.evalValue)
+        assertNull(fresh.evalXValue)
+    }
 
     @Test
     fun testNativeUint8AndInt8Formatting() {
@@ -132,6 +171,17 @@ class LiveWatchNativeUiTest {
         )
         val dummyBytes = ByteArray(8)
         assertEquals("Composite node must return empty value text in native watch style", "", WatchValueFormatter.formatNativeValue(structNode, dummyBytes))
+
+        val symOnlyLeafComposite = SymbolNode(
+            name = "g_vec",
+            typeName = "sym (12B)",
+            address = 0x2000000CL,
+            size = 12,
+            encoding = "composite",
+            members = emptyList(),
+        )
+        val raw = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+        assertEquals("0x0102030405060708…", WatchValueFormatter.formatNativeValue(symOnlyLeafComposite, raw))
     }
 
     @Test

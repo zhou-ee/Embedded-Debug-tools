@@ -43,6 +43,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import javax.swing.JButton
 import javax.swing.JComboBox
 import javax.swing.JComponent
@@ -441,7 +442,8 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
         colored.append(treeNode.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
         colored.append(" = ", SimpleTextAttributes.REGULAR_ATTRIBUTES)
 
-        val typeDisplay = treeNode.typeName
+        val fmtOverride = service?.watchFormatOverride(data.fullPath)
+        val typeDisplay = WatchValueFormatter.overrideDisplayType(treeNode.typeName, fmtOverride)
         colored.append("{$typeDisplay}", SimpleTextAttributes.GRAY_ATTRIBUTES)
 
         // 指针节点显示当前指向:g_chassis_ptr._ctx.* 与 g_chassis_ctx_ptr.* 这类同名成员子树一眼可辨
@@ -451,10 +453,10 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
 
         if (treeNode.isNullPtr) {
             colored.append(" <nullptr>", SimpleTextAttributes.GRAY_ATTRIBUTES)
-        } else if (!treeNode.isComposite || treeNode.isPointer) {
+        } else if (!treeNode.isComposite || treeNode.isPointer || treeNode.childCount == 0) {
             val bytes = treeNode.cachedBytes
             val valText = if (bytes != null && bytes.isNotEmpty()) {
-                WatchValueFormatter.formatNativeValue(node, bytes)
+                WatchValueFormatter.formatNativeValue(node, bytes, fmtOverride)
             } else {
                 when (service?.engineState) {
                     "running", "halted" -> "…"
@@ -579,6 +581,7 @@ class LiveWatchPanel(private val project: Project) :
     private var cachedItemIds: List<String> = emptyList()
     private var cachedItemElfRevision: Long = 0
     private var cachedEvalRevision: Long = -1
+    private var cachedWatchBindingEpoch: Long = -1
 
     private val watchDataListener: () -> Unit = {
         ApplicationManager.getApplication().invokeLater {
@@ -586,7 +589,8 @@ class LiveWatchPanel(private val project: Project) :
             // tick 自然刷新）——这是最高频的 EDT 刷新路径，与 Scope/Register
             // 面板的 isShowing 守卫保持一致
             if (!Disposer.isDisposed(this) && isShowing()) {
-                updateNodeBytes(rootNode)
+                if (hasItemsStructureChanged(service.visibleWatchItems())) rebuildTree()
+                else updateNodeBytes(rootNode)
                 // 求值型顶层节点首次拿到结果后 isLeaf 语义变化（叶子→可展开），
                 // 必须通知模型重查结构，展开手柄才会出现
                 for (i in 0 until rootNode.childCount) {
@@ -982,7 +986,7 @@ class LiveWatchPanel(private val project: Project) :
         val state = service.engineState
         updateStatusLabel(state)
 
-        val currentItems = service.watchItems.toList()
+        val currentItems = service.visibleWatchItems()
         if (hasItemsStructureChanged(currentItems)) {
             rebuildTree()
         } else {
@@ -996,7 +1000,10 @@ class LiveWatchPanel(private val project: Project) :
 
     private fun updateStatusLabel(state: String) {
         updateDwtControls()
-        val elfName = service.elfPath?.let { File(it).name } ?: "ELF 未加载"
+        val elfName = when {
+            service.isElfBindingPending -> "正在同步固件符号…"
+            else -> service.elfPath?.let { File(it).name } ?: "ELF 未加载"
+        }
         val elfInfo = if (service.elfLoaded) "$elfName (${service.elfVariableCount()} 变量)" else elfName
         val actualRateText = if (service.actualWatchRateHz > 0.0 && state == "running") {
             " (实测 ${"%.1f".format(Locale.ROOT, service.actualWatchRateHz)}Hz)"
@@ -1032,7 +1039,8 @@ class LiveWatchPanel(private val project: Project) :
      * 重建树结构并保持此前已展开节点的展开状态。
      */
     fun rebuildTree() {
-        val currentItems = service.watchItems.toList()
+        cachedWatchBindingEpoch = service.watchBindingEpoch
+        val currentItems = service.visibleWatchItems()
         cachedItemIds = currentItems.map { it.id }
         cachedItemElfRevision = service.elfVariableCount().toLong()
         cachedEvalRevision = service.watchStructureRevision
@@ -1138,6 +1146,8 @@ class LiveWatchPanel(private val project: Project) :
     }
 
     private fun updateNodeBytes(parent: TreeNode) {
+        val epoch = cachedWatchBindingEpoch
+        if (epoch != service.watchBindingEpoch) return
         val dynamicTargets = mutableListOf<AgentService.DynamicWatchTarget>()
         for (i in 0 until parent.childCount) {
             val child = parent.getChildAt(i) as? LiveWatchTreeNode ?: continue
@@ -1150,18 +1160,17 @@ class LiveWatchPanel(private val project: Project) :
                 parentPtrAddress = null,
                 dynamicTargets = dynamicTargets,
                 isExpanded = { tree.isExpanded(TreePath(it.path)) },
-                watchValueProvider = service::watchValue,
+                watchValueProvider = { id -> service.watchValue("$epoch:$id") },
                 onNodeChanged = { treeModel.nodeChanged(it) },
             )
         }
-        service.updateDynamicWatchTargets(dynamicTargets)
+        service.updateDynamicWatchTargets(dynamicTargets.map { it.copy(id = "$epoch:${it.id}") }, epoch)
     }
 
     private fun startMonitoring() {
-        if (service.elfPath == null) {
-            ApplicationManager.getApplication().executeOnPooledThread { service.autoDetectElf() }
-        }
-        service.connectEngine().whenComplete { _, err ->
+        val prepare = if (service.elfPath == null) service.autoDetectElf().handle { _, _ -> Unit }
+            else CompletableFuture.completedFuture(Unit)
+        prepare.thenCompose { service.connectEngine() }.whenComplete { _, err ->
             if (err != null && !service.isHaltedByDebug && service.engineState != "halted") {
                 val msg = AgentService.extractError(err) ?: err.cause?.message ?: err.message ?: "未知错误"
                 service.notify("启动监视失败: $msg")
@@ -1183,10 +1192,10 @@ class LiveWatchPanel(private val project: Project) :
 
     fun addExpression(expr: String) {
         val trimmed = expr.trim()
-        val existingIndex = service.watchItems.indexOfFirst { it.expr.equals(trimmed, ignoreCase = true) }
-        if (existingIndex >= 0) {
+        val existing = service.visibleWatchItems().firstOrNull { it.expr == trimmed }
+        if (existing != null) {
             service.notify("变量「$trimmed」已在实时变量监视列表中", com.intellij.notification.NotificationType.INFORMATION)
-            selectTopNode(service.watchItems[existingIndex].id)
+            selectTopNode(existing.id)
             return
         }
         service.addWatch(trimmed).whenComplete { item, err ->
@@ -1295,15 +1304,16 @@ class LiveWatchPanel(private val project: Project) :
     }
 
     private fun promptEditValue(treeNode: LiveWatchTreeNode) {
-        if (treeNode.isComposite) return
+        if (treeNode.isComposite || !service.hasCurrentWatchItem(treeNode.data.entry)) return
         if (service.engineState != "running" && service.engineState != "halted") {
             Messages.showInfoMessage(project, "监视未连接，请先启动监视后再写内存。", "修改值")
             return
         }
-        val currentBytes = treeNode.cachedBytes
-        val currentVal = if (currentBytes != null) WatchValueFormatter.formatNativeValue(treeNode.data.node, currentBytes) else ""
-
         val fullPath = treeNode.data.fullPath
+        val fmtOverride = service.watchFormatOverride(fullPath)
+        val currentBytes = treeNode.cachedBytes
+        val currentVal = if (currentBytes != null) WatchValueFormatter.formatNativeValue(treeNode.data.node, currentBytes, fmtOverride) else ""
+
         val input = Messages.showInputDialog(
             project,
             "请输入新值（支持十进制或 0x 前缀十六进制）：",
@@ -1313,9 +1323,11 @@ class LiveWatchPanel(private val project: Project) :
             null,
         )?.trim() ?: return
 
-        val encoded = WatchValueFormatter.encodeValue(input, treeNode.encoding, treeNode.size)
+        val effectiveEncoding = WatchValueFormatter.effectiveEncoding(treeNode.data.node, fmtOverride)
+        val encoded = WatchValueFormatter.encodeValue(input, effectiveEncoding, treeNode.size)
         if (encoded == null) {
-            Messages.showErrorDialog(project, "无法解析输入值「$input」为 ${treeNode.typeName} 类型", "写入失败")
+            val dispType = WatchValueFormatter.overrideDisplayType(treeNode.typeName, fmtOverride)
+            Messages.showErrorDialog(project, "无法解析输入值「$input」为 $dispType 类型", "写入失败")
             return
         }
         val targetAddr = if (treeNode.physicalAddress >= 0x1000L) treeNode.physicalAddress else treeNode.address
@@ -1323,7 +1335,7 @@ class LiveWatchPanel(private val project: Project) :
             Messages.showErrorDialog(project, "无效的内存地址 (0x%08X)，无法写入".format(Locale.ROOT, targetAddr), "写入失败")
             return
         }
-        service.writeMem(targetAddr, encoded).whenComplete { _, err ->
+        service.writeMem(targetAddr, encoded, treeNode.data.entry).whenComplete { _, err ->
             ApplicationManager.getApplication().invokeLater {
                 if (err != null) {
                     service.notify("写内存失败: ${err.message ?: "未知错误"}")
@@ -1335,6 +1347,7 @@ class LiveWatchPanel(private val project: Project) :
     }
 
     private fun promptViewPointerAsArray(treeNode: LiveWatchTreeNode) {
+        if (!service.hasCurrentWatchItem(treeNode.data.entry)) return
         if (!treeNode.isPointer) {
             Messages.showInfoMessage(project, "该变量不是指针类型。", "以数组查看指针")
             return
@@ -1351,6 +1364,7 @@ class LiveWatchPanel(private val project: Project) :
             "16",
             null,
         )?.trim() ?: return
+        if (!service.hasCurrentWatchItem(treeNode.data.entry)) return
         val count = countStr.toIntOrNull()
         if (count == null || count <= 0 || count > 10000) {
             Messages.showErrorDialog(project, "元素个数必须在 1..10000 之间", "以数组查看指针")
@@ -1411,7 +1425,7 @@ class LiveWatchPanel(private val project: Project) :
                     node = arrayNode,
                 )
                 ApplicationManager.getApplication().invokeLater {
-                    service.addWatchItemDirectly(newItem)
+                    if (!service.addWatchItemDirectly(newItem, treeNode.data.entry)) return@invokeLater
                     rebuildTree()
                     service.notify("已添加指针数组视图 $label @ 0x%08X".format(Locale.ROOT, targetAddr), com.intellij.notification.NotificationType.INFORMATION)
                 }
@@ -1458,6 +1472,7 @@ class LiveWatchPanel(private val project: Project) :
                     toolTipText = "指针尚未有效解引用或地址无效（0x%08X），无法添加到示波器".format(Locale.ROOT, physicalAddr)
                 }
                 addActionListener {
+                    if (!service.hasCurrentWatchItem(treeNode.data.entry)) return@addActionListener
                     if (physicalAddr < 0x1000L) {
                         service.notify(
                             "无法添加到示波器：变量「${treeNode.data.fullPath}」地址无效或指针尚未有效解引用（当前地址 0x%08X），请等待目标机连接并展开后重试".format(Locale.ROOT, physicalAddr),
@@ -1466,7 +1481,8 @@ class LiveWatchPanel(private val project: Project) :
                         return@addActionListener
                     }
                     val label = treeNode.data.fullPath
-                    val added = service.addScopeVariable(label, physicalAddr, treeNode.size, treeNode.encoding)
+                    val effectiveEnc = WatchValueFormatter.effectiveEncoding(treeNode.data.node, service.watchFormatOverride(label))
+                    val added = service.addScopeVariable(label, physicalAddr, treeNode.size, effectiveEnc)
                     if (added == null) {
                         service.notify("该地址已在示波通道列表中", com.intellij.notification.NotificationType.INFORMATION)
                     } else {
@@ -1504,6 +1520,7 @@ class LiveWatchPanel(private val project: Project) :
                         toolTipText = "DWT 比较器最多 8 个（以芯片 DWT 比较器数量为准），请先清除部分观察点"
                     }
                     addActionListener {
+                        if (!service.hasCurrentWatchItem(treeNode.data.entry)) return@addActionListener
                         if (service.armDwtWatchpoint(physicalAddr, treeNode.data.fullPath)) {
                             service.notify(
                                 "已武装 DWT 数据观察点「${treeNode.data.fullPath}」@ 0x%08X（读写访问即停机）".format(Locale.ROOT, physicalAddr),
@@ -1524,6 +1541,33 @@ class LiveWatchPanel(private val project: Project) :
                 icon = AllIcons.Actions.Edit
                 addActionListener { promptEditValue(treeNode) }
             })
+        }
+
+        // 2.5 显示格式切换（解决无 DWARF 的 .symtab 符号默认 uint32_t 或按十六进制/浮点查看）
+        if (!treeNode.isComposite && !treeNode.isPointer && treeNode.size in listOf(1, 2, 4, 8)) {
+            val fullPath = treeNode.data.fullPath
+            val currentOverride = service.watchFormatOverride(fullPath)
+            val formatMenu = javax.swing.JMenu("显示格式").apply {
+                icon = AllIcons.General.Modified
+            }
+            val autoMark = if (currentOverride == null) "✓ " else "   "
+            formatMenu.add(JMenuItem("${autoMark}自动 (${treeNode.typeName})").apply {
+                addActionListener {
+                    service.setWatchFormatOverride(fullPath, null)
+                    tree.repaint()
+                }
+            })
+            formatMenu.addSeparator()
+            for ((fmtKey, fmtLabel) in WatchValueFormatter.supportedFormatOverrides(treeNode.size)) {
+                val mark = if (currentOverride.equals(fmtKey, ignoreCase = true)) "✓ " else "   "
+                formatMenu.add(JMenuItem("$mark$fmtLabel").apply {
+                    addActionListener {
+                        service.setWatchFormatOverride(fullPath, fmtKey)
+                        tree.repaint()
+                    }
+                })
+            }
+            menu.add(formatMenu)
         }
 
         // 3. 以数组查看指针
@@ -1553,7 +1597,8 @@ class LiveWatchPanel(private val project: Project) :
             icon = AllIcons.Actions.Copy
             addActionListener {
                 val bytes = treeNode.cachedBytes
-                val valStr = if (bytes != null) WatchValueFormatter.formatNativeValue(treeNode.data.node, bytes) else ""
+                val fmtOverride = service.watchFormatOverride(treeNode.data.fullPath)
+                val valStr = if (bytes != null) WatchValueFormatter.formatNativeValue(treeNode.data.node, bytes, fmtOverride) else ""
                 Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(valStr), null)
             }
         })

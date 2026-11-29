@@ -1831,3 +1831,124 @@ fn rtt_log_confirmed_restart_delivers_scope_frames_then_rebuilds() {
         .try_iter()
         .any(|v| matches!(v, Event::Log { message } if message.contains("日志通道会话证据"))));
 }
+
+#[test]
+fn rtt_control_block_above_32kb_located_via_hint_and_extended_scan() {
+    let cb_dtcm = 0x2000_e11c_u64;
+    let state_dtcm = Arc::new(Mutex::new(RecordedState::default()));
+    {
+        let mut s = state_dtcm.lock().unwrap();
+        put_bytes(&mut s, cb_dtcm, b"SEGGER RTT\0\0\0\0\0\0");
+        s.words.insert(cb_dtcm + 16, 2); // MaxNumUpBuffers
+        s.words.insert(cb_dtcm + 20, 1); // MaxNumDownBuffers
+        // up[1] "EDT_SCOPE"
+        put_bytes(&mut s, 0x2000_f000, b"EDT_SCOPE\0");
+        s.words.insert(cb_dtcm + 48, 0x2000_f000);
+        s.words.insert(cb_dtcm + 52, 0x2001_0000);
+        s.words.insert(cb_dtcm + 56, 2048);
+    }
+    let mut b_dtcm = RecordingBackend {
+        shared: false,
+        state: state_dtcm.clone(),
+    };
+    // With ELF hint: single 16-byte probe directly hits 0x2000_e11c without scanning 32KB+.
+    assert_eq!(
+        edt_source::find_control_block_with_hint(&mut b_dtcm, Some(cb_dtcm as u32)),
+        Some(cb_dtcm)
+    );
+    assert_eq!(state_dtcm.lock().unwrap().reads, vec![(cb_dtcm, 16)]);
+
+    // Without ELF hint: fallback scan reaches >32KB DTCMRAM up to 128KB.
+    state_dtcm.lock().unwrap().reads.clear();
+    assert_eq!(
+        edt_source::find_control_block_with_hint(&mut b_dtcm, None),
+        Some(cb_dtcm)
+    );
+
+    // RAM_D1 (0x2400_1000) works identically when ELF hint provides _SEGGER_RTT.
+    let cb_d1 = 0x2400_1000_u64;
+    let state_d1 = Arc::new(Mutex::new(RecordedState::default()));
+    put_bytes(&mut state_d1.lock().unwrap(), cb_d1, b"SEGGER RTT\0\0\0\0\0\0");
+    let mut b_d1 = RecordingBackend {
+        shared: false,
+        state: state_d1.clone(),
+    };
+    assert_eq!(
+        edt_source::find_control_block_with_hint(&mut b_d1, Some(cb_d1 as u32)),
+        Some(cb_d1)
+    );
+
+    // Engine::SetEdtRttCbAddr attaches directly to 0x2000_e11c and clears backoff streak.
+    let (mut e, _, events) = engine(true);
+    e.backend = Some(Box::new(RecordingBackend {
+        shared: false,
+        state: state_dtcm.clone(),
+    }));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: 0x2000_a8e8,
+        size: 4,
+    }]));
+    e.rtt_scan_fail_streak = 5;
+    e.handle_command(Command::SetEdtRttCbAddr(Some(cb_dtcm as u32)));
+    assert_eq!(e.rtt_scan_fail_streak, 0);
+    e.sample_scope();
+    let attached = e.rtt_poller.as_ref().expect("should attach via ELF hint");
+    assert_eq!(attached.cb_addr, cb_dtcm);
+    assert_eq!(attached.scope.name, "EDT_SCOPE");
+    assert!(events
+        .try_iter()
+        .any(|v| matches!(v, Event::Log { message } if message.contains("0x2000e11c"))));
+}
+
+#[test]
+fn rtt_rebinds_when_new_firmware_hint_becomes_valid() {
+    let (mut e, _, _) = engine(true);
+    let old = 0x2000_0000_u64;
+    let new = 0x2400_1000_u64;
+    let state = Arc::new(Mutex::new(RecordedState::default()));
+    let write_cb = |cb: u64| {
+        let mut s = state.lock().unwrap();
+        put_bytes(&mut s, cb, b"SEGGER RTT\0\0\0\0\0\0");
+        s.words.insert(cb + 16, 2);
+        s.words.insert(cb + 20, 1);
+        put_bytes(&mut s, cb + 0x100, b"EDT_SCOPE\0");
+        s.words.insert(cb + 48, (cb + 0x100) as u32);
+        s.words.insert(cb + 52, (cb + 0x200) as u32);
+        s.words.insert(cb + 56, 256);
+    };
+    write_cb(old);
+    e.backend = Some(Box::new(RecordingBackend {
+        shared: false,
+        state: state.clone(),
+    }));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: 0x2000_5000,
+        size: 4,
+    }]));
+    e.handle_command(Command::SetEdtRttCbAddr(Some(old as u32)));
+    e.sample_scope();
+    assert_eq!(e.rtt_poller.as_ref().unwrap().cb_addr, old);
+    let previous_generation = e.rtt_request_generation;
+
+    e.handle_command(Command::SetEdtRttCbAddr(Some(new as u32)));
+    e.sample_scope();
+    assert_eq!(e.rtt_poller.as_ref().unwrap().cb_addr, old);
+
+    // The new target initializes RTT after the host receives the ELF.
+    write_cb(new);
+    e.rtt_hint_retry_at = Instant::now();
+    e.sample_scope();
+    assert_eq!(e.rtt_poller.as_ref().unwrap().cb_addr, new);
+    assert_ne!(e.rtt_request_generation, previous_generation);
+    assert!(e.rtt_config.is_none());
+}

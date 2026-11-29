@@ -140,6 +140,10 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
     override fun apply() {
         val selectedWatchFreq = watchFreqCombo.selectedItem?.toString()?.substringBefore(" ")?.toIntOrNull() ?: 5
         val snappedWatchFreq = EmbeddedMonitorSettings.snapWatchFreq(selectedWatchFreq)
+        val oldElfOverride = settings.elfOverride
+        val oldElfAuto = settings.elfAuto
+        val newElfOverride = elfOverrideField.text.trim()
+        val newElfAuto = elfAutoCheck.isSelected
         settings.update { s ->
             s.agentPath = agentPathField.text.trim()
             s.backend = backendCombo.selectedItem as String
@@ -155,12 +159,20 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             s.speedHz = speedSpinner.value as Int
             s.scopeFreqHz = freqSpinner.value as Double
             s.watchRefreshFreq = snappedWatchFreq
-            s.elfOverride = elfOverrideField.text.trim()
-            s.elfAuto = elfAutoCheck.isSelected
+            s.elfOverride = newElfOverride
+            s.elfAuto = newElfAuto
         }
         val svc = runCatching { org.embedded.monitor.agent.AgentService.getInstance(project) }.getOrNull()
         svc?.setWatchFreq(snappedWatchFreq.toDouble())
         svc?.setScopeFreq(freqSpinner.value as Double)
+        if (svc != null && (newElfOverride != oldElfOverride || newElfAuto != oldElfAuto)) {
+            if (newElfOverride.isNotBlank()) {
+                val f = java.io.File(newElfOverride)
+                if (f.isFile) svc.loadElf(f, "手动指定")
+            } else if (newElfAuto) {
+                svc.autoDetectElf()
+            }
+        }
     }
 
     override fun reset() {
