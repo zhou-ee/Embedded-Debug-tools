@@ -19,6 +19,26 @@ enum class ValueFormat {
 
     fun decode(bytes: ByteArray): Float = SampleDecoder.decode(this, bytes)
 
+    val isInteger: Boolean get() = this != F32 && this != F64
+
+    /** Raw unsigned bits, independent of whether the waveform displays a signed integer. */
+    internal fun counterBits(bytes: ByteArray): Long {
+        var bits = 0L
+        for (index in 0 until minOf(bytes.size, byteSize)) {
+            bits = bits or ((bytes[index].toLong() and 0xff) shl (index * 8))
+        }
+        return bits
+    }
+
+    internal fun integerAsFloat(bits: Long): Float = when (this) {
+        I8 -> bits.toByte().toFloat()
+        I16 -> bits.toShort().toFloat()
+        I32 -> bits.toInt().toFloat()
+        I64 -> bits.toFloat()
+        U8, U16, U32, U64 -> bits.toULong().toFloat()
+        F32, F64 -> error("Expected an integer format")
+    }
+
     companion object {
         /** 按字节宽推断默认格式；未知宽度回退 I32。
          *  4 字节默认 I32 而非 F32：缺省路径多见于整型全局，按 F32 位重解释会把
@@ -80,23 +100,13 @@ enum class ValueFormat {
 
 internal object SampleDecoder {
     fun decode(format: ValueFormat, bytes: ByteArray): Float {
+        if (format.isInteger) return format.integerAsFloat(format.counterBits(bytes))
         val safeBytes = if (bytes.size < format.byteSize) {
             val padded = ByteArray(format.byteSize)
             System.arraycopy(bytes, 0, padded, 0, bytes.size)
             padded
         } else bytes
         val buf = ByteBuffer.wrap(safeBytes).order(ByteOrder.LITTLE_ENDIAN)
-        return when (format) {
-            ValueFormat.I8 -> buf.get().toFloat()
-            ValueFormat.U8 -> (buf.get().toInt() and 0xFF).toFloat()
-            ValueFormat.I16 -> buf.getShort().toFloat()
-            ValueFormat.U16 -> (buf.getShort().toInt() and 0xFFFF).toFloat()
-            ValueFormat.I32 -> buf.getInt().toFloat()
-            ValueFormat.U32 -> (buf.getInt().toLong() and 0xFFFFFFFFL).toFloat()
-            ValueFormat.I64 -> buf.getLong().toFloat()
-            ValueFormat.U64 -> buf.getLong().toULong().toFloat()
-            ValueFormat.F32 -> buf.getFloat()
-            ValueFormat.F64 -> buf.getDouble().toFloat()
-        }
+        return if (format == ValueFormat.F32) buf.getFloat() else buf.getDouble().toFloat()
     }
 }

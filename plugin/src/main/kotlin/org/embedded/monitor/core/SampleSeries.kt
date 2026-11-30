@@ -33,6 +33,11 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
     /** 尾块运行极值（append 时增量维护） */
     @Volatile private var tailMinNanos = Long.MAX_VALUE
     @Volatile private var tailMaxNanos = Long.MIN_VALUE
+    private var previousCounterBits = 0L
+    private var previousCounterTime = 0L
+    private var counterStarted = false
+    private var elapsedTicks = 0L
+    private var counterGapNanos = 0L
 
     /** 采样追加入口：缺样解码 + 空档判定 + 容量淘汰。需在 bufLock 内调用。
      *  返回值 = 真实缺样周期数（长跳档按节拍折算 + 引擎显式 NaN 标记）；
@@ -42,8 +47,9 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
         timestampNanos: Long, bytes: ByteArray?, variable: ScopeVariable,
         periodNanos: Long, capacity: Int, breakBefore: Boolean = false,
     ): Int {
-        val missing = bytes == null || bytes.size != variable.size
-        val value = if (missing) Float.NaN else variable.format.decode(bytes)
+        val raw = bytes?.takeIf { it.size == variable.size }
+        val missing = raw == null
+        val format = variable.format
         val previous = lastSample()
         val gap = previous != null &&
             (breakBefore || ScopeSamples.isLongGap(previous.timestampNanos, timestampNanos, periodNanos))
@@ -58,9 +64,34 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
         } else {
             if (missing) 1 else 0
         }
-        append(ScopeSample(timestampNanos, value, gap), capacity)
+        val sample = when {
+            raw == null -> ScopeSample(timestampNanos, Float.NaN, gap)
+            !format.isInteger -> ScopeSample(timestampNanos, format.decode(raw), gap)
+            else -> {
+                val bits = format.counterBits(raw)
+                if (counterStarted) {
+                    val mask = if (format.byteSize == 8) -1L else (1L shl (format.byteSize * 8)) - 1
+                    val delta = (bits - previousCounterBits) and mask
+                    // A natural wrap has a small forward modular delta. A known rebind
+                    // or a backward jump starts a new segment, bridged by elapsed host time.
+                    if (breakBefore || delta < 0 || delta > mask.ushr(1)) {
+                        counterGapNanos = addCounterPosition(counterGapNanos, (timestampNanos - previousCounterTime).coerceAtLeast(0))
+                    } else {
+                        elapsedTicks = addCounterPosition(elapsedTicks, delta)
+                    }
+                }
+                counterStarted = true
+                previousCounterBits = bits
+                previousCounterTime = timestampNanos
+                ScopeSample(timestampNanos, format.integerAsFloat(bits), gap, elapsedTicks, counterGapNanos)
+            }
+        }
+        append(sample, capacity)
         return missed
     }
+
+    private fun addCounterPosition(current: Long, delta: Long): Long =
+        current + delta.coerceAtMost(Long.MAX_VALUE - current)
 
     /** 追加一个样本（需在 bufLock 内调用）；返回因容量淘汰的样本数。 */
     fun append(sample: ScopeSample, capacity: Int): Int {

@@ -1,7 +1,7 @@
 package org.embedded.monitor.core
 
 import java.io.Writer
-import java.util.Locale
+import java.math.BigDecimal
 import java.util.PriorityQueue
 
 /** 按实际时间戳合并通道，缺失格留空，原始值不经过显示滤波。 */
@@ -30,7 +30,7 @@ object ScopeCsv {
                 cursor.index++
                 if (cursor.index < cursor.series.size) cursors.add(cursor)
             }
-            writer.write(String.format(Locale.ROOT, "%.9f", timestamp / 1e9))
+            writer.write(BigDecimal.valueOf(timestamp, 9).toPlainString())
             writer.write("," + cells.joinToString(",") + "\n")
             rows++
         }

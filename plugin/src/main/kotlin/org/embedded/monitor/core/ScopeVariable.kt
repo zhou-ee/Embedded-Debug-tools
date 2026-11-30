@@ -40,4 +40,11 @@ object ScopePalette {
 }
 
 /** 单个采样点：纳秒时间戳 + 解码后的浮点值（NaN 表示读失败，画布断线）。 */
-data class ScopeSample(val timestampNanos: Long, val value: Float, val gapBefore: Boolean = false)
+data class ScopeSample(
+    val timestampNanos: Long,
+    val value: Float,
+    val gapBefore: Boolean = false,
+    /** Integer clock position measured from the first counter sample in this series. */
+    val elapsedTicks: Long = -1,
+    val counterGapNanos: Long = 0,
+)

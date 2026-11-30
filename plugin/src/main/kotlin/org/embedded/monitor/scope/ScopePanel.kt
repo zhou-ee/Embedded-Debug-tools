@@ -23,6 +23,8 @@ import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ScopeWaveformPanel
 import org.embedded.monitor.core.ValueFormat
+import org.embedded.monitor.settings.EmbeddedMonitorSettings
+import org.embedded.monitor.settings.ScopeFrequencyField
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.Color
@@ -49,10 +51,8 @@ import javax.swing.JMenu
 import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
-import javax.swing.JSpinner
 import javax.swing.JToggleButton
 import javax.swing.ListSelectionModel
-import javax.swing.SpinnerNumberModel
 import javax.swing.Timer
 import javax.swing.table.AbstractTableModel
 import javax.swing.table.TableCellRenderer
@@ -80,12 +80,10 @@ class ScopeToolWindowFactory : ToolWindowFactory {
 class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayout()), Disposable {
 
     private val service = AgentService.getInstance(project)
-    private val settings get() = org.embedded.monitor.settings.EmbeddedMonitorSettings.getInstance(project)
+    private val settings get() = EmbeddedMonitorSettings.getInstance(project)
 
     // 顶部控制条（极简紧凑图标化，适配 1/4 屏幕空间）
-    // 上限 5000 与引擎侧钳制（monitor SetScopeFreq clamp 1..5000）及设置页一致；
-    // 引擎对更高请求会静默钳到 5000，UI 不应展示一个达不到的范围
-    private val freqSpinner = JSpinner(SpinnerNumberModel(100.0, 1.0, 5000.0, 10.0))
+    private val scopeFrequency = ScopeFrequencyField()
     private val followButton = JToggleButton("", true)
     private val autoRangeButton = JToggleButton("", true)
     private val gridButton = JToggleButton("", true)
@@ -144,6 +142,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 1 -> "rtt"; 2 -> "uart"; else -> "swd"
             }
             updateUartControlsVisibility(kind)
+            syncScopeFrequency(kind)
             val ok = service.setScopeSource(kind)
             if (!ok && kind != "swd") {
                 service.notify("数据源切换失败（引擎未连接或源暂不可用）", com.intellij.notification.NotificationType.WARNING)
@@ -218,7 +217,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         preferredSize = Dimension(JBUI.scale(110), JBUI.scale(22))
         font = JBFont.label().deriveFont(10.5f)
         toolTipText = "选择下位机 tick 变量作为时间轴（绘图与 CSV 导出共用）。" +
-                "注意：通道值经 Float 解码，tick 计数建议 ms/s 级"
+                "整数计数从首个样本起算，并自动处理计数器回绕。"
     }
     private val timeUnitCombo = JComboBox(arrayOf("ms", "µs", "s")).apply {
         preferredSize = Dimension(JBUI.scale(64), JBUI.scale(22))
@@ -255,6 +254,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                     scopeSourceCombo.selectedIndex = idx
                     suppressSourceEvents = false
                 }
+                updateUartControlsVisibility(kind)
+                syncScopeFrequency(kind)
             }
         }
         // 枚举系统串口（后台请求 agent，不阻塞 EDT）
@@ -275,12 +276,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 }
             }
         }
-        val numEditor = JSpinner.NumberEditor(freqSpinner, "#")
-        freqSpinner.editor = numEditor
-        numEditor.textField.columns = 5
-        // 历史配置可能存有 >5000 的值（旧版上限 50000、引擎静默钳 5000）：
-        // 钳回模型范围内，避免 spinner 显示越界值后无法用步进按钮回调
-        freqSpinner.value = settings.scopeFreqHz.coerceIn(1.0, 5000.0)
+        syncScopeFrequency(settings.scopeSource)
 
         add(buildControls(), BorderLayout.NORTH)
         add(waveform, BorderLayout.CENTER)
@@ -352,10 +348,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             applyTimeAxisSelection()
         }
 
-        freqSpinner.addChangeListener {
-            val f = (freqSpinner.value as Number).toDouble()
-            settings.update { it.scopeFreqHz = f }
-            service.setScopeFreq(f)
+        scopeFrequency.addRateChangeListener { rate ->
+            settings.update { it.scopeFreqHz = rate }
+            service.setScopeFreq(rate)
+            syncScopeFrequency(settings.scopeSource)
         }
 
         stopButton.isEnabled = false
@@ -363,6 +359,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         metricsTimer.start()
         tableTimer.start()
         refreshChannelChips()
+    }
+
+    private fun syncScopeFrequency(kind: String) {
+        scopeFrequency.showRate(kind, settings.scopeFreqHz)
     }
 
     private fun buildControls(): JBPanel<JBPanel<*>> {
@@ -405,9 +405,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         gridButton.toolTipText = "显示/隐藏网格 (Grid)"
         gridButton.preferredSize = btnDim
 
-        freqSpinner.preferredSize = Dimension(JBUI.scale(85), JBUI.scale(22))
-        freqSpinner.minimumSize = Dimension(JBUI.scale(75), JBUI.scale(22))
-        freqSpinner.toolTipText = "采样频率（1-5000 Hz，引擎实际上限受单帧读内存耗时约束）"
+        scopeFrequency.preferredSize = Dimension(JBUI.scale(85), JBUI.scale(22))
+        scopeFrequency.minimumSize = Dimension(JBUI.scale(75), JBUI.scale(22))
 
         exportButton.icon = AllIcons.ToolbarDecorator.Export
         exportButton.toolTipText = "导出 CSV"
@@ -425,7 +424,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar.add(autoRangeButton)
         bar.add(gridButton)
         bar.add(separator())
-        bar.add(freqSpinner)
+        bar.add(scopeFrequency)
         bar.add(JBLabel("Hz").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar.add(separator())
         bar.add(actualRateLabel)
@@ -927,7 +926,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private fun startSampling() {
         waveform.setFollowLatest(true)
         followButton.isSelected = true
-        val freq = (freqSpinner.value as Number).toDouble()
+        val freq = scopeFrequency.rateHz
         service.checkBandwidth(freq).whenComplete { check, err ->
             ApplicationManager.getApplication().invokeLater {
                 if (err == null && !check.first) {
@@ -978,7 +977,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                     service.notify("该地址已在通道列表中。", com.intellij.notification.NotificationType.INFORMATION)
                 } else {
                     refreshChannelChips()
-                    service.checkBandwidth((freqSpinner.value as Number).toDouble()).whenComplete { check, _ ->
+                    service.checkBandwidth(scopeFrequency.rateHz).whenComplete { check, _ ->
                         if (!check.first) {
                             ApplicationManager.getApplication().invokeLater {
                                 service.notify(
@@ -1075,9 +1074,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private fun applyTimeAxisSelection() {
         val idx = timeAxisCombo.selectedIndex
         val unitNanos = when (timeUnitCombo.selectedIndex) {
-            0 -> 1_000_000.0   // ms
-            1 -> 1_000.0       // µs
-            else -> 1.0        // s
+            0 -> 1_000_000L     // ms
+            1 -> 1_000L         // µs
+            else -> 1_000_000_000L // s
         }
         service.mcuTimeConfig = timeAxisChannels.getOrNull(idx - 1)?.let { (id, _) ->
             org.embedded.monitor.agent.AgentService.McuTimeConfig(id, unitNanos)
@@ -1131,6 +1130,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     private fun refreshMetrics() {
         if (!isShowing()) return
+        syncScopeFrequency(settings.scopeSource)
         val state = service.engineState
         val actualHz = service.actualRateHz
         val bufSpan = service.scopeBufferSpanSec()
@@ -1157,7 +1157,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             state == "running" -> String.format(
                 Locale.ROOT,
                 "采样中 | 目标 %.0f Hz | 实际 %.1f Hz%s | 样本 %d | 缺样 %d | 空档 %d | 丢帧 %d | 错误 %d",
-                (freqSpinner.value as Number).toDouble(),
+                scopeFrequency.rateHz,
                 actualHz,
                 bufText,
                 service.scopeSampleCount(),

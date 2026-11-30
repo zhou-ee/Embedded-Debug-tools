@@ -126,6 +126,20 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
 
     companion object {
         val VALID_WATCH_FREQS = listOf(2, 5, 10, 15)
+        val RTT_SCOPE_RATES_HZ = listOf(100, 200, 500, 1000)
+
+        fun scopeFrequencyLimit(source: String): Double =
+            if (source == "rtt" || source == "uart") 1000.0 else 5000.0
+
+        fun scopeFrequencyForSource(freq: Double, source: String): Double {
+            val limit = scopeFrequencyLimit(source)
+            val bounded = (if (freq.isFinite()) freq else 100.0).coerceIn(1.0, limit)
+            return when (source) {
+                "rtt" -> RTT_SCOPE_RATES_HZ.minBy { kotlin.math.abs(it - bounded) }.toDouble()
+                "uart" -> Math.round(bounded).toDouble()
+                else -> bounded
+            }
+        }
 
         @JvmStatic
         fun snapWatchFreq(freq: Int): Int {

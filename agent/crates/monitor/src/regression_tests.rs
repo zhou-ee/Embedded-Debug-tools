@@ -1062,6 +1062,65 @@ fn rtt_control_wrap_is_atomic_and_does_not_publish_partial_write() {
 }
 
 #[test]
+fn rtt_rate_change_sends_only_the_supported_rates() {
+    let (mut backend, state) = control_fixture(0, 0);
+    let poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+    let (mut e, _, _) = engine(true);
+    e.backend = Some(Box::new(backend));
+    e.handle_command(Command::SetScopeSource {
+        kind: 1,
+        port: String::new(),
+        baud: 0,
+    });
+    let targets = [(0x20005000, 4)];
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: u64::from(targets[0].0),
+        size: targets[0].1,
+    }]));
+    e.rtt_poller = Some(poller);
+
+    let drain_control_frame = |e: &mut Engine| {
+        let (wr, rd) = {
+            let mut state = state.lock().unwrap();
+            let wr = state.words[&0x20000084];
+            let rd = state.words.insert(0x20000088, wr).unwrap();
+            (wr, rd)
+        };
+        let bytes = e
+            .backend
+            .as_mut()
+            .unwrap()
+            .read_bytes(0x20004000 + u64::from(rd), (wr - rd) as usize)
+            .unwrap();
+        let mut frames = edt_source::FrameDecoder::new().feed(&bytes);
+        assert_eq!(frames.len(), 1);
+        let frame = frames.pop().unwrap();
+        assert_eq!(frame.kind, edt_source::TYPE_SELECT);
+        let generation = u32::from_le_bytes(frame.payload[4..8].try_into().unwrap());
+        let rate_hz = u32::from_le_bytes(frame.payload[8..12].try_into().unwrap());
+        (generation, rate_hz)
+    };
+
+    let mut last_generation = e.rtt_request_generation;
+    for (requested_hz, expected_hz) in [(250.0, 200), (100.0, 100), (750.0, 500), (800.0, 1000)] {
+        e.handle_command(Command::SetScopeFreq(requested_hz));
+        e.service_edt_control();
+        let (generation, rate) = drain_control_frame(&mut e);
+        assert_ne!(generation, last_generation);
+        assert_eq!(rate, expected_hz);
+        e.ingest_scope_edt(vec![raw_config(generation, rate, &targets)]);
+        assert!(!e.rtt_selection_dirty);
+        assert_eq!(e.rtt_rate_hz, f64::from(expected_hz));
+        last_generation = generation;
+    }
+
+    e.handle_command(Command::SetScopeFreq(5000.0));
+    assert_eq!(e.rtt_request_generation, last_generation);
+    assert!(!e.rtt_selection_dirty);
+    assert_eq!(e.scope_freq, 5000.0);
+}
+
+#[test]
 fn dynamic_edt_selects_fourth_variable_and_rejects_stale_generation() {
     let (mut b, _) = control_fixture(0, 0);
     let p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();

@@ -977,8 +977,12 @@ impl Engine {
                     50.0
                 };
                 if self.scope_freq != clamped {
+                    if self.edt_requested_rate_hz(self.scope_freq)
+                        != self.edt_requested_rate_hz(clamped)
+                    {
+                        self.mark_edt_selection_changed();
+                    }
                     self.scope_freq = clamped;
-                    self.mark_edt_selection_changed();
                     self.rebuild_scope_blocks();
                     self.next_scope = Instant::now();
                 }
@@ -2430,6 +2434,14 @@ impl Engine {
         self.rtt_control_sent_at = None;
     }
 
+    fn edt_requested_rate_hz(&self, freq: f64) -> u32 {
+        if self.scope_source_kind == 1 {
+            edt_source::snap_rtt_sample_rate_hz(freq)
+        } else {
+            edt_source::clamp_sample_rate_hz(freq.round() as u32)
+        }
+    }
+
     fn edt_requested_targets(&self) -> Vec<(u32, u32)> {
         self.scope_targets
             .iter()
@@ -2518,7 +2530,7 @@ impl Engine {
         let targets = self.edt_uart_requested_targets();
         let frame = edt_source::selection_frame(
             self.rtt_request_generation,
-            self.scope_freq.round().clamp(1.0, 5000.0) as u32,
+            self.edt_requested_rate_hz(self.scope_freq),
             &targets,
         );
         self.rtt_control_sent_at = Some(Instant::now());
@@ -2767,7 +2779,7 @@ impl Engine {
         }
         let frame = edt_source::selection_frame(
             self.rtt_request_generation,
-            self.scope_freq.round().clamp(1.0, 5000.0) as u32,
+            self.edt_requested_rate_hz(self.scope_freq),
             &self.edt_requested_targets(),
         );
         self.rtt_control_sent_at = Some(Instant::now());

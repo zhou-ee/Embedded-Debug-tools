@@ -12,6 +12,7 @@ import org.embedded.monitor.cmake.DebugFirmwareElf
 import org.embedded.monitor.cmake.ElfAutoResolver
 import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.SampleSeries
+import org.embedded.monitor.core.ScopeMcuTime
 import org.embedded.monitor.core.ScopeSamples
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ValueFormat
@@ -264,6 +265,7 @@ class AgentService(private val project: Project) : Disposable {
     @Volatile private var elfRequest = 0L
     @Volatile private var elfLoadFuture: CompletableFuture<Boolean>? = null
     @Volatile private var debugElfProcess: XDebugProcess? = null
+    @Volatile private var debugFirmwareFrameConfirmed: XDebugProcess? = null
     @Volatile var watchBindingsSuspended = false
         private set
     val isElfBindingPending: Boolean get() = elfLoadFuture?.isDone == false
@@ -930,7 +932,12 @@ class AgentService(private val project: Project) : Disposable {
         session.addSessionListener(object : com.intellij.xdebugger.XDebugSessionListener {
             override fun sessionPaused() {
                 registerDebugTabs(session)
+                confirmDebugFirmwareFromFrame(session)
                 onDebugSessionPaused(session)
+            }
+
+            override fun stackFrameChanged() {
+                confirmDebugFirmwareFromFrame(session)
             }
 
             override fun sessionResumed() {
@@ -1094,6 +1101,7 @@ class AgentService(private val project: Project) : Disposable {
         synchronized(elfLoadLock) {
             if (debugElfProcess?.session === session) {
                 debugElfProcess = null
+                debugFirmwareFrameConfirmed = null
                 if (elfLoadFuture?.isDone == false) elfRequest++
                 remaining.firstOrNull { DebugFirmwareElf.supports(it.debugProcess) }
                     ?.let { bindDebugFirmware(it.debugProcess) }
@@ -1676,12 +1684,14 @@ class AgentService(private val project: Project) : Disposable {
                 //（慢+大量空档），直到手动切换数据源才恢复。
                 // 必须池化执行：本回调跑在事件接收线程上，requestSync 的
                 // 响应也由同一线程读取——同步调用会自锁到 4s 超时
-                ApplicationManager.getApplication().executeOnPooledThread {
-                    runCatching { setScopeSource(settings.scopeSource) }
+                setScopeFreq(settings.scopeFreqHz)
+                pushExecutor.execute {
+                    ApplicationManager.getApplication().executeOnPooledThread {
+                        if (!disposed) runCatching { setScopeSource(settings.scopeSource) }
+                    }
                 }
                 pushWatchTargets()
                 pushScopeTargets()
-                setScopeFreq(settings.scopeFreqHz)
                 setWatchFreq(settings.watchRefreshFreq.toDouble())
                 if (isDebuggerPaused) {
                     sampleWatchOnceOnPause()
@@ -1837,7 +1847,7 @@ class AgentService(private val project: Project) : Disposable {
                         val variables = scopeVariables.filter { it.resolved }
                         // 空档判定周期优先用本批数据自带的采样间隔——配置切换期间的
                         // 在途帧按其真实节拍判定，不按前端当前配置误判
-                        val periodNanos = ((ev.intervalUs ?: (1e9 / currentScopeFreqHz.coerceIn(1.0, 5000.0)).toLong())
+                        val periodNanos = ((ev.intervalUs ?: (1e6 / currentScopeFreqHz).toLong())
                             .coerceAtLeast(1)) * 1000
                         // 传输丢帧检测：seq 跳变量 = 引擎已产出但 IPC 丢失的样本数。
                         // seq 回退（引擎重启/新会话）只重同步不计数
@@ -1898,7 +1908,7 @@ class AgentService(private val project: Project) : Disposable {
                                 // 返回值=真实缺样周期数（长跳档+显式 NaN）；
                                 // 容量淘汰不计入——否则系列填满后缺样按 1024/秒虚增
                                 val dropped = series.appendSample(tNanos, bytes, variable,
-                                    periodNanos, scopeCapacity, breakBefore = newBinding)
+                                    periodNanos, scopeCapacity, breakBefore = newBinding || isEpochReset)
                                 if (dropped > 0) {
                                     scopeDroppedCounter.addAndGet(dropped.toLong())
                                 }
@@ -1981,10 +1991,21 @@ class AgentService(private val project: Project) : Disposable {
         if (process.session.isStopped || !DebugFirmwareElf.supports(process)) return
         synchronized(elfLoadLock) {
             if (debugElfProcess === process && !retry) return
+            if (debugElfProcess !== process) debugFirmwareFrameConfirmed = null
             debugElfProcess = process
             queueElfLoad("调试固件", process) {
                 DebugFirmwareElf.resolve(process) ?: configuredElf()
             }
+        }
+    }
+
+    private fun confirmDebugFirmwareFromFrame(session: com.intellij.xdebugger.XDebugSession) {
+        if (!DebugFirmwareElf.hasSuspendedFrame(session)) return
+        val process = session.debugProcess
+        synchronized(elfLoadLock) {
+            if (debugElfProcess !== process || debugFirmwareFrameConfirmed === process) return
+            debugFirmwareFrameConfirmed = process
+            if (!elfLoaded && elfLoadFuture?.isDone == true) bindDebugFirmware(process, retry = true)
         }
     }
 
@@ -2095,22 +2116,37 @@ class AgentService(private val project: Project) : Disposable {
         watchDataListeners.forEach { runCatching { it() } }
         elfLoadExecutor.execute {
             fun current() = !disposed && request == elfRequest && (debug == null || !debug.session.isStopped)
+            var readinessUnknownAtTimeout = false
             try {
                 if (!current()) {
                     future.complete(false)
                     return@execute
                 }
-                if (debug != null) {
+                val observedFirmware = debug?.let { process ->
                     clientRef.get()?.let(::clearAgentElf)
+                    val original = DebugFirmwareElf.resolve(process)?.canonicalFile
+                    val stamp = original?.let { Files.readAttributes(it.toPath(), BasicFileAttributes::class.java) }
+                    val ready = DebugFirmwareElf.awaitReadiness(::current, {
+                        DebugFirmwareElf.readiness(process, debugFirmwareFrameConfirmed === process)
+                    })
+                    if (!current() || ready == DebugFirmwareElf.Readiness.STOPPED) {
+                        future.complete(false)
+                        return@execute
+                    }
+                    readinessUnknownAtTimeout = ready == DebugFirmwareElf.Readiness.UNKNOWN
+                    check(!readinessUnknownAtTimeout) {
+                        "无法确认 CLion 已完成烧录。等调试器停到有效堆栈帧后将自动重试"
+                    }
+                    check(ready == DebugFirmwareElf.Readiness.READY) { "等待 CLion 完成固件加载超时" }
+                    if (original != null && stamp != null) original to stamp else null
                 }
                 val file = locate()?.canonicalFile
                     ?: throw IllegalStateException("无法确定调试会话使用的 ELF，请在设置中指定符号文件")
                 val attributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
-                if (debug != null) {
-                    val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(90)
-                    while (current() && DebugFirmwareElf.ready(debug) == false) {
-                        check(System.nanoTime() < deadline) { "等待 CLion 完成固件加载超时" }
-                        Thread.sleep(100)
+                if (observedFirmware != null) {
+                    val (original, originalAttributes) = observedFirmware
+                    check(file == original && sameElfFile(originalAttributes, attributes)) {
+                        "等待烧录期间调试固件文件发生变化，请重新启动调试"
                     }
                 }
                 if (!current()) {
@@ -2127,9 +2163,7 @@ class AgentService(private val project: Project) : Disposable {
                 val resp = client.requestSync("elf_load", p, timeoutMs = 60_000)
                 check(resp.get("ok")?.asBoolean == true) { resp.get("error")?.asString ?: "elf_load 失败" }
                 val indexedAttributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
-                check(attributes.lastModifiedTime() == indexedAttributes.lastModifiedTime() &&
-                    attributes.size() == indexedAttributes.size() && attributes.fileKey() == indexedAttributes.fileKey()
-                ) { "加载期间 ELF 已被重新构建，请重新加载或调试" }
+                check(sameElfFile(attributes, indexedAttributes)) { "加载期间 ELF 已被重新构建，请重新加载或调试" }
                 val variables = resp.getAsJsonObject("result")?.getAsJsonArray("variables")
                     ?: throw IllegalStateException("elf_load 响应缺少 variables")
                 val raw = variables.map { gson.fromJson(it, SymbolNode::class.java) }
@@ -2219,10 +2253,17 @@ class AgentService(private val project: Project) : Disposable {
                     if (debug != null) notify(lastAgentError!!)
                 }
                 future.completeExceptionally(e)
+                if (readinessUnknownAtTimeout && debug != null) synchronized(elfLoadLock) {
+                    if (current() && debugFirmwareFrameConfirmed === debug) bindDebugFirmware(debug, retry = true)
+                }
             }
         }
         return future
     }
+
+    private fun sameElfFile(first: BasicFileAttributes, second: BasicFileAttributes): Boolean =
+        first.lastModifiedTime() == second.lastModifiedTime() && first.size() == second.size() &&
+            first.fileKey() == second.fileKey()
 
     private fun clearAgentElf(client: AgentClient) {
         runCatching { client.requestSync("elf_clear", timeoutMs = 3000) }
@@ -2585,16 +2626,24 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     /** 当前下发的示波采样频率（带宽预警用） */
-    @Volatile var currentScopeFreqHz: Double = 100.0
-        private set
+    @Volatile private var requestedScopeFreqHz = 100.0
+    val currentScopeFreqHz: Double
+        get() = EmbeddedMonitorSettings.scopeFrequencyForSource(requestedScopeFreqHz, settings.scopeSource)
 
     fun setScopeFreq(freq: Double) {
-        currentScopeFreqHz = freq
+        if (disposed) return
+        // 保留 SWD 的频率范围，RTT/UART 的实际请求在 Agent 编码 SELECT 时限幅。
+        requestedScopeFreqHz = EmbeddedMonitorSettings.scopeFrequencyForSource(freq, "swd")
         scopeBandwidthWarned.set(false)
         val client = clientRef.get() ?: return
-        ApplicationManager.getApplication().executeOnPooledThread {
-            runCatching {
-                client.requestSync("set_scope_freq", JsonObject().apply { addProperty("freq", freq) }, 5000)
+        pushExecutor.execute {
+            if (disposed || clientRef.get() !== client) return@execute
+            val params = JsonObject().apply { addProperty("freq", requestedScopeFreqHz) }
+            client.request("set_scope_freq", params, 5000).whenComplete { reply, error ->
+                if (error != null) log.warn("set_scope_freq 失败", error)
+                else if (reply.get("ok")?.asBoolean != true) {
+                    log.warn("set_scope_freq: " + reply.get("error")?.asString)
+                }
             }
         }
     }
@@ -2635,51 +2684,24 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     /** Use a scope channel as the MCU time base. unitNanos is the duration of one tick. */
-    data class McuTimeConfig(val channelId: Long, val unitNanos: Double)
+    data class McuTimeConfig(val channelId: Long, val unitNanos: Long)
     data class ScopeSnapshot(val channels: List<ScopeVariable>, val samples: Map<Long, List<ScopeSample>>)
 
     @Volatile var mcuTimeConfig: McuTimeConfig? = null
 
     fun scopeSnapshot(freezeSamples: Boolean = false): ScopeSnapshot {
         val (channels, copy, clock) = synchronized(bufLock) {
+            val clock = mcuTimeConfig
             val samples = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
-            for ((id, series) in scopeSeries) samples[id] = if (freezeSamples) series.freeze() else series
-            Triple(scopeVariables.toList(), samples, mcuTimeConfig)
+            for ((id, series) in scopeSeries) samples[id] = if (freezeSamples || clock != null) series.freeze() else series
+            Triple(scopeVariables.toList(), samples, clock)
         }
-        if (clock != null) applyMcuTimeAxis(copy, clock)
+        if (clock != null) {
+            channels.firstOrNull { it.channelId == clock.channelId }?.let {
+                ScopeMcuTime.apply(copy, it, clock.unitNanos)
+            }
+        }
         return ScopeSnapshot(channels, copy)
-    }
-
-    private fun applyMcuTimeAxis(copy: LinkedHashMap<Long, List<ScopeSample>>, config: McuTimeConfig) {
-        val ticks = copy[config.channelId] ?: return
-        val timePoints = ArrayList<Pair<Long, Long>>()
-        var offset = 0L
-        var previousTick: Long? = null
-        for (sample in ticks) {
-            if (!sample.value.isFinite()) continue
-            val tick = (sample.value * config.unitNanos).toLong()
-            val previous = timePoints.lastOrNull()
-            if (previous != null && previousTick?.let { tick < it } == true) {
-                offset = previous.second + (sample.timestampNanos - previous.first) - tick
-            }
-            val time = if (previous == null) tick else (tick + offset).coerceAtLeast(previous.second)
-            timePoints.add(sample.timestampNanos to time)
-            previousTick = tick
-        }
-        if (timePoints.isEmpty()) return
-        // A rebound channel can have a different history length. Align by the host timestamp,
-        // and use the same converted timeline for all curves, including after a firmware reset.
-        for ((id, series) in copy) {
-            var index = 0
-            copy[id] = series.map { sample ->
-                while (index + 1 < timePoints.size && timePoints[index + 1].first <= sample.timestampNanos) index++
-                val (hostTime, targetTime) = timePoints[index]
-                val time = if (timePoints.getOrNull(index + 1)?.first?.let { it > sample.timestampNanos } == true &&
-                    sample.timestampNanos >= hostTime
-                ) targetTime else targetTime + (sample.timestampNanos - hostTime)
-                sample.copy(timestampNanos = time)
-            }
-        }
     }
 
     /** 单通道快照：只克隆该通道序列。轻量查询（如"自适应通道范围"）专用，

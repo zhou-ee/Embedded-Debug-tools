@@ -45,10 +45,10 @@ static uint16_t crc(const uint8_t* data, size_t n) {
   return c;
 }
 static void put32(uint8_t* p, uint32_t value) { memcpy(p, &value, 4); }
-static void select_vars(uint32_t id, unsigned count, const unsigned* order) {
+static void select_vars(uint32_t id, uint32_t hz, unsigned count, const unsigned* order) {
   memset(down, 0, sizeof(down)); down_pos = 0; down_len = 20 + 8 * count;
   down[0] = 0xa5; down[1] = 0x5a; down[2] = 0x10; down[4] = (uint8_t)(12 + 8 * count);
-  down[6] = 1; down[7] = (uint8_t)count; put32(down + 10, id); put32(down + 14, 1000);
+  down[6] = 1; down[7] = (uint8_t)count; put32(down + 10, id); put32(down + 14, hz);
   for (unsigned i = 0; i < count; ++i) { put32(down + 18 + 8 * i, 0x20001000u + 8 * order[i]); put32(down + 22 + 8 * i, 4); }
   uint16_t c = crc(down + 2, down_len - 4); memcpy(down + down_len - 2, &c, 2);
 }
@@ -82,7 +82,7 @@ int main(void) {
   edt_scope_init(1000, 0); writes = target_reads = last_error = 0;
   for (unsigned i = 0; i < 8; ++i) { float value = (float)(i + 1); memcpy(memory[i], &value, 4); }
   const unsigned order[8] = {3, 0, 1, 2, 4, 5, 6, 7};
-  select_vars(42, 4, order); fragment = 1;
+  select_vars(42, 1000, 4, order); fragment = 1;
   for (uint32_t ms = 2000; ms < 2013; ++ms) edt_scope_task(ms);
   fragment = 256; edt_scope_task(2013); edt_scope_task(2014);
   assert(last[2] == 6 && last[4] == 24);
@@ -90,17 +90,42 @@ int main(void) {
   memcpy(&v, last + 14, 4); assert(v == 4.0f);
   memcpy(&v, last + 18, 4); assert(v == 1.0f);
   assert(config[6] == 4 && config[11] == 2 && config[12] == 8);
-  uint32_t before_index = index(); select_vars(42, 4, order); edt_scope_task(2015);
+  uint32_t before_index = index(); select_vars(42, 1000, 4, order); edt_scope_task(2015);
   assert(index() == before_index + 1);
-  select_vars(43, 8, order); edt_scope_task(2016); edt_scope_task(2017);
+  select_vars(43, 1000, 8, order); edt_scope_task(2016); edt_scope_task(2017);
   assert(last[2] == 6 && last[4] == 40 && index() == 1);
   memcpy(&v, last + 14 + 7 * 4, 4); assert(v == 8.0f);
   unsigned reads_before = target_reads;
-  select_vars(44, 1, order); put32(down + 18, 0x40000000);
+  select_vars(44, 1000, 1, order); put32(down + 18, 0x40000000);
   uint16_t c = crc(down + 2, down_len - 4); memcpy(down + down_len - 2, &c, 2);
   edt_scope_task(2017); assert(last_error == 2 && target_reads == reads_before);
-  select_vars(45, 0, order); edt_scope_task(2018); reads_before = target_reads;
-  edt_scope_task(2020); assert(target_reads == reads_before && config[6] == 0);
+  select_vars(45, 250, 8, order); edt_scope_task(2018);
+  uint32_t rate; memcpy(&rate, config + 7, 4); assert(rate == 250);
+  edt_scope_task(2021); assert(target_reads == reads_before);
+  edt_scope_task(2022); assert(target_reads == reads_before + 8 && index() == 1);
+  select_vars(46, 5000, 8, order); edt_scope_task(2023);
+  memcpy(&rate, config + 7, 4); assert(rate == 1000);
+  edt_scope_task(2024); assert(index() == 1 && target_reads == reads_before + 16);
+
+  /* Each RTT preset stays on the 1 ms task grid without alternating gaps. */
+  const uint32_t rates[] = {1000, 500, 200, 100};
+  const uint32_t periods[] = {1, 2, 5, 10};
+  uint32_t now = 2025;
+  for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); ++i) {
+    select_vars(47 + (uint32_t)i, rates[i], 8, order);
+    edt_scope_task(now);
+    memcpy(&rate, config + 7, 4); assert(rate == rates[i]);
+    reads_before = target_reads;
+    for (uint32_t tick = 1; tick <= 2 * periods[i]; ++tick) {
+      edt_scope_task(now + tick);
+      assert(target_reads == reads_before + (tick / periods[i]) * 8);
+    }
+    assert(index() == 2);
+    now += 2 * periods[i] + 1;
+  }
+
+  select_vars(51, 1000, 0, order); edt_scope_task(now); reads_before = target_reads;
+  edt_scope_task(now + 2); assert(target_reads == reads_before && config[6] == 0);
   puts("producer regressions passed");
   return 0;
 }

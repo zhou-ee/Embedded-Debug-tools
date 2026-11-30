@@ -61,7 +61,9 @@ CONFIG 首次写入失败则重试；示例每秒重复 CONFIG，方便重新连
 
 采集开始后先用 150 ms 排空采集前积压的旧样本，CONFIG 仍正常解码；随后才锚定本次采集的时间轴。录制期间的真实缺失不会被该启动处理掩盖。
 
-`scopeData.intervalUs` 使用目标 CONFIG 的采样率。UI 的 SWD 频率选项不改变 RTT 目标采样率。前端 `seq0` 只统计 Agent 发出的样本，用于检查主机到 UI 的消费完整性。
+RTT 推送的采样率有 1000、500、200、100 Hz 四档，分别对应 1、2、5、10 ms。旧配置的任意频率归到最近一档，等距时取较低档。UART 仍支持 1–1000 Hz 整数，SWD 支持 1–5000 Hz 的主机轮询频率。
+
+RTT / UART 通过 `SELECT` 下发采样率。改频会下发新配置代次，`scopeData.intervalUs` 使用目标在 `CONFIG` 中回报的生效采样率。没有下行控制的旧固件使用自身的采样率。前端 `seq0` 只统计 Agent 发出的样本，用于检查主机到 UI 的消费完整性。
 
 `scope_perf` 提供 `edtRateHz`、`edtFramesLost`（8 位 SEQ 模 256，跨越整圈时不完整）、`edtSamplesLost`（目标 u32 索引缺失）、`edtBadFrames`（CRC/LEN 错误）、`edtSlowDrains`（单次排空超过 25ms 的次数，观测背压）、`edtStopPending`（停止帧尚未送达）。目标端另有 `edt_scope_dropped_frames`、`edt_log_dropped_frames`、`edt_rtt_init_status` 可通过 ELF 查看。
 

@@ -3,6 +3,7 @@
 Embedded Debug Tools 官方发布打包脚本
 自动编译 Rust Agent，构建前端 CLion 插件，并输出包含 Standalone（内置 Agent）的完整分发包。
 """
+import argparse
 import os
 import re
 import sys
@@ -10,6 +11,9 @@ import shutil
 import zipfile
 import hashlib
 import subprocess
+import tempfile
+
+from verify_release import verify_packages
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_DIR = os.path.join(ROOT_DIR, "plugin")
@@ -61,20 +65,16 @@ def get_agent_version():
     return None
 
 
-def package():
-    os.makedirs(RELEASE_DIR, exist_ok=True)
-    version = get_plugin_version()
-    agent_version = get_agent_version()
-    # 版本联动断言：plugin version=V1.2.18 ↔ agent Cargo.toml 1.2.18
-    if agent_version and version.lower().lstrip("v") != agent_version:
-        print(
-            f"[!] 版本联动校验失败：插件 {version} 与 agent {agent_version} 不一致，"
-            f"请同步 plugin/gradle.properties 与 agent/Cargo.toml 后重试",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    print(f"[*] 开始打包 Embedded Debug Tools 发布版本: {version}")
+def get_plugin_protocol():
+    source = os.path.join(PLUGIN_DIR, "src", "main", "kotlin", "org", "embedded", "monitor", "agent", "AgentClient.kt")
+    with open(source, encoding="utf-8") as f:
+        protocol = re.search(r"(?m)^\s*const val EXPECTED_PROTOCOL = (\d+)\s*$", f.read())
+    if not protocol:
+        raise ValueError("Could not read the expected Agent protocol from AgentClient.kt")
+    return int(protocol[1])
 
+
+def build_inputs(version, agent_exe_name):
     # 1. 编译最新的 Rust Agent
     print("[*] 正在编译最新 release 版 embedded-clion-agent...")
     res = subprocess.run(
@@ -86,7 +86,6 @@ def package():
         print("[!] Cargo 编译 Agent 失败！", file=sys.stderr)
         sys.exit(1)
 
-    agent_exe_name = "embedded-clion-agent.exe" if os.name == "nt" else "embedded-clion-agent"
     agent_target = os.path.join(AGENT_DIR, "target", "release", agent_exe_name)
     agent_plugin_bin = os.path.join(PLUGIN_DIR, "bin", agent_exe_name)
 
@@ -118,69 +117,90 @@ def package():
         print("[!] Gradle 构建插件失败！", file=sys.stderr)
         sys.exit(1)
 
-    # 3. 寻找 Gradle 生成的插件 zip
-    dist_dir = os.path.join(PLUGIN_DIR, "build", "distributions")
-    base_zip = None
-    if os.path.exists(dist_dir):
-        for f in os.listdir(dist_dir):
-            if f.endswith(".zip") and version in f:
-                base_zip = os.path.join(dist_dir, f)
-                break
+    base_zip = os.path.join(PLUGIN_DIR, "build", "distributions", f"embedded-debug-plugin-{version}.zip")
+    if not os.path.isfile(base_zip):
+        raise ValueError(f"Plugin build did not produce {base_zip}")
+    return base_zip, agent_target
 
-    if not base_zip or not os.path.exists(base_zip):
-        print(f"[!] 找不到基础插件 zip 包 (在 {dist_dir} 中)", file=sys.stderr)
-        sys.exit(1)
 
-    print(f"[+] 找到基础插件包: {base_zip}")
+def package(base_zip=None, agent_target=None, tag=None):
+    version = get_plugin_version()
+    agent_version = get_agent_version()
+    if not agent_version or version != f"V{agent_version}":
+        raise ValueError(f"Plugin version {version} does not match Agent version {agent_version}")
+    if tag is not None and tag != f"v{agent_version}":
+        raise ValueError(f"Tag {tag} does not match version {agent_version}")
+    protocol = get_plugin_protocol()
+    agent_exe_name = "embedded-clion-agent.exe" if os.name == "nt" else "embedded-clion-agent"
+    if base_zip is None:
+        base_zip, agent_target = build_inputs(version, agent_exe_name)
+    os.makedirs(RELEASE_DIR, exist_ok=True)
 
-    target_base_zip = os.path.join(RELEASE_DIR, f"embedded-debug-plugin-{version}.zip")
-    target_standalone_zip = os.path.join(RELEASE_DIR, f"embedded-debug-plugin-{version}-standalone.zip")
+    with tempfile.TemporaryDirectory(prefix=".package-", dir=RELEASE_DIR) as staging:
+        target_base_zip = os.path.join(staging, f"embedded-debug-plugin-{version}.zip")
+        target_standalone_zip = os.path.join(staging, f"embedded-debug-plugin-{version}-standalone.zip")
 
-    shutil.copy2(base_zip, target_base_zip)
+        shutil.copy2(base_zip, target_base_zip)
 
-    # 4. 生成包含 Agent 的 Standalone Zip
-    print("[*] 正在组装 Standalone 便携发布包（内置 Agent）...")
-    with zipfile.ZipFile(base_zip, "r") as bz:
-        base_entries = {info.filename: (info, bz.read(info.filename)) for info in bz.infolist()}
+        # 4. 生成包含 Agent 的 Standalone Zip
+        print("[*] 正在组装 Standalone 便携发布包（内置 Agent）...")
+        with zipfile.ZipFile(base_zip, "r") as bz:
+            base_entries = {info.filename: (info, bz.read(info.filename)) for info in bz.infolist()}
 
-    with zipfile.ZipFile(target_standalone_zip, "w", compression=zipfile.ZIP_DEFLATED) as sz:
-        # 4.1 根目录
-        info_root = zipfile.ZipInfo("embedded-debug-plugin/")
-        info_root.external_attr = 0o755 << 16 | 0x10
-        sz.writestr(info_root, "")
+        with zipfile.ZipFile(target_standalone_zip, "w", compression=zipfile.ZIP_DEFLATED) as sz:
+            # 4.1 根目录
+            info_root = zipfile.ZipInfo("embedded-debug-plugin/")
+            info_root.external_attr = 0o755 << 16 | 0x10
+            sz.writestr(info_root, "")
 
-        # 4.2 bin 目录
-        info_bin = zipfile.ZipInfo("embedded-debug-plugin/bin/")
-        info_bin.external_attr = 0o755 << 16 | 0x10
-        sz.writestr(info_bin, "")
+            # 4.2 bin 目录
+            info_bin = zipfile.ZipInfo("embedded-debug-plugin/bin/")
+            info_bin.external_attr = 0o755 << 16 | 0x10
+            sz.writestr(info_bin, "")
 
-        # 4.3 写入 Agent 可执行文件（赋予 0755 可执行权限）
-        with open(agent_target, "rb") as f:
-            agent_data = f.read()
-        info_exe = zipfile.ZipInfo(f"embedded-debug-plugin/bin/{agent_exe_name}")
-        info_exe.external_attr = 0o755 << 16
-        sz.writestr(info_exe, agent_data)
-        print(f"  [+] 成功注入 Agent: {len(agent_data):,} 字节")
+            # 4.3 写入 Agent 可执行文件（赋予 0755 可执行权限）
+            with open(agent_target, "rb") as f:
+                agent_data = f.read()
+            info_exe = zipfile.ZipInfo(f"embedded-debug-plugin/bin/{agent_exe_name}")
+            info_exe.external_attr = 0o755 << 16
+            sz.writestr(info_exe, agent_data)
+            print(f"  [+] 成功注入 Agent: {len(agent_data):,} 字节")
 
-        # 4.4 写入所有原生 Jar/库条目
-        for name, (info, data) in sorted(base_entries.items()):
-            if name == "embedded-debug-plugin/":
-                continue
-            clean_name = name.replace("\\", "/")
-            info.filename = clean_name
-            sz.writestr(info, data)
+            # 4.4 写入所有原生 Jar/库条目
+            for name, (info, data) in sorted(base_entries.items()):
+                if name == "embedded-debug-plugin/":
+                    continue
+                clean_name = name.replace("\\", "/")
+                info.filename = clean_name
+                sz.writestr(info, data)
+
+        verify_packages(target_base_zip, target_standalone_zip, version, agent_exe_name, protocol)
+        stage_paths = (target_base_zip, target_standalone_zip)
+        release_paths = tuple(os.path.join(RELEASE_DIR, os.path.basename(path)) for path in stage_paths)
+        for staged, release in zip(stage_paths, release_paths):
+            os.replace(staged, release)
 
     print("\n" + "=" * 70)
     print("发布打包产物总览:")
     print("=" * 70)
-    for item in [target_base_zip, target_standalone_zip]:
+    for item in release_paths:
         if os.path.exists(item):
             size = os.path.getsize(item)
             h = sha256_file(item)
             print(f"  {os.path.basename(item):45} {size:>10,} 字节  SHA256: {h[:16]}...")
     print("=" * 70)
-    print("[+] 打包圆满完成！产物存放于 release/ 目录。")
+    print(f"[+] 打包完成，产物存放于 {RELEASE_DIR}")
 
 
 if __name__ == "__main__":
-    package()
+    parser = argparse.ArgumentParser(description="Build or assemble Embedded Debug Tools release packages.")
+    parser.add_argument("--plugin-zip", help="Plugin ZIP built by CI")
+    parser.add_argument("--agent", help="Agent executable built by CI")
+    parser.add_argument("--tag", help="Expected release tag, for example v1.2.97")
+    args = parser.parse_args()
+    if bool(args.plugin_zip) != bool(args.agent):
+        parser.error("--plugin-zip and --agent must be supplied together")
+    try:
+        package(args.plugin_zip, args.agent, args.tag)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
+        parser.exit(1, f"{error}\n")

@@ -1,41 +1,44 @@
 name: Release
 
-# 推送 v* tag 时自动产出发布包：CI 验证的与发布的是同一条流水线、同一构建配置
-# （此前发布完全依赖本机手工跑 package.py，README 引导用户下载的 Releases 实际无人生产）
+# 同一标签先运行 CI，再组装通过验证的产物。
 on:
   push:
     tags:
       - 'v*'
 
 jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   release:
     name: Build & Publish Release
+    needs: verify
     runs-on: windows-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - name: Download validated Agent
+        uses: actions/download-artifact@v4
         with:
-          workspaces: "agent -> agent/target"
-
-      - name: Set up Java
-        uses: actions/setup-java@v4
+          name: embedded-clion-agent-windows
+          path: release-inputs/agent
+      - name: Download validated plugin
+        uses: actions/download-artifact@v4
         with:
-          distribution: 'zulu'
-          java-version: '21'
+          name: embedded-debug-plugin-distribution
+          path: release-inputs/plugin
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Package (agent + plugin + standalone zip)
+      - name: Assemble and verify release packages
+        shell: pwsh
         env:
           PYTHONIOENCODING: utf-8
-        run: python package.py
+        run: |
+          $version = $env:GITHUB_REF_NAME -creplace '^v', 'V'
+          python package.py --tag "$env:GITHUB_REF_NAME" --plugin-zip "release-inputs/plugin/embedded-debug-plugin-$version.zip" --agent "release-inputs/agent/embedded-clion-agent.exe"
 
       - name: Generate SHA256
         shell: pwsh

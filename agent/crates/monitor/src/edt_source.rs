@@ -24,6 +24,23 @@ pub const TYPE_CONTROL_ERROR: u8 = 0x11;
 /// 停止采样并完全静默，收到 SELECT/心跳即恢复。
 pub const TYPE_HEARTBEAT: u8 = 0x12;
 pub const MAX_PAYLOAD: usize = 1024;
+pub const MAX_SAMPLE_RATE_HZ: u32 = 1000;
+
+pub(super) fn clamp_sample_rate_hz(rate_hz: u32) -> u32 {
+    rate_hz.clamp(1, MAX_SAMPLE_RATE_HZ)
+}
+
+pub(super) fn snap_rtt_sample_rate_hz(rate_hz: f64) -> u32 {
+    // 所有档位都整除 1 kHz 的固件时基。等距时 min_by 取较低档。
+    [100, 200, 500, 1000]
+        .into_iter()
+        .min_by(|&a, &b| {
+            (rate_hz - f64::from(a))
+                .abs()
+                .total_cmp(&(rate_hz - f64::from(b)).abs())
+        })
+        .expect("RTT sample rates are non-empty")
+}
 
 /// CONFIG v1 uses byte 5 = 1, byte 6 = 4, and a u32 address per f32 channel.
 /// Legacy CONFIG is decodable, but cannot safely identify selected variables.
@@ -92,7 +109,7 @@ impl StreamConfig {
 pub fn selection_frame(generation: u32, rate_hz: u32, targets: &[(u32, u32)]) -> Vec<u8> {
     let mut payload = vec![1, targets.len() as u8, 0, 0];
     payload.extend(generation.to_le_bytes());
-    payload.extend(rate_hz.to_le_bytes());
+    payload.extend(clamp_sample_rate_hz(rate_hz).to_le_bytes());
     for (addr, size) in targets {
         payload.extend(addr.to_le_bytes());
         payload.extend(size.to_le_bytes());
