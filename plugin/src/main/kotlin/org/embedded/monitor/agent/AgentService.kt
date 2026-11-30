@@ -2,6 +2,7 @@ package org.embedded.monitor.agent
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import com.intellij.ide.plugins.cl.PluginAwareClassLoader
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
@@ -19,9 +20,7 @@ import org.embedded.monitor.watch.WatchExpressionParser
 import org.embedded.monitor.watch.WatchItem
 import org.embedded.monitor.watch.WatchValueFormatter
 import com.intellij.xdebugger.XDebugProcess
-import com.intellij.ide.plugins.PluginManagerCore
 import com.intellij.openapi.application.PathManager
-import com.intellij.openapi.extensions.PluginId
 import com.intellij.util.PathUtil
 import java.io.File
 import java.nio.file.Files
@@ -607,15 +606,6 @@ class AgentService(private val project: Project) : Disposable {
     private val scopePushPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
     companion object {
-        const val LIVE_WATCH_DEBUG_CONTENT_ID = "EmbeddedLiveVariableWatch"
-        const val LEGACY_LIVE_WATCH_DEBUG_CONTENT_ID = "EmbeddedLiveWatch"
-        const val LIVE_WATCH_DEBUG_TAB_ID = 11800
-        const val LIVE_WATCH_DISPLAY_NAME = "实时变量监视"
-
-        const val REGISTER_DEBUG_CONTENT_ID = "EmbeddedRegisterMonitor"
-        const val REGISTER_DEBUG_TAB_ID = 11801
-        const val REGISTER_DISPLAY_NAME = "寄存器实时监视"
-
         @JvmStatic
         fun getInstance(project: Project): AgentService = project.getService(AgentService::class.java)
 
@@ -632,49 +622,23 @@ class AgentService(private val project: Project) : Disposable {
             val ext = if (System.getProperty("os.name").lowercase().contains("win")) ".exe" else ""
             val agentExeName = "embedded-clion-agent$ext"
 
-            // 3. 插件安装目录（standalone 发布包将 agent 置于插件目录下的 bin/）
-            // 3a. 通过 IntelliJ PluginManagerCore 获取插件主目录
+            // 3. 独立版的 Agent 位于与 lib/ 并列的 bin/ 目录。
+            val pluginDir = runCatching {
+                (AgentService::class.java.classLoader as? PluginAwareClassLoader)?.pluginDescriptor?.pluginPath?.toFile()
+            }.getOrNull()
             runCatching {
-                val pluginId = PluginId.getId("org.embedded.monitor")
-                val pluginDescriptor = PluginManagerCore.getPlugin(pluginId)
-                pluginDescriptor?.pluginPath?.let { path ->
-                    val exe = path.resolve("bin").resolve(agentExeName).toFile()
-                    if (exe.isFile) {
-                        ensureExecutable(exe)
-                        return exe.canonicalPath
-                    }
+                val installedAgent = pluginDir?.resolve("bin/$agentExeName")?.takeIf { it.isFile }
+                val bundledAgent = installedAgent ?: findBundledAgent(
+                    File(PathUtil.getJarPathForClass(AgentService::class.java)),
+                    agentExeName,
+                )
+                bundledAgent?.let { exe ->
+                    ensureExecutable(exe)
+                    return exe.canonicalPath
                 }
             }
 
-            // 3b. 遍历 loadedPlugins 查找匹配插件目录
-            runCatching {
-                for (descriptor in PluginManagerCore.loadedPlugins) {
-                    if (descriptor.pluginId.idString == "org.embedded.monitor") {
-                        val exe = descriptor.pluginPath?.resolve("bin")?.resolve(agentExeName)?.toFile()
-                        if (exe != null && exe.isFile) {
-                            ensureExecutable(exe)
-                            return exe.canonicalPath
-                        }
-                    }
-                }
-            }
-
-            // 3c. 通过 AgentService 类所在 jar/classes 路径回溯插件根目录
-            runCatching {
-                val jarPath = PathUtil.getJarPathForClass(AgentService::class.java)
-                val jarFile = File(jarPath)
-                // 若位于 <pluginRoot>/lib/xxx.jar，则 parentFile 为 lib，其 parentFile 为 pluginRoot
-                val pluginRoot = jarFile.parentFile?.parentFile
-                if (pluginRoot != null && pluginRoot.isDirectory) {
-                    val exe = File(pluginRoot, "bin/$agentExeName")
-                    if (exe.isFile) {
-                        ensureExecutable(exe)
-                        return exe.canonicalPath
-                    }
-                }
-            }
-
-            // 3d. 通过 PathManager.getPluginsDir() 探测已安装插件目录
+            // 插件类从开发目录加载时，仍可通过配置的插件安装目录查找。
             runCatching {
                 val pluginsDir = PathManager.getPluginsDir().toFile()
                 if (pluginsDir.isDirectory) {
@@ -736,6 +700,12 @@ class AgentService(private val project: Project) : Disposable {
             }
 
             return null
+        }
+
+        internal fun findBundledAgent(pluginJar: File, executableName: String): File? {
+            val libDir = pluginJar.parentFile?.takeIf { it.name == "lib" } ?: return null
+            val pluginDir = libDir.parentFile ?: return null
+            return pluginDir.resolve("bin").resolve(executableName).takeIf { it.isFile }
         }
 
         private fun ensureExecutable(file: File) {
@@ -891,8 +861,6 @@ class AgentService(private val project: Project) : Disposable {
                     currentSession?.let {
                         attachDebugSession(it, isNewProcess = false)
                         bindDebugFirmware(it.debugProcess)
-                        registerLiveWatchDebugTab(it)
-                        registerRegisterDebugTab(it)
                     }
                 }
             },
@@ -905,158 +873,37 @@ class AgentService(private val project: Project) : Disposable {
             for (s in mgr.debugSessions) {
                 if (!s.isStopped) {
                     attachDebugSession(s, isNewProcess = false)
-                    registerLiveWatchDebugTab(s)
-                    registerRegisterDebugTab(s)
                 }
             }
         }
     }
 
-    /** 将实时变量监视面板作为独立顶层标签页嵌入到 CLion 原生 Debug 会话工具窗口中（与“线程与变量”、“内存视图”、“外设”、“控制台”平级）。 */
-    fun registerLiveWatchDebugTab(session: com.intellij.xdebugger.XDebugSession, attempt: Int = 0) {
+    private fun registerDebugTabs(session: com.intellij.xdebugger.XDebugSession, attempt: Int = 0) {
         ApplicationManager.getApplication().invokeLater {
-            if (session.isStopped) return@invokeLater
+            if (project.isDisposed || session.isStopped) return@invokeLater
             val ui = session.ui
             if (ui == null) {
-                if (attempt < 10 && !project.isDisposed) {
+                if (attempt < 10) {
                     com.intellij.util.concurrency.AppExecutorUtil.getAppScheduledExecutorService().schedule({
-                        registerLiveWatchDebugTab(session, attempt + 1)
+                        registerDebugTabs(session, attempt + 1)
                     }, 150, java.util.concurrent.TimeUnit.MILLISECONDS)
                 }
                 return@invokeLater
             }
+            if (ui.isDisposed) return@invokeLater
 
-            // 清理旧版可能遗留的 Content 与旧布局缓存，防止旧版 tabIndex=0 污染当前视图
-            runCatching {
-                ui.findContent(LEGACY_LIVE_WATCH_DEBUG_CONTENT_ID)?.let { legacy ->
-                    ui.removeContent(legacy, true)
-                }
-                val layoutImpl = (ui as? com.intellij.execution.ui.layout.impl.RunnerLayoutUiImpl)?.layout
-                layoutImpl?.clearStateForId(LEGACY_LIVE_WATCH_DEBUG_CONTENT_ID)
+            DebugMonitorTab.LiveWatch.install(ui) {
+                org.embedded.monitor.watch.LiveWatchPanel(project, liveWatchDebugExpansions)
             }
-
-            val existingContent = ui.findContent(LIVE_WATCH_DEBUG_CONTENT_ID)
-            if (existingContent != null) {
-                // 确保已有 Content 的 tabIndex 保持为独立顶层 Tab，防止被 CLion 异步恢复的旧布局降级到 tab 0
-                runCatching {
-                    val layoutImpl = ui as? com.intellij.execution.ui.layout.impl.RunnerLayoutUiImpl
-                    val layout = layoutImpl?.layout
-                    val view = layout?.getStateFor(existingContent)
-                    if (layout != null && view != null && view.tabIndex != LIVE_WATCH_DEBUG_TAB_ID) {
-                        val tab = layout.getOrCreateTab(LIVE_WATCH_DEBUG_TAB_ID)
-                        view.assignTab(tab)
-                        view.placeInGrid = com.intellij.execution.ui.layout.PlaceInGrid.center
-                        layoutImpl.contentUI.updateTabsUI(false)
-                    }
-                }
-                return@invokeLater
-            }
-
-            // 预先向 RunnerLayout 注册独立 Tab 的默认名称与图标，与线程与变量(0)/官方实时监视(10)/外设(11787)完全隔离
-            runCatching {
-                ui.defaults.initTabDefaults(
-                    LIVE_WATCH_DEBUG_TAB_ID,
-                    LIVE_WATCH_DISPLAY_NAME,
-                    com.intellij.icons.AllIcons.Debugger.Watch,
-                )
-            }
-
-            val panel = org.embedded.monitor.watch.LiveWatchPanel(project, liveWatchDebugExpansions)
-            val content = ui.createContent(
-                LIVE_WATCH_DEBUG_CONTENT_ID,
-                panel,
-                LIVE_WATCH_DISPLAY_NAME,
-                com.intellij.icons.AllIcons.Debugger.Watch,
-                null,
-            )
-            content.isCloseable = false
-            com.intellij.openapi.util.Disposer.register(content, panel)
-            // 关键：以 LIVE_WATCH_DEBUG_TAB_ID 作为 defaultTabId，并 PlaceInGrid.center 居中填充，使之渲染为独立的顶层标签页
-            ui.addContent(content, LIVE_WATCH_DEBUG_TAB_ID, com.intellij.execution.ui.layout.PlaceInGrid.center, false)
-
-            // 强制视图绑定至专属 Tab，阻断任何可能的持久化历史 tabIndex=0 继承
-            runCatching {
-                val layoutImpl = ui as? com.intellij.execution.ui.layout.impl.RunnerLayoutUiImpl
-                val layout = layoutImpl?.layout
-                val view = layout?.getStateFor(content)
-                if (layout != null && view != null && view.tabIndex != LIVE_WATCH_DEBUG_TAB_ID) {
-                    val tab = layout.getOrCreateTab(LIVE_WATCH_DEBUG_TAB_ID)
-                    view.assignTab(tab)
-                    view.placeInGrid = com.intellij.execution.ui.layout.PlaceInGrid.center
-                    layoutImpl.contentUI.updateTabsUI(false)
-                }
-            }
-        }
-    }
-
-    /** 将寄存器实时监视面板作为独立顶层标签页嵌入到 CLion 原生 Debug 会话工具窗口中（Tab ID: 11801）。 */
-    fun registerRegisterDebugTab(session: com.intellij.xdebugger.XDebugSession, attempt: Int = 0) {
-        ApplicationManager.getApplication().invokeLater {
-            if (session.isStopped) return@invokeLater
-            val ui = session.ui
-            if (ui == null) {
-                if (attempt < 10 && !project.isDisposed) {
-                    com.intellij.util.concurrency.AppExecutorUtil.getAppScheduledExecutorService().schedule({
-                        registerRegisterDebugTab(session, attempt + 1)
-                    }, 150, java.util.concurrent.TimeUnit.MILLISECONDS)
-                }
-                return@invokeLater
-            }
-
-            val existingContent = ui.findContent(REGISTER_DEBUG_CONTENT_ID)
-            if (existingContent != null) {
-                runCatching {
-                    val layoutImpl = ui as? com.intellij.execution.ui.layout.impl.RunnerLayoutUiImpl
-                    val layout = layoutImpl?.layout
-                    val view = layout?.getStateFor(existingContent)
-                    if (layout != null && view != null && view.tabIndex != REGISTER_DEBUG_TAB_ID) {
-                        val tab = layout.getOrCreateTab(REGISTER_DEBUG_TAB_ID)
-                        view.assignTab(tab)
-                        view.placeInGrid = com.intellij.execution.ui.layout.PlaceInGrid.center
-                        layoutImpl.contentUI.updateTabsUI(false)
-                    }
-                }
-                return@invokeLater
-            }
-
-            runCatching {
-                ui.defaults.initTabDefaults(
-                    REGISTER_DEBUG_TAB_ID,
-                    REGISTER_DISPLAY_NAME,
-                    com.intellij.icons.AllIcons.Debugger.Db_primitive,
-                )
-            }
-
-            val panel = org.embedded.monitor.registers.RegisterLiveWatchPanel(project)
-            val content = ui.createContent(
-                REGISTER_DEBUG_CONTENT_ID,
-                panel,
-                REGISTER_DISPLAY_NAME,
-                com.intellij.icons.AllIcons.Debugger.Db_primitive,
-                null,
-            )
-            content.isCloseable = false
-            com.intellij.openapi.util.Disposer.register(content, panel)
-            ui.addContent(content, REGISTER_DEBUG_TAB_ID, com.intellij.execution.ui.layout.PlaceInGrid.center, false)
-
-            runCatching {
-                val layoutImpl = ui as? com.intellij.execution.ui.layout.impl.RunnerLayoutUiImpl
-                val layout = layoutImpl?.layout
-                val view = layout?.getStateFor(content)
-                if (layout != null && view != null && view.tabIndex != REGISTER_DEBUG_TAB_ID) {
-                    val tab = layout.getOrCreateTab(REGISTER_DEBUG_TAB_ID)
-                    view.assignTab(tab)
-                    view.placeInGrid = com.intellij.execution.ui.layout.PlaceInGrid.center
-                    layoutImpl.contentUI.updateTabsUI(false)
-                }
+            DebugMonitorTab.Registers.install(ui) {
+                org.embedded.monitor.registers.RegisterLiveWatchPanel(project)
             }
         }
     }
 
     private fun attachDebugSession(session: com.intellij.xdebugger.XDebugSession, isNewProcess: Boolean = false) {
+        registerDebugTabs(session)
         if (!attachedSessions.add(session)) return
-        registerLiveWatchDebugTab(session)
-        registerRegisterDebugTab(session)
         // 捕获 CLion 原生调试器的求值器（即 IDE 自己的 GDB）：evalOnly 型监视项
         // 在断点暂停时经它求值——不新起 GDB、不占用 3333 端口、无与调试器抢目标的问题
         runCatching { session.debugProcess.evaluator }.getOrNull()?.let {
@@ -1075,14 +922,12 @@ class AgentService(private val project: Project) : Disposable {
         com.intellij.openapi.util.Disposer.register(this, sessionDisposable)
         session.addSessionListener(object : com.intellij.xdebugger.XDebugSessionListener {
             override fun sessionPaused() {
-                registerLiveWatchDebugTab(session)
-                registerRegisterDebugTab(session)
+                registerDebugTabs(session)
                 onDebugSessionPaused(session)
             }
 
             override fun sessionResumed() {
-                registerLiveWatchDebugTab(session)
-                registerRegisterDebugTab(session)
+                registerDebugTabs(session)
                 onDebugSessionResumed(session)
             }
 
@@ -1094,15 +939,7 @@ class AgentService(private val project: Project) : Disposable {
                 }
                 runCatching {
                     val ui = session.ui
-                    ui?.findContent(LIVE_WATCH_DEBUG_CONTENT_ID)?.let { c ->
-                        ui.removeContent(c, true)
-                    }
-                    ui?.findContent(LEGACY_LIVE_WATCH_DEBUG_CONTENT_ID)?.let { c ->
-                        ui.removeContent(c, true)
-                    }
-                    ui?.findContent(REGISTER_DEBUG_CONTENT_ID)?.let { c ->
-                        ui.removeContent(c, true)
-                    }
+                    if (ui != null) DebugMonitorTab.entries.forEach { it.remove(ui) }
                 }
                 com.intellij.openapi.util.Disposer.dispose(sessionDisposable)
                 onDebugSessionStopped(session)
@@ -1122,7 +959,6 @@ class AgentService(private val project: Project) : Disposable {
 
     private fun handleDebugProcessStarted(process: com.intellij.xdebugger.XDebugProcess) {
         attachDebugSession(process.session, isNewProcess = true)
-        registerLiveWatchDebugTab(process.session)
 
         bindDebugFirmware(process)
 

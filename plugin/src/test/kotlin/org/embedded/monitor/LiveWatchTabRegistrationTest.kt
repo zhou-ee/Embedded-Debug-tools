@@ -1,6 +1,6 @@
 package org.embedded.monitor
 
-import org.embedded.monitor.agent.AgentService
+import org.embedded.monitor.agent.DebugMonitorTab
 import org.embedded.monitor.settings.EmbeddedMonitorConfigurable
 import org.embedded.monitor.watch.WatchItem
 import org.junit.Assert.assertEquals
@@ -13,16 +13,14 @@ import java.io.File
 class LiveWatchTabRegistrationTest {
 
     @Test
-    fun testAgentServiceDebugTabConstants() {
-        assertEquals("EmbeddedLiveVariableWatch", AgentService.LIVE_WATCH_DEBUG_CONTENT_ID)
-        assertEquals("EmbeddedLiveWatch", AgentService.LEGACY_LIVE_WATCH_DEBUG_CONTENT_ID)
-        assertEquals(11800, AgentService.LIVE_WATCH_DEBUG_TAB_ID)
-        assertEquals("实时变量监视", AgentService.LIVE_WATCH_DISPLAY_NAME)
+    fun testLiveWatchDebugTabDefaults() {
+        assertEquals(11800, DebugMonitorTab.LiveWatch.tabId)
+        assertEquals("实时变量监视", DebugMonitorTab.LiveWatch.displayName)
     }
 
     @Test
     fun testDebugTabIdIsolationFromBuiltInTabs() {
-        val tabId = AgentService.LIVE_WATCH_DEBUG_TAB_ID
+        val tabId = DebugMonitorTab.LiveWatch.tabId
         // In CLion / IntelliJ RunnerLayout:
         // Tab 0 = Debugger ("Threads & Variables" / "线程与变量")
         // Tab 10 = CLion official Live Watch ("实时监视" for J-Link/ST-Link)
@@ -62,10 +60,9 @@ class LiveWatchTabRegistrationTest {
 
     @Test
     fun testRegisterDebugTabConstants() {
-        assertEquals("EmbeddedRegisterMonitor", AgentService.REGISTER_DEBUG_CONTENT_ID)
-        assertEquals(11801, AgentService.REGISTER_DEBUG_TAB_ID)
-        assertEquals("寄存器实时监视", AgentService.REGISTER_DISPLAY_NAME)
-        assertNotEquals(AgentService.LIVE_WATCH_DEBUG_TAB_ID, AgentService.REGISTER_DEBUG_TAB_ID)
+        assertEquals(11801, DebugMonitorTab.Registers.tabId)
+        assertEquals("寄存器实时监视", DebugMonitorTab.Registers.displayName)
+        assertNotEquals(DebugMonitorTab.LiveWatch.tabId, DebugMonitorTab.Registers.tabId)
     }
 
     @Test

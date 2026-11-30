@@ -55,11 +55,9 @@ class AgentLocatorTest {
         val agentExe = File(binDir, "embedded-clion-agent$ext").apply { createNewFile() }
         val jarFile = File(libDir, "plugin.jar").apply { createNewFile() }
 
-        val pluginRoot = jarFile.parentFile?.parentFile
-        assertNotNull(pluginRoot)
-        val resolved = File(pluginRoot, "bin/embedded-clion-agent$ext")
-        assertTrue(resolved.isFile)
-        assertEquals(agentExe.canonicalPath, resolved.canonicalPath)
+        val resolved = AgentService.findBundledAgent(jarFile, agentExe.name)
+        assertEquals(agentExe.canonicalPath, resolved?.canonicalPath)
+        assertNull(AgentService.findBundledAgent(jarFile, "missing-agent$ext"))
     }
 
     @Test

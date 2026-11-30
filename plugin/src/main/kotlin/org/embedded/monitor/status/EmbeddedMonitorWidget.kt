@@ -6,6 +6,7 @@ import com.intellij.openapi.wm.StatusBarWidget
 import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.util.Consumer
 import org.embedded.monitor.agent.AgentService
+import org.embedded.monitor.agent.DebugMonitorTab
 import java.awt.Component
 import javax.swing.SwingUtilities
 
@@ -75,8 +76,7 @@ class EmbeddedMonitorWidget(private val project: Project) : StatusBarWidget, Sta
     fun click(): Runnable? = Runnable {
         val currentSession = com.intellij.xdebugger.XDebuggerManager.getInstance(project)?.currentSession
         val ui = currentSession?.ui
-        val content = ui?.findContent(org.embedded.monitor.agent.AgentService.LIVE_WATCH_DEBUG_CONTENT_ID)
-            ?: ui?.findContent(org.embedded.monitor.agent.AgentService.LEGACY_LIVE_WATCH_DEBUG_CONTENT_ID)
+        val content = ui?.let(DebugMonitorTab.LiveWatch::find)
         if (ui != null && content != null) {
             val twDebug = ToolWindowManager.getInstance(project).getToolWindow(com.intellij.openapi.wm.ToolWindowId.DEBUG)
             twDebug?.activate {
