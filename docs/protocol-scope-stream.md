@@ -67,6 +67,8 @@ RTT / UART 通过 `SELECT` 下发采样率。改频会下发新配置代次，`s
 
 `scope_perf` 提供 `edtRateHz`、`edtFramesLost`（8 位 SEQ 模 256，跨越整圈时不完整）、`edtSamplesLost`（目标 u32 索引缺失）、`edtBadFrames`（CRC/LEN 错误）、`edtSlowDrains`（单次排空超过 25ms 的次数，观测背压）、`edtStopPending`（停止帧尚未送达）。目标端另有 `edt_scope_dropped_frames`、`edt_log_dropped_frames`、`edt_rtt_init_status` 可通过 ELF 查看。
 
+RTT 面板用 `edtRequestedRateHz` 和 `edtConfirmedRateHz` 区分请求与生效值。当前配置还未确认时，`edtConfirmedRateHz` 为 `null`。`edtScopeBadFrames` 和 `edtScopeSlowDrains` 仅统计示波读取，`scopeBindingGeneration` 用于排除旧绑定的诊断。目标索引缺口、传输帧缺口和无效帧可能重叠，Agent 到插件的 IPC 样本缺口单独统计。
+
 ## 交互模型（RTT 与 UART 下行统一，V1.2.82–86 定型）
 
 | 事件 | 主机行为 | 目标行为 |

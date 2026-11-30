@@ -8,6 +8,7 @@ import java.nio.ByteOrder
 import javax.swing.SwingUtilities
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -116,6 +117,85 @@ class ScopeXAxisTest {
         val output = StringWriter()
         ScopeCsv.write(output, listOf(y), mapOf(y.channelId to listOf(ScopeSample(timestamp, 1f), ScopeSample(timestamp + 1, 2f))))
         assertEquals("time,signal\n9007199.254740992,1.0\n9007199.254740993,2.0\n", output.toString())
+    }
+
+    @Test
+    fun fullBuffersReuseRetainedPointsAfterAppendingAndEvicting() {
+        val capacity = 50_000
+        val channels = (1L..3).map { y.copy(channelId = y.channelId + it) }
+        val horizontal = SampleSeries()
+        val vertical = channels.associate { it.channelId to SampleSeries() }
+        val projector = ScopeXAxis.Projector()
+        fun appendRange(ticks: IntRange) {
+            for (tick in ticks) {
+                val timestamp = tick * period
+                val xBits = if (tick == 1) 999_999L else tick.toLong()
+                horizontal.append(ScopeSample(timestamp, xBits.toFloat(), rawBits = xBits), capacity)
+                for (series in vertical.values) series.append(ScopeSample(timestamp, tick.toFloat()), capacity)
+            }
+        }
+        fun capture() = vertical.mapValues { it.value.freeze() }.toMutableMap().apply {
+            put(x.channelId, horizontal.freeze())
+        }
+
+        appendRange(1..capacity)
+        val before = capture()
+        projector.project(before, x)
+        appendRange(capacity + 1..capacity + 50)
+        val after = capture()
+        val axis = projector.project(after, x)
+        assertEquals(BigDecimal.valueOf(1025), axis.absolute(axis.min).stripTrailingZeros())
+        assertEquals(50_050.0, axis.absolute(axis.max).toDouble(), 0.0)
+        for (channel in channels) {
+            val oldPoints = before.getValue(channel.channelId)
+            val newPoints = after.getValue(channel.channelId)
+            assertEquals(capacity, oldPoints.size)
+            assertEquals(capacity - 1024 + 50, newPoints.size)
+            for (index in 0 until capacity - 1024) assertSame(oldPoints[index + 1024], newPoints[index])
+            assertEquals(50_050 * period, newPoints.last().timestampNanos)
+        }
+    }
+
+    @Test
+    fun incrementalPairingWaitsForTheAxisAndKeepsMissingCoordinateGaps() {
+        val horizontal = SampleSeries()
+        val samples = signal(1, 2, 3, 4)
+        val projector = ScopeXAxis.Projector()
+        append(horizontal, x, 11, 1)
+        fun capture() = mutableMapOf(x.channelId to horizontal.freeze(), y.channelId to samples)
+        val before = capture()
+        projector.project(before, x)
+        horizontal.appendSample(2 * period, null, x, period, 10)
+        append(horizontal, x, 13, 3)
+        val after = capture()
+        projector.project(after, x)
+        val points = after.getValue(y.channelId)
+        assertEquals(listOf(period, 3 * period), points.map { it.timestampNanos })
+        assertSame(before.getValue(y.channelId).single(), points.first())
+        assertTrue(points.last().gapBefore)
+
+        val replacement = SampleSeries()
+        append(replacement, x, 23, 3)
+        append(replacement, x, 24, 4)
+        val rebound = mutableMapOf(x.channelId to replacement.freeze(), y.channelId to samples)
+        val axis = projector.project(rebound, x)
+        assertEquals("23", axis.valueAt(3 * period))
+        assertEquals(listOf(0.0, 1.0), rebound.getValue(y.channelId).map { it.plotX })
+    }
+
+    @Test
+    fun evictingAnExtremeOldCoordinateRestoresFineIntegerSpacing() {
+        val coordinate = x.copy(size = 8, format = ValueFormat.I64)
+        val horizontal = SampleSeries(chunkSize = 2)
+        val projector = ScopeXAxis.Projector()
+        append(horizontal, coordinate, Long.MAX_VALUE, 1, capacity = 4)
+        for (tick in 2..4) append(horizontal, coordinate, tick.toLong(), tick, capacity = 4)
+        projector.project(mutableMapOf(x.channelId to horizontal.freeze(), y.channelId to signal(1, 2, 3, 4)), coordinate)
+        append(horizontal, coordinate, 5, 5, capacity = 4)
+        val frame = mutableMapOf(x.channelId to horizontal.freeze(), y.channelId to signal(3, 4, 5))
+        val axis = projector.project(frame, coordinate)
+        assertEquals(BigDecimal.valueOf(3), axis.origin)
+        assertEquals(listOf(0.0, 1.0, 2.0), frame.getValue(y.channelId).map { it.plotX })
     }
 
     private fun signal(vararg ticks: Int) = ticks.map { ScopeSample(it * period, it.toFloat()) }

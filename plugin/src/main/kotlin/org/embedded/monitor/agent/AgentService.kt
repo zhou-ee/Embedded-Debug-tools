@@ -48,6 +48,10 @@ class AgentService(private val project: Project) : Disposable {
 
     // ---------- agent 连接 ----------
     private val clientRef = AtomicReference<AgentClient?>()
+    private val scopeConfigLock = Any()
+    private var scopeConfigRevision = 0L
+    private var configuredScopeClient: AgentClient? = null
+    private var configuredScopeSource: String? = null
     @Volatile var agentRunning: Boolean = false
         private set
     @Volatile var lastAgentError: String? = null
@@ -290,23 +294,13 @@ class AgentService(private val project: Project) : Disposable {
         WatchItem.unbound(saved.expr, saved.autoRefresh, saved.evalOnly, saved.declarationFile.ifBlank { null })
     })
     private val scopeChannelSequence = AtomicLong()
-    val scopeVariables = CopyOnWriteArrayList(settings.scopeChannels.map { channel ->
-        val expression = ScopeTargetResolver.binding(channel.name, channel.address, channel.expression, channel.fixedAddress)
-        ScopeVariable(
-            name = channel.name,
-            address = channel.address,
-            size = channel.size,
-            format = runCatching { ValueFormat.valueOf(channel.format) }.getOrDefault(ValueFormat.U32),
-            colorIndex = channel.colorIndex,
-            visible = channel.visible,
-            customColor = channel.customColorRgb.takeUnless { it == -1 }?.let { java.awt.Color(it, true) },
-            expression = expression,
-            resolved = expression == null,
-            channelId = scopeChannelSequence.incrementAndGet(),
-            formatOverride = channel.formatOverride,
-            declarationFile = channel.declarationFile.ifBlank { null },
-        )
-    }.distinctBy { it.expression ?: it.address })
+    @Volatile internal var scopeXAxisChannelId: Long? = null
+        private set
+    val scopeVariables = run {
+        val (channels, xAxisId) = ScopeTargetResolver.restoreChannels(settings.scopeChannels, scopeChannelSequence::incrementAndGet)
+        scopeXAxisChannelId = xAxisId
+        CopyOnWriteArrayList(channels)
+    }
     private val colorSeq = AtomicInteger((scopeVariables.maxOfOrNull { it.colorIndex } ?: -1) + 1)
     @Volatile private var incompleteScopeRoots: Set<String> = emptySet()
     @Volatile private var elfSymbolsByName: ElfSymbolsByName = emptyMap()
@@ -389,6 +383,8 @@ class AgentService(private val project: Project) : Disposable {
     private val scopeSeries = LinkedHashMap<Long, SampleSeries>()
     private val scopeGapPending = mutableSetOf<Long>()
     private val scopeTargetState = ScopeTargetState()
+    private val scopeFrames = ScopeFrameState()
+    internal val scopeFrameStamp: ScopeFrameState.Stamp get() = scopeFrames.stamp
     var scopeCapacity: Int = 50000
     private val scopeSampleCounter = AtomicLong(0)
     private val scopeErrorCounter = AtomicLong(0)
@@ -452,15 +448,17 @@ class AgentService(private val project: Project) : Disposable {
     /** 引擎日志事件监听器（实时日志面板等订阅） */
     val logListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
 
-    /** 切换示波数据源（swd / rtt / uart）。UART 源可独立打开：引擎未起时
-     *  自动拉起（UART 源路由到 sim 承载，数据经 COM 口，无需 SWD/探针）。 */
-    fun setScopeSource(kind: String): Boolean {
-        // 设置先持久化：引擎未起时选择也不丢失（连接流程自动应用）。
-        // 交互模型（用户定义）：换源=只做选择，不下发任何指令——上位机开始
-        // 调试（或用户显式开始监视/采样）后才连接引擎并下发 SELECT，目标
-        // 才开始发送。此前"换源即 connectEngine + 推目标"会让目标立刻开始
-        // 流式发送（未调试也如此），且呈现为"进入调试"的连接态。
-        runCatching { settings.setScopeSource(kind) }
+    fun setScopeSource(kind: String): Boolean = applyScopeSource(kind, select = true)
+
+    private fun applyScopeSource(kind: String, select: Boolean): Boolean {
+        synchronized(scopeConfigLock) {
+            if (!select && settings.scopeSource != kind) return false
+            if (settings.scopeSource != kind) {
+                settings.setScopeSource(kind)
+                resetRttDiagnostics()
+                scopeBandwidthWarned.set(false)
+            }
+        }
         // 有效后端随源切换而变化（sim 承载 ↔ openocd/probe-rs）：仅当引擎
         // 已在运行（用户此前显式启动过）才重连——sim 承载引擎在 SWD 源下
         // 继续运行会让 sim 假值静默喂给 Watch/示波
@@ -473,16 +471,28 @@ class AgentService(private val project: Project) : Disposable {
             }
         }
         val client = clientRef.get() ?: return false
-        val params = JsonObject().apply { addProperty("kind", kind) }
-        if (kind == "uart") {
-            params.addProperty("port", settings.scopeSerialPort)
-            params.addProperty("baud", settings.scopeSerialBaud)
-        }
         val resp = runCatching {
-            client.requestSync("set_scope_source", params, 4000)
+            val request = synchronized(scopeConfigLock) {
+                if (settings.scopeSource != kind || clientRef.get() !== client) return false
+                val params = JsonObject().apply {
+                    addProperty("kind", kind)
+                    addProperty("freq", settings.scopeFrequency(kind))
+                    if (kind == "uart") {
+                        addProperty("port", settings.scopeSerialPort)
+                        addProperty("baud", settings.scopeSerialBaud)
+                    }
+                }
+                client.request("set_scope_source", params, 4000).also {
+                    configuredScopeClient = client
+                    configuredScopeSource = kind
+                }
+            }
+            request.get(5000, java.util.concurrent.TimeUnit.MILLISECONDS)
         }.getOrNull() ?: return false
         val ok = resp.get("ok")?.asBoolean ?: false
-        if (ok) {
+        if (ok && settings.scopeSource == kind && clientRef.get() === client) {
+            val result = resp.get("result")?.takeIf { it.isJsonObject }?.asJsonObject
+            if (result?.get("rateApplied")?.asBoolean != true) pushScopeFrequency(kind)
             scopeSourceListeners.forEach { runCatching { it(kind) } }
         }
         return ok
@@ -513,11 +523,16 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     @Volatile var isScopePaused: Boolean = false
+        set(value) = synchronized(bufLock) {
+            if (field != value) {
+                field = value
+                lastScopeSeqNext = -1L
+            }
+        }
     @Volatile var continueScopeHistory: Boolean = true
     private var timeOffsetSec = 0.0
     private var lastRawTimeSec = -1.0
     @Volatile private var isNewEngineSession: Boolean = true
-    @Volatile private var scopeVersion: Long = 0
     private var lastEmittedTimestampNanos: Long = 0L
 
     // ---------- 统计 ----------
@@ -1684,10 +1699,10 @@ class AgentService(private val project: Project) : Disposable {
                 //（慢+大量空档），直到手动切换数据源才恢复。
                 // 必须池化执行：本回调跑在事件接收线程上，requestSync 的
                 // 响应也由同一线程读取——同步调用会自锁到 4s 超时
-                setScopeFreq(settings.scopeFreqHz)
+                synchronized(scopeConfigLock) { resetRttDiagnostics() }
                 pushExecutor.execute {
                     ApplicationManager.getApplication().executeOnPooledThread {
-                        if (!disposed) runCatching { setScopeSource(settings.scopeSource) }
+                        if (!disposed) runCatching { applyScopeSource(settings.scopeSource, select = false) }
                     }
                 }
                 pushWatchTargets()
@@ -1700,6 +1715,7 @@ class AgentService(private val project: Project) : Disposable {
             }
             is EngineEvent.Disconnected -> {
                 cancelConnectWatchdog()
+                synchronized(scopeConfigLock) { resetRttDiagnostics() }
                 // 退出判定统一走 confirmDebugExited（候选时间为 0 时启动
                 // 计时而非宣告窗口已满）
                 if (!desiredRunning.get() || confirmDebugExited()) {
@@ -1843,7 +1859,7 @@ class AgentService(private val project: Project) : Disposable {
                 if (!isScopePaused && !(settings.pausePollingOnBreakpoint && (isDebuggerPaused || isHaltedByDebug))
                 ) {
                     synchronized(bufLock) {
-                        if (watchBindingsSuspended || !scopeTargetState.stamp.accepts(ev.scopeGeneration)) return
+                        if (isScopePaused || watchBindingsSuspended || !scopeTargetState.stamp.accepts(ev.scopeGeneration)) return
                         val variables = scopeVariables.filter { it.resolved }
                         // 空档判定周期优先用本批数据自带的采样间隔——配置切换期间的
                         // 在途帧按其真实节拍判定，不按前端当前配置误判
@@ -1869,6 +1885,7 @@ class AgentService(private val project: Project) : Disposable {
                             val rawT = sample.t
                             val isEpochReset = isNewEngineSession || (lastRawTimeSec >= 0.0 && rawT < lastRawTimeSec)
                             if (isEpochReset) {
+                                scopeFrames.invalidate()
                                 isNewEngineSession = false
                                 lastScopeSeqNext = -1L
                                 edtScopeTargetDrops = null
@@ -1914,7 +1931,7 @@ class AgentService(private val project: Project) : Disposable {
                                 }
                             }
                         }
-                        scopeVersion++
+                        scopeFrames.samplesChanged()
                     }
                     scopeSampleCounter.addAndGet(ev.samples.size.toLong())
                 }
@@ -2565,7 +2582,6 @@ class AgentService(private val project: Project) : Disposable {
                     synchronized(bufLock) {
                         scopeVariables.add(rebound)
                         advanceScopeGeneration()
-                        scopeVersion++
                     }
                     persistScope()
                 } else {
@@ -2595,7 +2611,11 @@ class AgentService(private val project: Project) : Disposable {
     fun setScopeVariableVisible(channelId: Long, visible: Boolean) {
         synchronized(scopeVariables) {
             val channel = scopeVariables.firstOrNull { it.channelId == channelId } ?: return
-            channel.visible = visible
+            synchronized(bufLock) {
+                if (channel.visible == visible) return
+                channel.visible = visible
+                scopeFrames.invalidate()
+            }
             persistScope()
         }
     }
@@ -2620,29 +2640,92 @@ class AgentService(private val project: Project) : Disposable {
     fun setScopeVariableColor(channelId: Long, color: java.awt.Color) {
         synchronized(scopeVariables) {
             val channel = scopeVariables.firstOrNull { it.channelId == channelId } ?: return
-            channel.customColor = color
+            synchronized(bufLock) {
+                if (channel.customColor == color) return
+                channel.customColor = color
+                scopeFrames.invalidate()
+            }
             persistScope()
         }
     }
 
-    /** 当前下发的示波采样频率（带宽预警用） */
-    @Volatile private var requestedScopeFreqHz = 100.0
-    val currentScopeFreqHz: Double
-        get() = EmbeddedMonitorSettings.scopeFrequencyForSource(requestedScopeFreqHz, settings.scopeSource)
+    val currentScopeFreqHz: Double get() = settings.scopeFrequency()
 
-    fun setScopeFreq(freq: Double) {
+    fun setScopeFreq(freq: Double, source: String = settings.scopeSource) {
         if (disposed) return
-        // 保留 SWD 的频率范围，RTT/UART 的实际请求在 Agent 编码 SELECT 时限幅。
-        requestedScopeFreqHz = EmbeddedMonitorSettings.scopeFrequencyForSource(freq, "swd")
-        scopeBandwidthWarned.set(false)
+        synchronized(scopeConfigLock) {
+            val before = settings.scopeFrequency(source)
+            settings.setScopeFrequency(source, freq)
+            if (source != settings.scopeSource || before == settings.scopeFrequency(source)) return
+            resetRttDiagnostics()
+            scopeBandwidthWarned.set(false)
+        }
+        pushScopeFrequency(source)
+    }
+
+    private fun pushScopeFrequency(source: String) {
         val client = clientRef.get() ?: return
         pushExecutor.execute {
-            if (disposed || clientRef.get() !== client) return@execute
-            val params = JsonObject().apply { addProperty("freq", requestedScopeFreqHz) }
-            client.request("set_scope_freq", params, 5000).whenComplete { reply, error ->
+            val request = synchronized(scopeConfigLock) {
+                if (disposed || clientRef.get() !== client || configuredScopeClient !== client ||
+                    settings.scopeSource != source || configuredScopeSource != source
+                ) return@execute
+                val params = JsonObject().apply { addProperty("freq", settings.scopeFrequency(source)) }
+                client.request("set_scope_freq", params, 5000)
+            }
+            request.whenComplete { reply, error ->
                 if (error != null) log.warn("set_scope_freq 失败", error)
                 else if (reply.get("ok")?.asBoolean != true) {
                     log.warn("set_scope_freq: " + reply.get("error")?.asString)
+                }
+            }
+        }
+    }
+
+    private val rttDiagnosticsInFlight = java.util.concurrent.atomic.AtomicBoolean()
+    private var nextRttDiagnosticsNanos = 0L
+    @Volatile private var rttDiagnostics: Pair<Long, RttScopeDiagnostics>? = null
+    internal val rttScopeDiagnostics: RttScopeDiagnostics?
+        get() = rttDiagnostics?.takeIf { it.first == scopeTargetState.stamp.generation }?.second
+
+    /** Caller holds scopeConfigLock. */
+    private fun resetRttDiagnostics() {
+        scopeConfigRevision++
+        rttDiagnostics = null
+        nextRttDiagnosticsNanos = 0
+    }
+
+    internal fun refreshRttScopeDiagnostics() {
+        val client = clientRef.get() ?: return
+        val (revision, generation, rate) = synchronized(scopeConfigLock) {
+            val now = System.nanoTime()
+            if (disposed || engineState != "running" || settings.scopeSource != "rtt" ||
+                configuredScopeClient !== client || configuredScopeSource != "rtt" ||
+                (nextRttDiagnosticsNanos != 0L && now - nextRttDiagnosticsNanos < 0) ||
+                !rttDiagnosticsInFlight.compareAndSet(false, true)
+            ) return
+            nextRttDiagnosticsNanos = now + 1_000_000_000L
+            Triple(scopeConfigRevision, scopeTargetState.stamp.generation, settings.scopeFrequency("rtt"))
+        }
+        ApplicationManager.getApplication().executeOnPooledThread {
+            client.request("scope_perf", timeoutMs = 2500).whenComplete { reply, error ->
+                try {
+                    val report = if (error == null && reply.get("ok")?.asBoolean == true) {
+                        reply.get("result")?.takeIf { it.isJsonObject }?.asJsonObject?.let {
+                            RttScopeDiagnostics.from(it, rate, generation)
+                        }
+                    } else null
+                    synchronized(scopeConfigLock) {
+                        if (!disposed && clientRef.get() === client && scopeConfigRevision == revision &&
+                            scopeTargetState.stamp.generation == generation
+                        ) {
+                            rttDiagnostics = report?.let { generation to it }
+                            nextRttDiagnosticsNanos = System.nanoTime() +
+                                if (error == null) 1_000_000_000L else 3_000_000_000L
+                        }
+                    }
+                } finally {
+                    rttDiagnosticsInFlight.set(false)
                 }
             }
         }
@@ -2673,7 +2756,7 @@ class AgentService(private val project: Project) : Disposable {
             lastRawTimeSec = -1.0
             isNewEngineSession = true
             lastEmittedTimestampNanos = 0L
-            scopeVersion++
+            scopeFrames.invalidate()
         }
         scopeSampleCounter.set(0)
         scopeErrorCounter.set(0)
@@ -2687,22 +2770,42 @@ class AgentService(private val project: Project) : Disposable {
         val channels: List<ScopeVariable>,
         val samples: Map<Long, List<ScopeSample>>,
         val xAxis: ScopeXAxis?,
+        val stamp: ScopeFrameState.Stamp,
     )
 
-    @Volatile internal var scopeXAxisChannelId: Long? = null
-
-    internal fun scopeSnapshot(freezeSamples: Boolean = false): ScopeSnapshot {
-        val (channels, copy, xChannel) = synchronized(bufLock) {
-            val channels = scopeVariables.toList()
-            val xChannel = channels.firstOrNull { it.channelId == scopeXAxisChannelId }
-            val samples = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
-            for ((id, series) in scopeSeries) samples[id] = if (freezeSamples || xChannel != null) series.freeze() else series
-            Triple(channels, samples, xChannel)
+    internal fun selectScopeXAxis(channelId: Long?): Boolean = synchronized(scopeVariables) {
+        synchronized(bufLock) {
+            val selected = channelId?.takeIf { id -> scopeVariables.any { it.channelId == id } }
+            if (scopeXAxisChannelId == selected) return false
+            scopeXAxisChannelId = selected
+            scopeFrames.invalidate()
         }
-        if (xChannel == null) return ScopeSnapshot(channels, copy, null)
-        val xAxis = ScopeXAxis.project(copy, xChannel)
-        return ScopeSnapshot(channels.filter { it.channelId != xChannel.channelId }, copy, xAxis)
+        persistScope()
+        true
     }
+
+    internal fun scopeSnapshot(projector: ScopeXAxis.Projector? = null): ScopeSnapshot {
+        val samples = LinkedHashMap<Long, List<ScopeSample>>()
+        val (channels, xChannelId, stamp) = synchronized(bufLock) {
+            for ((id, series) in scopeSeries) samples[id] = series.freeze()
+            Triple(scopeVariables.map { it.copy() }, scopeXAxisChannelId, scopeFrames.stamp)
+        }
+        val xChannel = channels.firstOrNull { it.channelId == xChannelId }
+        if (xChannel == null) {
+            projector?.clear()
+            return ScopeSnapshot(channels, samples, null, stamp)
+        }
+        val xAxis = projector?.project(samples, xChannel) ?: ScopeXAxis.project(samples, xChannel)
+        return ScopeSnapshot(channels.filter { it.channelId != xChannel.channelId }, samples, xAxis, stamp)
+    }
+
+    /** Install an immutable frame only if no invalidation can race its delivery to the panel. */
+    internal fun applyScopeFrame(frame: ScopeSnapshot, displayed: ScopeFrameState.Stamp?, render: () -> Unit): Boolean =
+        synchronized(bufLock) {
+            if (!frame.stamp.canReplace(displayed, scopeFrames.stamp)) return@synchronized false
+            render()
+            true
+        }
 
     /** 单通道快照：只克隆该通道序列。轻量查询（如"自适应通道范围"）专用，
      *  避免 scopeSnapshot() 在版本变化时对全通道做整份克隆。 */
@@ -2934,6 +3037,7 @@ class AgentService(private val project: Project) : Disposable {
                 org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project))
             val (generation, targets) = synchronized(bufLock) {
                 if (scopeTargetState.setSuspended(suppress)) {
+                    scopeFrames.invalidate()
                     lastScopeSeqNext = -1L
                     if (suppress) scopeGapPending.addAll(scopeVariables.map { it.channelId })
                 }
@@ -3045,7 +3149,7 @@ class AgentService(private val project: Project) : Disposable {
                     previous.size != next.size || previous.resolved != next.resolved
             }
             if (targetsChanged) advanceScopeGeneration()
-            if (changed) scopeVersion++
+            else if (changed) scopeFrames.invalidate()
         }
         if (changed && persist) persistScope()
         return changed
@@ -3060,6 +3164,7 @@ class AgentService(private val project: Project) : Disposable {
     /** The caller holds bufLock. Discard older batches without counting the change as lost IPC. */
     private fun advanceScopeGeneration() {
         scopeTargetState.invalidate()
+        scopeFrames.invalidate()
         lastScopeSeqNext = -1L
     }
 
@@ -3126,6 +3231,7 @@ class AgentService(private val project: Project) : Disposable {
                     encodingOf(it.format), it.format.name, it.colorIndex, it.visible,
                     it.customColor?.rgb ?: -1,
                     it.expression ?: "", it.expression == null, it.formatOverride, it.declarationFile.orEmpty(),
+                    useAsXAxis = it.channelId == scopeXAxisChannelId,
                 )
             }.toMutableList()
         }

@@ -297,6 +297,12 @@ pub struct RttChannel {
     decoder: FrameDecoder,
 }
 
+impl RttChannel {
+    pub fn bad_frames(&self) -> u32 {
+        self.decoder.bad_frames
+    }
+}
+
 fn read_exact(backend: &mut dyn DebugBackend, addr: u64, len: usize) -> Result<Vec<u8>, String> {
     let bytes = backend.read_bytes(addr, len).map_err(|e| e.to_string())?;
     if bytes.len() != len {

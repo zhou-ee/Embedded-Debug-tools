@@ -447,6 +447,7 @@ impl Session {
                     "uart" => 2u8,
                     other => return Err(format!("未知数据源: {other}（swd / rtt / uart）")),
                 };
+                let rate_hz = p.get("freq").map(|v| v.as_f64().ok_or("无效的 freq")).transpose()?;
                 *self.scope_source.lock() = k;
                 // 保守所有权：UART 命令一旦下发即视为"该引擎可能持有独占
                 // COM"，直到引擎退出（无释放确认事件，不回退）
@@ -467,12 +468,14 @@ impl Session {
                     .unwrap_or(921600);
                 *self.uart_port.lock() = port.clone();
                 *self.uart_baud.lock() = baud;
-                let _ = self.send_cmd(Command::SetScopeSource {
-                    kind: k,
-                    port,
-                    baud,
-                });
-                self.send(response_ok(id, Value::Null));
+                if let Some(rate_hz) = rate_hz {
+                    *self.scope_freq.lock() = Some(rate_hz);
+                    let _ = self.send_cmd(Command::SetScopeSourceWithRate { kind: k, port, baud, rate_hz });
+                    self.send(response_ok(id, serde_json::json!({"rateApplied": true})));
+                } else {
+                    let _ = self.send_cmd(Command::SetScopeSource { kind: k, port, baud });
+                    self.send(response_ok(id, Value::Null));
+                }
             }
             "set_watchpoints" => {
                 let addrs: Vec<u64> =

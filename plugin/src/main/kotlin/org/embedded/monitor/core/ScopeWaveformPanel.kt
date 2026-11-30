@@ -405,7 +405,9 @@ class ScopeWaveformPanel : JPanel() {
     }
 
     fun setSampleRate(rate: Double) {
+        if (currentRateHz == rate) return
         currentRateHz = rate
+        if (!isPaused) needsRepaint = true
     }
 
     /** Current horizontal units per division (seconds on the host time axis). */
@@ -532,17 +534,18 @@ class ScopeWaveformPanel : JPanel() {
 
     private fun recomputeTimeExtremes() {
         // 乱序防御语义不变：全局 min/max 与逐点全扫严格一致。
-        // 生产序列（SampleSeries）携带分块极值，O(块数) 合并；外部构造的
-        // List（如测试注入乱序数据）走逐点全扫回退。
+        // 冻结快照在捕获时保留极值；外部构造的列表仍支持乱序数据。
         var latest = Long.MIN_VALUE
         var earliest = Long.MAX_VALUE
         for (series in data.values) {
-            if (series is SampleSeries) {
-                val r = series.nanosRange()
-                if (r != null) {
-                    if (r.first < earliest) earliest = r.first
-                    if (r.second > latest) latest = r.second
-                }
+            val range = when (series) {
+                is SampleSeries.FrozenSamples -> series.nanosRange
+                is SampleSeries -> series.nanosRange()
+                else -> null
+            }
+            if (range != null) {
+                earliest = minOf(earliest, range.first)
+                latest = maxOf(latest, range.second)
             } else {
                 for (s in series) {
                     if (s.timestampNanos > latest) latest = s.timestampNanos
@@ -589,17 +592,6 @@ class ScopeWaveformPanel : JPanel() {
             else latestTimeSec()
         } else viewEndSec
         return Pair(end - span, end)
-    }
-
-    /** 二分查找：第一个 timestampNanos >= threshold 的索引。 */
-    private fun lowerBound(series: List<ScopeSample>, thresholdNanos: Long): Int {
-        var lo = 0
-        var hi = series.size
-        while (lo < hi) {
-            val mid = (lo + hi) ushr 1
-            if (series[mid].timestampNanos < thresholdNanos) lo = mid + 1 else hi = mid
-        }
-        return lo
     }
 
     private fun sampleValueAt(series: List<ScopeSample>, x: Double): Float? {
@@ -707,8 +699,8 @@ class ScopeWaveformPanel : JPanel() {
             if (!v.visible) continue
             val series = data[v.channelId] ?: continue
             if (series.isEmpty()) continue
-            val startIdx = if (variableAxis) 0 else lowerBound(series, t0Nanos)
-            val endIdx = if (variableAxis) series.size else lowerBound(series, t1Nanos)
+            val startIdx = if (variableAxis) 0 else ScopeSamples.firstAtOrAfter(series, t0Nanos)
+            val endIdx = if (variableAxis) series.size else ScopeSamples.firstAtOrAfter(series, t1Nanos)
             if (startIdx >= endIdx) continue
 
             // 完整遍历可见窗口内的有效采样点，杜绝抽样步长跳步造成的波峰漏判与数值抖动
@@ -1005,8 +997,8 @@ class ScopeWaveformPanel : JPanel() {
     ) {
         val t0Nanos = (t0 * 1e9).toLong()
         val t1Nanos = ((t1 + 1e-9) * 1e9).toLong()
-        val startIdx = lowerBound(series, t0Nanos)
-        val endIdx = lowerBound(series, t1Nanos)
+        val startIdx = ScopeSamples.firstAtOrAfter(series, t0Nanos)
+        val endIdx = ScopeSamples.firstAtOrAfter(series, t1Nanos)
 
         // 包含视野左右各 1 个样本，确保跨像素平滑连接到视窗边缘，避免两端出现空白缺口
         val actualStart = max(0, startIdx - 1)

@@ -89,6 +89,12 @@ pub enum Command {
         port: String,
         baud: u32,
     },
+    SetScopeSourceWithRate {
+        kind: u8,
+        port: String,
+        baud: u32,
+        rate_hz: f64,
+    },
     /// 读回**硬件里实际武装着**的观察点地址（DWT_COMPn + FUNCTIONn 真值）。
     /// 用于让 UI 状态与硬件对齐 —— UI 自己记的列表可能与硬件脱节
     /// （下发失败、外部改寄存器、会话重建），只看本地状态会出现"取消了却还在停"
@@ -1014,6 +1020,11 @@ impl Engine {
                 self.breakpoints = bps;
                 self.apply_breakpoints();
             }
+            Command::SetScopeSourceWithRate { kind, port, baud, rate_hz } => {
+                // Stop the old source first. No sampling or control dispatch runs between these steps.
+                self.handle_command(Command::SetScopeSource { kind, port, baud });
+                self.handle_command(Command::SetScopeFreq(rate_hz));
+            }
             Command::SetScopeSource { kind, port, baud } => {
                 // 幂等守卫：同源同参且 UART 链路健康 = 无操作。插件在
                 // Connected/监督重连时会重发同源设置——此前会发停止、清
@@ -1218,6 +1229,8 @@ impl Engine {
                         .unwrap_or(0),
                     "edtSamplesLost": self.rtt_clock.samples_lost,
                     "edtBadFrames": self.rtt_poller.as_ref().map(|p| p.bad_frames()).unwrap_or(0),
+                    "edtScopeBadFrames": self.rtt_poller.as_ref().map(|p| p.scope.bad_frames()),
+                    "edtScopeSlowDrains": self.rtt_poller.as_ref().map(|p| p.scope.slow_drains),
                     "edtSlowDrains": self.rtt_poller.as_ref().map(|p| {
                         p.scope.slow_drains
                             + p.log.as_ref().map(|c| c.slow_drains).unwrap_or(0)
@@ -1225,6 +1238,10 @@ impl Engine {
                     "edtStopPending": self.edt_stop_pending,
                     "edtScopeTargetDrops": self.edt_target_drops,
                     "edtRateHz": self.rtt_rate_hz,
+                    "edtConfirmedRateHz": self.confirmed_rtt_rate_hz(),
+                    "edtRequestedRateHz": (self.scope_source_kind == 1).then(|| self.edt_requested_rate_hz(self.scope_freq)),
+                    "scopeSourceKind": self.scope_source_kind,
+                    "scopeBindingGeneration": self.scope_generation,
                     "edtChannelCount": self.rtt_config.as_ref().map(|c| c.channel_count),
                     "edtChannelAddresses": self.rtt_config.as_ref().and_then(|c| c.addresses.as_ref()),
                     "edtChannelSizes": self.rtt_config.as_ref().map(|c| &c.sizes),
@@ -2440,6 +2457,15 @@ impl Engine {
         } else {
             edt_source::clamp_sample_rate_hz(freq.round() as u32)
         }
+    }
+
+    fn confirmed_rtt_rate_hz(&self) -> Option<u32> {
+        let config = self.rtt_config.as_ref()?;
+        let poller = self.rtt_poller.as_ref()?;
+        let confirmed = poller.control.is_none()
+            || (!self.rtt_selection_dirty && config.generation == Some(self.rtt_request_generation));
+        (self.scope_source_kind == 1 && !self.scope_targets.is_empty() && config.channel_count > 0 && confirmed)
+            .then_some(config.rate_hz)
     }
 
     fn edt_requested_targets(&self) -> Vec<(u32, u32)> {

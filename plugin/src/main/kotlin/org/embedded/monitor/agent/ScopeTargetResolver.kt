@@ -1,13 +1,38 @@
 package org.embedded.monitor.agent
 
+import java.awt.Color
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ValueFormat
+import org.embedded.monitor.settings.PersistedScopeChannel
 import org.embedded.monitor.watch.WatchExpressionParser
 
 internal typealias ElfSymbolsByName = Map<String, List<SymbolNode>>
 
 /** 用当前 ELF 与当前指针值定位通道；不使用上个固件的绝对地址。 */
 object ScopeTargetResolver {
+    internal fun restoreChannels(saved: List<PersistedScopeChannel>, nextId: () -> Long): Pair<List<ScopeVariable>, Long?> {
+        val restored = saved.map { channel ->
+            val expression = binding(channel.name, channel.address, channel.expression, channel.fixedAddress)
+            ScopeVariable(
+                name = channel.name,
+                address = channel.address,
+                size = channel.size,
+                format = runCatching { ValueFormat.valueOf(channel.format) }.getOrDefault(ValueFormat.U32),
+                colorIndex = channel.colorIndex,
+                visible = channel.visible,
+                customColor = channel.customColorRgb.takeUnless { it == -1 }?.let { Color(it, true) },
+                expression = expression,
+                resolved = expression == null,
+                channelId = nextId(),
+                formatOverride = channel.formatOverride,
+                declarationFile = channel.declarationFile.ifBlank { null },
+            ) to channel.useAsXAxis
+        }.groupBy { (channel, _) ->
+            channel.expression?.let { it to channel.declarationFile?.replace('\\', '/') } ?: channel.address
+        }.values.map { duplicates -> duplicates.firstOrNull { it.second } ?: duplicates.first() }
+        return restored.map { it.first } to restored.singleOrNull { it.second }?.first?.channelId
+    }
+
     fun binding(name: String, address: Long, savedExpression: String = "", fixedAddress: Boolean = false): String? {
         // 旧配置没有绑定类型；SVD 外设/内核寄存器始终是固定 MMIO 地址。
         if (fixedAddress || (savedExpression.isBlank() &&

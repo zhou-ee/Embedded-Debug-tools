@@ -8,7 +8,7 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
-import com.intellij.ui.ColorChooser
+import com.intellij.ui.ColorChooserService
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPanel
@@ -18,9 +18,11 @@ import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import org.embedded.monitor.agent.AgentService
+import org.embedded.monitor.agent.ScopeFrameState
 import org.embedded.monitor.core.ScopePalette
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ScopeWaveformPanel
+import org.embedded.monitor.core.ScopeXAxis
 import org.embedded.monitor.core.ValueFormat
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
 import org.embedded.monitor.settings.ScopeFrequencyField
@@ -338,7 +340,6 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
 
         scopeFrequency.addRateChangeListener { rate ->
-            settings.update { it.scopeFreqHz = rate }
             service.setScopeFreq(rate)
             syncScopeFrequency(settings.scopeSource)
         }
@@ -348,10 +349,11 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         metricsTimer.start()
         tableTimer.start()
         refreshChannelChips()
+        refreshTimeAxisItems()
     }
 
     private fun syncScopeFrequency(kind: String) {
-        scopeFrequency.showRate(kind, settings.scopeFreqHz)
+        scopeFrequency.showRate(kind, settings.scopeFrequency(kind))
     }
 
     private fun buildControls(): JBPanel<JBPanel<*>> {
@@ -611,7 +613,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 val w = width
                 val h = height
                 val arc = JBUI.scale(12)
-                val isDark = UIUtil.isUnderDarcula()
+                val isDark = !JBColor.isBright()
                 val color = ScopePalette.colorForVar(variable)
 
                 // 背景
@@ -731,7 +733,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 val w = width
                 val h = height
                 val arc = JBUI.scale(12)
-                val isDark = UIUtil.isUnderDarcula()
+                val isDark = !JBColor.isBright()
 
                 if (isHovered) {
                     g2.color = if (isDark) Color(0x35, 0x3d, 0x48) else Color(0xe5, 0xec, 0xf6)
@@ -802,7 +804,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         colorMenu.add(JMenuItem("更多自定义颜色...", AllIcons.Actions.Colors).apply {
             addActionListener {
                 val currentColor = ScopePalette.colorForVar(variable)
-                val chosen = ColorChooser.chooseColor(
+                val chosen = ColorChooserService.getInstance().showDialog(
+                    project,
                     this@ScopePanel,
                     "选择通道颜色 - ${variable.name}",
                     currentColor,
@@ -1020,7 +1023,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     private fun exportCsv() {
         ApplicationManager.getApplication().executeOnPooledThread {
-            val frame = service.scopeSnapshot(freezeSamples = true)
+            val frame = service.scopeSnapshot()
             val (vars, snapshot) = frame
             if (vars.isEmpty() || snapshot.isEmpty()) {
                 com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
@@ -1063,14 +1066,16 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
     }
 
-    // 全量快照克隆的在飞标记：30Hz 拉取 × 版本变化即全量 clone（50k×通道数），
-    // 必须挪出 EDT 且防重入堆积
+    private val axisProjector = ScopeXAxis.Projector()
     private val snapshotInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var displayedScopeFrame: ScopeFrameState.Stamp? = null
+    @Volatile private var disposed = false
 
     private fun applyTimeAxisSelection() {
-        service.scopeXAxisChannelId = timeAxisChannels.getOrNull(timeAxisCombo.selectedIndex - 1)?.first
-        waveform.clear()
-        refreshChannelChips()
+        if (service.selectScopeXAxis(timeAxisChannels.getOrNull(timeAxisCombo.selectedIndex - 1)?.first)) {
+            waveform.clear()
+            refreshChannelChips()
+        }
     }
 
     /** Keep the selected time base attached to the channel when its address moves. */
@@ -1096,18 +1101,27 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     private fun refreshWaveform() {
         // 工具窗隐藏时跳过轮询（定时器仅在面板可见时有意义）
-        if (!isShowing()) return
+        if (disposed || !isShowing()) return
         val state = service.engineState
         waveform.setSampleRate(service.actualRateHz)
-        if (snapshotInFlight.compareAndSet(false, true)) {
+        if (service.scopeFrameStamp != displayedScopeFrame && snapshotInFlight.compareAndSet(false, true)) {
             com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
+                var frame: AgentService.ScopeSnapshot? = null
                 try {
-                    val (vars, snap, axis) = service.scopeSnapshot()
-                    com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
-                        if (axis?.channel?.channelId == service.scopeXAxisChannelId) waveform.setFrame(snap, vars, axis)
-                    }
+                    frame = service.scopeSnapshot(axisProjector)
                 } finally {
-                    snapshotInFlight.set(false)
+                    UIUtil.invokeLaterIfNeeded {
+                        try {
+                            val snapshot = frame ?: return@invokeLaterIfNeeded
+                            if (disposed || !isShowing()) return@invokeLaterIfNeeded
+                            val applied = service.applyScopeFrame(snapshot, displayedScopeFrame) {
+                                waveform.setFrame(snapshot.samples, snapshot.channels, snapshot.xAxis)
+                            }
+                            if (applied) displayedScopeFrame = snapshot.stamp
+                        } finally {
+                            snapshotInFlight.set(false)
+                        }
+                    }
                 }
             }
         }
@@ -1120,16 +1134,32 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         if (!isShowing()) return
         syncScopeFrequency(settings.scopeSource)
         val state = service.engineState
+        val isRtt = settings.scopeSource == "rtt"
+        if (isRtt) service.refreshRttScopeDiagnostics()
+        val rtt = if (isRtt) service.rttScopeDiagnostics else null
         val actualHz = service.actualRateHz
         val bufSpan = service.scopeBufferSpanSec()
         val bufHz = service.scopeBufferRateHz()
         val dropped = service.scopeDroppedCount()
         val gaps = service.scopeGapCount()
         val lost = service.scopeTransportLostCount()
-        val targetDrops = service.edtScopeTargetDrops
+        val targetDrops = rtt?.targetDrops ?: service.edtScopeTargetDrops
 
         actualRateLabel.text = String.format(Locale.ROOT, "%.0f Hz", actualHz)
-        if (dropped > 0 || gaps > 0 || lost > 0 || (targetDrops ?: 0) > 0) {
+        if (isRtt) {
+            val invalidLabel = if (rtt?.scopeOnlyCounters == false) "RTT 无效帧（含日志）" else "RTT 无效帧"
+            val slowLabel = if (rtt?.scopeOnlyCounters == false) "RTT 慢排空（含日志）" else "RTT 慢排空"
+            droppedLabel.text = listOf(
+                "目标序号缺样" to rtt?.sampleIndexGaps,
+                "目标丢弃" to targetDrops,
+                "RTT 帧缺口" to rtt?.frameGaps,
+                invalidLabel to rtt?.invalidFrames,
+                slowLabel to rtt?.slowDrains,
+                "IPC 样本缺口" to lost,
+            ).filter { (_, n) -> n != null && n > 0 }.joinToString(" · ") { (label, n) -> "$label $n" }
+            droppedLabel.foreground = JBColor.RED
+            droppedLabel.toolTipText = "RTT 慢排空指单次读取超过 25 ms。帧缺口、无效帧和采样序号缺样可能重叠。"
+        } else if (dropped > 0 || gaps > 0 || lost > 0 || (targetDrops ?: 0) > 0) {
             val targetPart = targetDrops?.let { " · 目标丢弃 $it" } ?: ""
             droppedLabel.text = String.format(
                 Locale.ROOT, "缺样 %d · 空档 %d · 丢帧 %d%s", dropped, gaps, lost, targetPart)
@@ -1137,16 +1167,20 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         } else {
             droppedLabel.text = ""
         }
+        if (!isRtt) droppedLabel.toolTipText = null
 
         val bufText = if (bufSpan > 0) String.format(Locale.ROOT, " (缓冲 %.0fHz/%.1fs)", bufHz, bufSpan) else ""
+        val rateText = if (isRtt) {
+            val confirmed = rtt?.confirmedRateHz?.let { String.format(Locale.ROOT, "%.0f Hz", it) } ?: "待确认"
+            String.format(Locale.ROOT, "设定 %.0f Hz | 固件 %s | 接收 %.1f Hz", scopeFrequency.rateHz, confirmed, actualHz)
+        } else String.format(Locale.ROOT, "目标 %.0f Hz | 实际 %.1f Hz", scopeFrequency.rateHz, actualHz)
         statusLabel.text = when {
             service.watchBindingsSuspended -> if (service.isElfBindingPending) "正在同步固件符号，暂缓采样…"
                 else service.lastAgentError ?: "等待固件符号"
             state == "running" -> String.format(
                 Locale.ROOT,
-                "采样中 | 目标 %.0f Hz | 实际 %.1f Hz%s | 样本 %d | 缺样 %d | 空档 %d | 丢帧 %d | 错误 %d",
-                scopeFrequency.rateHz,
-                actualHz,
+                "采样中 | %s%s | 样本 %d | 缺样 %d | 空档 %d | IPC 样本缺口 %d | 错误 %d",
+                rateText,
                 bufText,
                 service.scopeSampleCount(),
                 dropped,
@@ -1176,6 +1210,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     }
 
     override fun dispose() {
+        disposed = true
         refreshTimer.stop()
         metricsTimer.stop()
         tableTimer.stop()

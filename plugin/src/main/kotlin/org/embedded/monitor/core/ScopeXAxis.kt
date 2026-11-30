@@ -2,6 +2,7 @@ package org.embedded.monitor.core
 
 import java.math.BigDecimal
 import java.math.BigInteger
+import kotlin.math.abs
 
 /** A variable's original values, aligned to other channels by acquisition timestamp. */
 internal class ScopeXAxis private constructor(
@@ -18,41 +19,130 @@ internal class ScopeXAxis private constructor(
         return if (index >= 0) source[index].rawValue(channel.format)?.stripTrailingZeros()?.toPlainString() else null
     }
 
-    companion object {
-        fun project(samples: MutableMap<Long, List<ScopeSample>>, channel: ScopeVariable): ScopeXAxis {
-            val source = samples.remove(channel.channelId).orEmpty()
-            val coordinates = DoubleArray(source.size) { Double.NaN }
-            var origin: BigDecimal? = null
-            var min = 0.0
-            var max = 0.0
-            for (i in source.indices) {
-                val value = source[i].rawValue(channel.format) ?: continue
-                val base = origin ?: value.also { origin = it }
-                val x = (value - base).toDouble()
-                if (!x.isFinite()) continue
-                coordinates[i] = x
-                min = minOf(min, x)
-                max = maxOf(max, x)
+    /** One worker owns this cache. Returned frames contain only immutable sample views. */
+    internal class Projector {
+        private class ChannelProjection {
+            val points = SampleSeries()
+            var processed: ScopeSample? = null
+            var missingX = false
+
+            fun resumeAt(source: List<ScopeSample>): Int {
+                val previous = processed ?: return 0
+                val index = ScopeSamples.firstAtOrAfter(source, previous.timestampNanos)
+                return if (source.getOrNull(index) === previous) index + 1 else -1
             }
 
-            samples.replaceAll { _, series ->
-                var index = 0
-                var missingX = false
-                buildList {
-                    for (sample in series) {
-                        while (index < source.size && source[index].timestampNanos < sample.timestampNanos) index++
-                        val xSample = source.getOrNull(index)
-                        if (xSample == null || xSample.timestampNanos != sample.timestampNanos || !coordinates[index].isFinite()) {
-                            missingX = true
-                            continue
-                        }
-                        add(sample.copy(plotX = coordinates[index], gapBefore = sample.gapBefore || xSample.gapBefore || missingX))
-                        missingX = false
-                    }
+            fun retainedFrom(timestampNanos: Long): List<ScopeSample> {
+                points.dropFrozenBefore(timestampNanos)
+                val frozen = points.freeze()
+                val start = ScopeSamples.firstAtOrAfter(frozen, timestampNanos)
+                return if (start == 0) frozen else frozen.subList(start, frozen.size)
+            }
+        }
+
+        private var key: Pair<Long, ValueFormat>? = null
+        private var origin: BigDecimal? = null
+        private var originTime = Long.MAX_VALUE
+        private var coordinates = ChannelProjection()
+        private val curves = mutableMapOf<Long, ChannelProjection>()
+        private val minima = ArrayDeque<ScopeSample>()
+        private val maxima = ArrayDeque<ScopeSample>()
+
+        fun clear() {
+            key = null
+            origin = null
+            originTime = Long.MAX_VALUE
+            coordinates = ChannelProjection()
+            curves.clear()
+            minima.clear()
+            maxima.clear()
+        }
+
+        fun project(samples: MutableMap<Long, List<ScopeSample>>, channel: ScopeVariable): ScopeXAxis {
+            val source = samples.remove(channel.channelId).orEmpty()
+            val selected = channel.channelId to channel.format
+            var start = coordinates.resumeAt(source)
+            if (key != selected || start < 0) {
+                clear()
+                key = selected
+                start = 0
+            }
+
+            val firstTime = source.firstOrNull()?.timestampNanos ?: Long.MAX_VALUE
+            while (minima.firstOrNull()?.let { it.timestampNanos < firstTime } == true) minima.removeFirst()
+            while (maxima.firstOrNull()?.let { it.timestampNanos < firstTime } == true) maxima.removeFirst()
+            for (i in start until source.size) {
+                val sample = source[i]
+                val value = sample.rawValue(channel.format) ?: continue
+                val base = origin ?: value.also {
+                    origin = it
+                    originTime = sample.timestampNanos
                 }
+                val x = (value - base).toDouble()
+                if (!x.isFinite()) continue
+                val point = sample.copy(plotX = x)
+                coordinates.points.append(point, Int.MAX_VALUE)
+                while (minima.lastOrNull()?.let { it.plotX >= x } == true) minima.removeLast()
+                while (maxima.lastOrNull()?.let { it.plotX <= x } == true) maxima.removeLast()
+                minima.addLast(point)
+                maxima.addLast(point)
+            }
+            coordinates.processed = source.lastOrNull()
+            val retained = coordinates.retainedFrom(firstTime)
+            val min = minima.firstOrNull()?.plotX ?: 0.0
+            val max = maxima.firstOrNull()?.plotX ?: 0.0
+            // Keep the viewport origin stable on ordinary eviction. Rebase if an expired
+            // origin would collapse distinguishable values in the retained window.
+            val resolution = if (channel.format.isInteger) 1.0 else (max - min) * 1e-6
+            val magnitude = maxOf(abs(min), abs(max))
+            val losesPrecision = magnitude > 0 && Math.ulp(magnitude) > resolution
+            if (originTime < firstTime && (retained.isEmpty() || losesPrecision)) {
+                clear()
+                samples[channel.channelId] = source
+                return project(samples, channel)
+            }
+            val through = source.lastOrNull()?.timestampNanos
+            curves.keys.retainAll(samples.keys)
+            samples.replaceAll { id, series ->
+                var curve = curves.getOrPut(id, ::ChannelProjection)
+                var from = curve.resumeAt(series)
+                if (from < 0) {
+                    curve = ChannelProjection()
+                    curves[id] = curve
+                    from = 0
+                }
+                if (through != null) appendCurve(curve, series, from, retained, through)
+                curve.retainedFrom(maxOf(firstTime, series.firstOrNull()?.timestampNanos ?: Long.MAX_VALUE))
             }
             return ScopeXAxis(channel, source, origin ?: BigDecimal.ZERO, min, max)
         }
+
+        private fun appendCurve(
+            curve: ChannelProjection, series: List<ScopeSample>, from: Int,
+            xPoints: List<ScopeSample>, through: Long,
+        ) {
+            val first = series.getOrNull(from) ?: return
+            var xIndex = ScopeSamples.firstAtOrAfter(xPoints, first.timestampNanos)
+            for (i in from until series.size) {
+                val sample = series[i]
+                if (sample.timestampNanos > through) break
+                curve.processed = sample
+                while (xIndex < xPoints.size && xPoints[xIndex].timestampNanos < sample.timestampNanos) xIndex++
+                val point = xPoints.getOrNull(xIndex)
+                if (point == null || point.timestampNanos != sample.timestampNanos) {
+                    curve.missingX = true
+                    continue
+                }
+                curve.points.append(sample.copy(plotX = point.plotX,
+                    gapBefore = sample.gapBefore || point.gapBefore || curve.missingX), Int.MAX_VALUE)
+                curve.missingX = false
+            }
+        }
+    }
+
+    companion object {
+        fun project(samples: MutableMap<Long, List<ScopeSample>>, channel: ScopeVariable): ScopeXAxis =
+            Projector().project(samples, channel)
 
         private fun ScopeSample.rawValue(format: ValueFormat): BigDecimal? {
             val bits = rawBits ?: return null

@@ -30,6 +30,7 @@ data class PersistedScopeChannel(
     var fixedAddress: Boolean = false,
     var formatOverride: Boolean = false,
     var declarationFile: String = "",
+    var useAsXAxis: Boolean = false,
 )
 
 /**
@@ -60,7 +61,11 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
         /** CLion 命中断点/目标暂停时，挂起示波器与实时总线轮询（防 GDB 冲突），仅执行单次快照刷新 */
         var pausePollingOnBreakpoint: Boolean = true,
         var speedHz: Int = 4_000_000,
+        /** Fallback for projects saved before rates were kept per source. */
         var scopeFreqHz: Double = 100.0,
+        var scopeSwdFreqHz: Double = 0.0,
+        var scopeRttFreqHz: Double = 0.0,
+        var scopeUartFreqHz: Double = 0.0,
         /** 手动指定 ELF；空 = 自动探测 */
         var elfOverride: String = "",
         var elfAuto: Boolean = true,
@@ -109,7 +114,23 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
     fun setScopeSerialPort(v: String) { state.scopeSerialPort = v }
     fun setScopeSerialBaud(v: Int) { state.scopeSerialBaud = v }
     val speedHz: Int get() = state.speedHz
-    val scopeFreqHz: Double get() = state.scopeFreqHz
+    fun scopeFrequency(source: String = scopeSource): Double {
+        val saved = when (source) {
+            "rtt" -> state.scopeRttFreqHz
+            "uart" -> state.scopeUartFreqHz
+            else -> state.scopeSwdFreqHz
+        }
+        return scopeFrequencyForSource(saved.takeIf { it.isFinite() && it > 0 } ?: state.scopeFreqHz, source)
+    }
+
+    fun setScopeFrequency(source: String, freq: Double) {
+        val normalized = scopeFrequencyForSource(freq, source)
+        when (source) {
+            "rtt" -> state.scopeRttFreqHz = normalized
+            "uart" -> state.scopeUartFreqHz = normalized
+            else -> state.scopeSwdFreqHz = normalized
+        }
+    }
     val elfOverride: String get() = state.elfOverride
     val elfAuto: Boolean get() = state.elfAuto
     val svdPath: String get() = state.svdPath

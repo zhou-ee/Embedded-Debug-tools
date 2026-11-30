@@ -1104,6 +1104,7 @@ fn rtt_rate_change_sends_only_the_supported_rates() {
     let mut last_generation = e.rtt_request_generation;
     for (requested_hz, expected_hz) in [(250.0, 200), (100.0, 100), (750.0, 500), (800.0, 1000)] {
         e.handle_command(Command::SetScopeFreq(requested_hz));
+        assert_eq!(e.confirmed_rtt_rate_hz(), None);
         e.service_edt_control();
         let (generation, rate) = drain_control_frame(&mut e);
         assert_ne!(generation, last_generation);
@@ -1111,6 +1112,7 @@ fn rtt_rate_change_sends_only_the_supported_rates() {
         e.ingest_scope_edt(vec![raw_config(generation, rate, &targets)]);
         assert!(!e.rtt_selection_dirty);
         assert_eq!(e.rtt_rate_hz, f64::from(expected_hz));
+        assert_eq!(e.confirmed_rtt_rate_hz(), Some(expected_hz));
         last_generation = generation;
     }
 
@@ -1118,6 +1120,23 @@ fn rtt_rate_change_sends_only_the_supported_rates() {
     assert_eq!(e.rtt_request_generation, last_generation);
     assert!(!e.rtt_selection_dirty);
     assert_eq!(e.scope_freq, 5000.0);
+}
+
+#[test]
+fn switching_sources_applies_the_destination_rate() {
+    let (mut e, _, _) = engine(true);
+    for (kind, rate_hz, expected_hz) in [(1, 500.0, 500), (2, 250.0, 250), (0, 2500.0, 1000)] {
+        e.handle_command(Command::SetScopeSourceWithRate {
+            kind,
+            port: String::new(),
+            baud: 921600,
+            rate_hz,
+        });
+        assert_eq!(e.scope_source_kind, kind);
+        assert_eq!(e.scope_freq, rate_hz);
+        assert_eq!(e.edt_requested_rate_hz(e.scope_freq), expected_hz);
+        assert_eq!(e.confirmed_rtt_rate_hz(), None);
+    }
 }
 
 #[test]

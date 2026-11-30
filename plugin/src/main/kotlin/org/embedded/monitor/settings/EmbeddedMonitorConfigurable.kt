@@ -32,6 +32,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
     private val pauseOnBpCheck = JBCheckBox("命中断点暂停时挂起高频轮询（避免干扰 GDB 单步/恢复，仅单次快照刷新）", true)
     private val speedSpinner = javax.swing.JSpinner(javax.swing.SpinnerNumberModel(4_000_000, 100_000, 50_000_000, 100_000))
     private val scopeFrequency = ScopeFrequencyField()
+    private var rateSource = "swd"
     private val watchFreqCombo = com.intellij.openapi.ui.ComboBox(EmbeddedMonitorSettings.VALID_WATCH_FREQS.map { "$it Hz" }.toTypedArray())
     private val elfOverrideField = JBTextField(360)
     private val elfAutoCheck = JBCheckBox("自动从 CLion 构建路径探测 ELF（CMake File API / 构建目录扫描）", true)
@@ -108,7 +109,8 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         autoSwitchCheck.isSelected = s.autoSwitchBackendOnDebug
         pauseOnBpCheck.isSelected = s.pausePollingOnBreakpoint
         speedSpinner.value = s.speedHz
-        scopeFrequency.showRate(s.scopeSource, s.scopeFreqHz)
+        rateSource = s.scopeSource
+        scopeFrequency.showRate(rateSource, settings.scopeFrequency(rateSource))
         watchFreqCombo.selectedItem = "${EmbeddedMonitorSettings.snapWatchFreq(s.watchRefreshFreq)} Hz"
         elfOverrideField.text = s.elfOverride
         elfAutoCheck.isSelected = s.elfAuto
@@ -129,7 +131,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             autoSwitchCheck.isSelected != s.autoSwitchBackendOnDebug ||
             pauseOnBpCheck.isSelected != s.pausePollingOnBreakpoint ||
             (speedSpinner.value as Int) != s.speedHz ||
-            scopeFrequency.rateHz != EmbeddedMonitorSettings.scopeFrequencyForSource(s.scopeFreqHz, s.scopeSource) ||
+            scopeFrequency.rateHz != settings.scopeFrequency(rateSource) ||
             // 两侧都过 snapWatchFreq 归一，避免存量非法值导致"应用"按钮永久点亮
             currentSelectedWatchFreq != EmbeddedMonitorSettings.snapWatchFreq(s.watchRefreshFreq) ||
             elfOverrideField.text != s.elfOverride ||
@@ -157,16 +159,16 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             s.autoSwitchBackendOnDebug = autoSwitchCheck.isSelected
             s.pausePollingOnBreakpoint = pauseOnBpCheck.isSelected
             s.speedHz = speedSpinner.value as Int
-            val displayedFreq = EmbeddedMonitorSettings.scopeFrequencyForSource(s.scopeFreqHz, s.scopeSource)
-            val newFreq = EmbeddedMonitorSettings.scopeFrequencyForSource(scopeFrequency.rateHz, s.scopeSource)
-            if (newFreq != displayedFreq) s.scopeFreqHz = newFreq
             s.watchRefreshFreq = snappedWatchFreq
             s.elfOverride = newElfOverride
             s.elfAuto = newElfAuto
         }
         val svc = runCatching { org.embedded.monitor.agent.AgentService.getInstance(project) }.getOrNull()
         svc?.setWatchFreq(snappedWatchFreq.toDouble())
-        svc?.setScopeFreq(settings.scopeFreqHz)
+        if (scopeFrequency.rateHz != settings.scopeFrequency(rateSource)) {
+            if (svc == null) settings.setScopeFrequency(rateSource, scopeFrequency.rateHz)
+            else svc.setScopeFreq(scopeFrequency.rateHz, rateSource)
+        }
         if (oldPausePolling != pauseOnBpCheck.isSelected) svc?.pushScopeTargets()
         if (svc != null && (newElfOverride != oldElfOverride || newElfAuto != oldElfAuto)) {
             if (newElfOverride.isNotBlank()) {

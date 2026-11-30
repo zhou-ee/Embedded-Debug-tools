@@ -3,14 +3,15 @@ package org.embedded.monitor.watch
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.ActionToolbarPosition
+import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
-import com.intellij.ui.AnActionButton
 import com.intellij.ui.ColoredTreeCellRenderer
 import com.intellij.ui.JBColor
 import com.intellij.ui.SimpleColoredComponent
@@ -830,27 +831,29 @@ class LiveWatchPanel(
             .setRemoveAction {
                 removeSelectedNode()
             }
-            .addExtraAction(object : AnActionButton("启动监视", AllIcons.Actions.Execute) {
+            .addExtraAction(object : DumbAwareAction("启动监视", null, AllIcons.Actions.Execute) {
                 override fun actionPerformed(e: AnActionEvent) = startMonitoring()
-                override fun isEnabled(): Boolean {
+                override fun getActionUpdateThread() = ActionUpdateThread.BGT
+                override fun update(e: AnActionEvent) {
                     val s = service.engineState
-                    return s != "running" && s != "connecting" && s != "halted"
+                    e.presentation.isEnabled = s != "running" && s != "connecting" && s != "halted"
                 }
             })
-            .addExtraAction(object : AnActionButton("停止监视", AllIcons.Actions.Suspend) {
+            .addExtraAction(object : DumbAwareAction("停止监视", null, AllIcons.Actions.Suspend) {
                 override fun actionPerformed(e: AnActionEvent) = service.disconnectEngine()
-                override fun isEnabled(): Boolean {
+                override fun getActionUpdateThread() = ActionUpdateThread.BGT
+                override fun update(e: AnActionEvent) {
                     val s = service.engineState
-                    return s == "running" || s == "halted" || s == "connecting"
+                    e.presentation.isEnabled = s == "running" || s == "halted" || s == "connecting"
                 }
             })
-            .addExtraAction(object : AnActionButton("从符号树添加…", AllIcons.Actions.ListFiles) {
+            .addExtraAction(object : DumbAwareAction("从符号树添加…", null, AllIcons.Actions.ListFiles) {
                 override fun actionPerformed(e: AnActionEvent) = promptPickSymbols()
             })
-            .addExtraAction(object : AnActionButton("ELF 符号表管理…", AllIcons.Nodes.Artifact) {
+            .addExtraAction(object : DumbAwareAction("ELF 符号表管理…", null, AllIcons.Nodes.Artifact) {
                 override fun actionPerformed(e: AnActionEvent) = showElfManagementPopup(e.inputEvent?.component ?: this@LiveWatchPanel)
             })
-            .addExtraAction(object : AnActionButton("全部清空", AllIcons.Actions.Cancel) {
+            .addExtraAction(object : DumbAwareAction("全部清空", null, AllIcons.Actions.Cancel) {
                 override fun actionPerformed(e: AnActionEvent) = service.clearWatches()
             })
 

@@ -26,18 +26,23 @@ object ScopeSamples {
     fun valueAt(series: List<ScopeSample>, timestampNanos: Long): Float? {
         if (series.isEmpty() || timestampNanos < series.first().timestampNanos ||
             timestampNanos > series.last().timestampNanos) return null
+        val i = firstAtOrAfter(series, timestampNanos)
+        val next = series[i]
+        if (next.timestampNanos == timestampNanos) return next.value.takeIf { it.isFinite() }
+        val previous = series.getOrNull(i - 1) ?: return null
+        if (next.gapBefore || !next.value.isFinite() || !previous.value.isFinite()) return null
+        return if (timestampNanos - previous.timestampNanos < next.timestampNanos - timestampNanos)
+            previous.value else next.value
+    }
+
+    internal fun firstAtOrAfter(series: List<ScopeSample>, timestampNanos: Long): Int {
         var lo = 0
         var hi = series.size
         while (lo < hi) {
             val mid = (lo + hi) ushr 1
             if (series[mid].timestampNanos < timestampNanos) lo = mid + 1 else hi = mid
         }
-        val next = series[lo]
-        if (next.timestampNanos == timestampNanos) return next.value.takeIf { it.isFinite() }
-        val previous = series.getOrNull(lo - 1) ?: return null
-        if (next.gapBefore || !next.value.isFinite() || !previous.value.isFinite()) return null
-        return if (timestampNanos - previous.timestampNanos < next.timestampNanos - timestampNanos)
-            previous.value else next.value
+        return lo
     }
 
     /**

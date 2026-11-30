@@ -8,7 +8,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  *
  * 解决快照克隆 GC churn（治本）：旧实现 30-20Hz 全量 ArrayList 克隆
  * （最多 15 万点引用/次，~36MB/s 分配率）引发频繁新生代 GC——整机卡顿。
- * 现在快照直接共享本实例（零拷贝），并发安全由结构保证：
+ * 冻结快照共享不可变的满块，仅复制当前尾块：
  * - 冻结块：写满即冻结为不可变数组，进入 CopyOnWriteArrayList（头淘汰 O(n/块)）；
  * - 尾块：预分配数组 + [volatile] count，append 只写槽位（无结构变更），
  *   JMM 上 volatile count 释放保证槽位写入对无锁读方（EDT 绘制）可见；
@@ -121,6 +121,11 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
         return dropped
     }
 
+    /** Drop expired whole blocks of a projected series without rebuilding its retained samples. */
+    internal fun dropFrozenBefore(timestampNanos: Long) {
+        while (chunks.firstOrNull()?.let { it.maxNanos < timestampNanos } == true) chunks.removeAt(0)
+    }
+
     /** 末样本（含 NaN），空序列返回 null——空档判定用前一时间戳。 */
     fun lastSample(): ScopeSample? {
         val c = tailCount
@@ -151,21 +156,28 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
     override val size: Int
         get() = chunks.size * chunkSize + tailCount
 
-    /** Capture a stable view while the caller holds the same lock used for append. */
-    fun freeze(): List<ScopeSample> {
-        val frozen = chunks.toTypedArray()
-        val remainder = tail.copyOf(tailCount)
-        val frozenSize = frozen.size * chunkSize
-        return object : AbstractList<ScopeSample>(), RandomAccess {
-            override val size: Int = frozenSize + remainder.size
+    internal interface FrozenSamples : List<ScopeSample> {
+        val nanosRange: Pair<Long, Long>?
+    }
 
-            override fun get(index: Int): ScopeSample {
-                java.util.Objects.checkIndex(index, size)
-                return if (index < frozenSize) frozen[index / chunkSize].samples[index % chunkSize]
-                    else checkNotNull(remainder[index - frozenSize])
-            }
+    private class Snapshot(
+        private val blocks: Array<FrozenChunk>,
+        private val remainder: Array<ScopeSample?>,
+        private val chunkSize: Int,
+        override val nanosRange: Pair<Long, Long>?,
+    ) : AbstractList<ScopeSample>(), RandomAccess, FrozenSamples {
+        private val frozenSize = blocks.size * chunkSize
+        override val size = frozenSize + remainder.size
+
+        override fun get(index: Int): ScopeSample {
+            java.util.Objects.checkIndex(index, size)
+            return if (index < frozenSize) blocks[index / chunkSize].samples[index % chunkSize]
+                else checkNotNull(remainder[index - frozenSize])
         }
     }
+
+    /** Capture a stable view while the caller holds the same lock used for append. */
+    fun freeze(): List<ScopeSample> = Snapshot(chunks.toTypedArray(), tail.copyOf(tailCount), chunkSize, nanosRange())
 
     /** 全序列时间戳极值（O(块数)）：乱序数据下与逐点全扫严格一致。 */
     fun nanosRange(): Pair<Long, Long>? {
