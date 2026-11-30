@@ -248,6 +248,47 @@ impl DebugBackend for ProbeRsBackend {
         Ok(buf)
     }
 
+    fn read_mmio(&mut self, addr: u64, width: usize, count: usize) -> Result<Vec<u8>, BackendError> {
+        let mut core = self.core()?;
+        checked_access_len(&core, addr, width * count)?;
+        match width {
+            1 => {
+                let mut data = vec![0; count];
+                core.read_8(addr, &mut data).map_err(Self::map_err)?;
+                Ok(data)
+            }
+            2 => {
+                let mut data = vec![0u16; count];
+                core.read_16(addr, &mut data).map_err(Self::map_err)?;
+                Ok(data.into_iter().flat_map(u16::to_le_bytes).collect())
+            }
+            4 => {
+                let mut data = vec![0u32; count];
+                core.read_32(addr, &mut data).map_err(Self::map_err)?;
+                Ok(data.into_iter().flat_map(u32::to_le_bytes).collect())
+            }
+            8 if core.supports_native_64bit_access() => {
+                let mut data = vec![0u64; count];
+                core.read_64(addr, &mut data).map_err(Self::map_err)?;
+                Ok(data.into_iter().flat_map(u64::to_le_bytes).collect())
+            }
+            _ => Err(BackendError::Transfer(format!("探针不支持 {width} 字节的 MMIO 访问"))),
+        }
+    }
+
+    fn write_mmio(&mut self, addr: u64, width: usize, value: u64) -> Result<(), BackendError> {
+        let mut core = self.core()?;
+        checked_access_len(&core, addr, width)?;
+        match width {
+            1 => core.write_word_8(addr, value as u8),
+            2 => core.write_word_16(addr, value as u16),
+            4 => core.write_word_32(addr, value as u32),
+            8 if core.supports_native_64bit_access() => core.write_word_64(addr, value),
+            _ => return Err(BackendError::Transfer(format!("探针不支持 {width} 字节的 MMIO 访问"))),
+        }
+        .map_err(Self::map_err)
+    }
+
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), BackendError> {
         let mut core = self.core()?;
         // 写路径与读路径同源校验：越界写同样会把探针留在 FAULT 态且可能写坏目标

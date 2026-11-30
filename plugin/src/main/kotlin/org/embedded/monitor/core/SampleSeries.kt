@@ -20,7 +20,9 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
 
     /** 冻结块：不可变样本数组 + 块内时间戳极值（乱序防御语义与全扫严格一致：
      *  全局 min/max = 各块 min/max 与尾块运行极值的合并）。 */
-    private class FrozenChunk(val samples: Array<ScopeSample>, val minNanos: Long, val maxNanos: Long)
+    private class FrozenChunk(val samples: Array<ScopeSample>, val minNanos: Long, val maxNanos: Long) {
+        val xyBlock by lazy(LazyThreadSafetyMode.NONE) { ScopeXYSeries.Block(samples.asList()) }
+    }
 
     private val chunks = CopyOnWriteArrayList<FrozenChunk>()
 
@@ -174,10 +176,34 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
             return if (index < frozenSize) blocks[index / chunkSize].samples[index % chunkSize]
                 else checkNotNull(remainder[index - frozenSize])
         }
+
+        fun xySeriesFrom(start: Int): ScopeXYSeries {
+            val indexed = buildList<ScopeXYSeries.Block> {
+                for (i in (start / chunkSize) until blocks.size) {
+                    val blockStart = i * chunkSize
+                    val first = maxOf(start, blockStart)
+                    add(if (first == blockStart) blocks[i].xyBlock
+                        else ScopeXYSeries.Block(this@Snapshot.subList(first, blockStart + chunkSize)))
+                }
+                val tailStart = maxOf(start, frozenSize)
+                if (tailStart < size) add(ScopeXYSeries.Block(this@Snapshot.subList(tailStart, size)))
+            }
+            return ScopeXYSeries(subList(start, size), indexed)
+        }
     }
 
     /** Capture a stable view while the caller holds the same lock used for append. */
-    fun freeze(): List<ScopeSample> = Snapshot(chunks.toTypedArray(), tail.copyOf(tailCount), chunkSize, nanosRange())
+    fun freeze(): List<ScopeSample> = freezeSnapshot()
+
+    private fun freezeSnapshot(): Snapshot =
+        Snapshot(chunks.toTypedArray(), tail.copyOf(tailCount), chunkSize, nanosRange())
+
+    /** Called by the projection worker. Full blocks keep their index across frames. */
+    internal fun freezeXYFrom(timestampNanos: Long): ScopeXYSeries {
+        dropFrozenBefore(timestampNanos)
+        val snapshot = freezeSnapshot()
+        return snapshot.xySeriesFrom(ScopeSamples.firstAtOrAfter(snapshot, timestampNanos))
+    }
 
     /** 全序列时间戳极值（O(块数)）：乱序数据下与逐点全扫严格一致。 */
     fun nanosRange(): Pair<Long, Long>? {

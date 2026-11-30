@@ -115,6 +115,12 @@ pub enum Command {
         size: usize,
         reply: Sender<Result<Vec<u8>, String>>,
     },
+    Mmio {
+        addr: u64,
+        width: usize,
+        access: MmioAccess,
+        reply: Sender<Result<Vec<u8>, String>>,
+    },
     RequestRegsAndStack,
     /// 示波分段耗时诊断（scope_perf 协议暴露）
     ScopePerf {
@@ -131,6 +137,12 @@ pub enum Command {
     /// 目标侧 _SEGGER_RTT 控制块地址（ELF 提供符号时解析，覆盖 >32KB DTCM/RAM_D1 等场景）
     SetEdtRttCbAddr(Option<u32>),
     Shutdown,
+}
+
+#[derive(Debug)]
+pub enum MmioAccess {
+    Read { count: usize },
+    Write { value: u64 },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1189,6 +1201,27 @@ impl Engine {
                         }
                         Err(e) => Err(e.to_string()),
                     },
+                };
+                let _ = reply.send(result);
+            }
+            Command::Mmio { addr, width, access, reply } => {
+                let result = match self.backend.as_mut() {
+                    None => Err("引擎未连接".to_string()),
+                    Some(backend) => {
+                        let result = match access {
+                            MmioAccess::Read { count } => backend.read_mmio(addr, width, count),
+                            MmioAccess::Write { value } => {
+                                backend.write_mmio(addr, width, value).map(|()| Vec::new())
+                            }
+                        };
+                        result.map_err(|error| {
+                            let message = error.to_string();
+                            if error.is_fatal() {
+                                self.on_backend_error(error);
+                            }
+                            message
+                        })
+                    }
                 };
                 let _ = reply.send(result);
             }

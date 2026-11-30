@@ -70,6 +70,15 @@ pub trait DebugBackend: Send {
     fn read_bytes(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, BackendError>;
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), BackendError>;
 
+    /// Width-specific MMIO. Hardware backends must not retry at a different width.
+    fn read_mmio(&mut self, addr: u64, width: usize, count: usize) -> Result<Vec<u8>, BackendError> {
+        self.read_bytes(addr, width * count)
+    }
+
+    fn write_mmio(&mut self, addr: u64, width: usize, value: u64) -> Result<(), BackendError> {
+        self.write_bytes(addr, &value.to_le_bytes()[..width])
+    }
+
     /// 读取一个 32 位调试寄存器（DEMCR / DWT_* / DFSR / CFSR / HFSR / BFAR）。
     ///
     /// **必须**走 32 位访问：ARMv7-M 的 CoreSight 调试寄存器只接受字访问，

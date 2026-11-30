@@ -587,10 +587,8 @@ class LiveWatchPanel(
     init {
         sourceIndicator.text = "数据源: ${sourceDisplayName(settings.scopeSource)}"
         // 被动跟随：示波器面板切换源时更新指示文本（无交互、不回写设置）
-        service.scopeSourceListeners.add { kind ->
-            java.awt.EventQueue.invokeLater {
-                sourceIndicator.text = "数据源: ${sourceDisplayName(kind)}"
-            }
+        service.addScopeSourceListener(this) { kind ->
+            sourceIndicator.text = "数据源: ${sourceDisplayName(kind)}"
         }
     }
 

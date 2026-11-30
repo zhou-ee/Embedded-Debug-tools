@@ -57,6 +57,7 @@ data class HoverState(
 class ScopeWaveformPanel : JPanel() {
     private var variables: List<ScopeVariable> = emptyList()
     private var data: Map<Long, List<ScopeSample>> = emptyMap()
+    private var xyData: Map<Long, ScopeXYSeries> = emptyMap()
     private var variableXAxis: ScopeXAxis? = null
     private var variableSpan: Double? = null
 
@@ -95,6 +96,11 @@ class ScopeWaveformPanel : JPanel() {
 
     // 游标 A（测距基准）
     private var pinnedCursorTimeSec: Double? = null
+    private data class CursorReading(val atHover: Float?, val atPin: Float?)
+    private data class CursorReadings(
+        val x: Double, val pin: Double?, val tolerance: Double, val readings: Map<Long, CursorReading>,
+    )
+    private var cursorReadings: CursorReadings? = null
 
     // “返回实时” 按钮热区
     private var returnToLiveBounds: Rectangle? = null
@@ -107,6 +113,50 @@ class ScopeWaveformPanel : JPanel() {
 
     /** 悬停读数回调（供变量表 Cursor 列联动）。 */
     var onCursorChange: ((HoverState?) -> Unit)? = null
+    internal var onHorizontalChange: (() -> Unit)? = null
+    internal var onHoverPositionChange: (() -> Unit)? = null
+    internal var onPlotActivated: (() -> Unit)? = null
+    internal var showPlotStatus = true
+    private var linkedCursor: Double? = null
+
+    internal data class HorizontalView(
+        val timeSpan: Double, val variableSpan: Double?, val end: Double,
+        val follow: Boolean, val pinned: Double?,
+    )
+
+    internal fun horizontalView() = HorizontalView(timeSpanSec, variableSpan, viewEndSec, followLatest, pinnedCursorTimeSec)
+
+    internal fun applyHorizontalView(view: HorizontalView) {
+        if (view == horizontalView()) return
+        timeSpanSec = view.timeSpan
+        variableSpan = view.variableSpan
+        viewEndSec = view.end
+        followLatest = view.follow
+        pinnedCursorTimeSec = view.pinned
+        needsRepaint = true
+    }
+
+    internal fun setLinkedCursor(position: Double?) {
+        if (linkedCursor == position) return
+        linkedCursor = position
+        needsRepaint = true
+    }
+
+    internal fun clearHover() {
+        hoverX = -1
+        hoverY = -1
+        linkedCursor = null
+        needsRepaint = true
+    }
+
+    internal fun hoverPosition(): Double? {
+        val width = plotW()
+        if (width <= 0 || hoverX !in marginLeft..(marginLeft + width) ||
+            hoverY !in marginTop..(marginTop + plotH())
+        ) return null
+        val (left, right) = timeRange()
+        return left + ((hoverX - marginLeft).toDouble() / width) * (right - left)
+    }
 
     /** 真实采样率（Hz），由外部更新，用于右上角状态显示。 */
     private var currentRateHz: Double = 0.0
@@ -141,6 +191,16 @@ class ScopeWaveformPanel : JPanel() {
         repaintTimer.stop()
     }
 
+    override fun addNotify() {
+        super.addNotify()
+        repaintTimer.start()
+    }
+
+    override fun removeNotify() {
+        repaintTimer.stop()
+        super.removeNotify()
+    }
+
     private val marginLeft = 68
     private val marginTop = 20
     private val marginRight = 18
@@ -155,10 +215,9 @@ class ScopeWaveformPanel : JPanel() {
         border = BorderFactory.createLineBorder(JBColor.border())
         preferredSize = Dimension(640, 360)
         isFocusable = true
-        repaintTimer.start()
-
         val mouse = object : MouseAdapter() {
             override fun mousePressed(e: MouseEvent) {
+                onPlotActivated?.invoke()
                 if (e.button == MouseEvent.BUTTON1) {
                     // 优先检查是否点击了“返回实时”按钮
                     if (!followLatest && returnToLiveBounds?.contains(e.point) == true) {
@@ -195,6 +254,7 @@ class ScopeWaveformPanel : JPanel() {
                     val minEnd = earliestTimeSec() + span * 0.05
                     val maxEnd = latestTimeSec()
                     viewEndSec = viewEndSec.coerceIn(minEnd, max(minEnd, maxEnd))
+                    onHorizontalChange?.invoke()
                 }
 
                 // Y 轴拖拽：平移数值视窗，自动关闭 autoRange
@@ -214,6 +274,7 @@ class ScopeWaveformPanel : JPanel() {
                 hoverX = e.x
                 hoverY = e.y
                 onCursorChange?.invoke(buildHoverState(e.x, e.y))
+                onHoverPositionChange?.invoke()
                 needsRepaint = true
             }
 
@@ -230,6 +291,7 @@ class ScopeWaveformPanel : JPanel() {
                 hoverY = e.y
                 updateCursorForHover(e.x, e.y)
                 onCursorChange?.invoke(buildHoverState(e.x, e.y))
+                onHoverPositionChange?.invoke()
                 needsRepaint = true
             }
 
@@ -238,12 +300,14 @@ class ScopeWaveformPanel : JPanel() {
                 hoverY = -1
                 cursor = Cursor.getDefaultCursor()
                 onCursorChange?.invoke(null)
+                onHoverPositionChange?.invoke()
                 needsRepaint = true
             }
 
             override fun mouseWheelMoved(e: MouseWheelEvent) {
                 val delta = e.preciseWheelRotation
                 if (delta == 0.0) return
+                onPlotActivated?.invoke()
                 val factor = if (delta > 0) 1.25 else 0.8
 
                 // Shift+滚轮 或 鼠标位于 Y 轴标签区（左侧 marginLeft 内）：纵向缩放（围绕光标处数值）
@@ -272,9 +336,11 @@ class ScopeWaveformPanel : JPanel() {
                         val maxEnd = latestTimeSec()
                         viewEndSec = viewEndSec.coerceIn(minEnd, max(minEnd, maxEnd))
                     }
+                    onHorizontalChange?.invoke()
                 }
 
                 if (hoverX >= 0) onCursorChange?.invoke(buildHoverState(hoverX, hoverY))
+                onHoverPositionChange?.invoke()
                 needsRepaint = true
             }
 
@@ -287,6 +353,8 @@ class ScopeWaveformPanel : JPanel() {
                     val plotW = plotW()
                     if (plotW > 0 && e.x in marginLeft..(marginLeft + plotW)) {
                         pinnedCursorTimeSec = t0 + ((e.x - marginLeft).toDouble() / plotW) * (t1 - t0)
+                        onHorizontalChange?.invoke()
+                        onHoverPositionChange?.invoke()
                         needsRepaint = true
                     }
                 }
@@ -309,7 +377,10 @@ class ScopeWaveformPanel : JPanel() {
 
     fun setFrame(data: Map<Long, List<ScopeSample>>, variables: List<ScopeVariable>) = setFrame(data, variables, null)
 
-    internal fun setFrame(data: Map<Long, List<ScopeSample>>, variables: List<ScopeVariable>, xAxis: ScopeXAxis?) {
+    internal fun setFrame(
+        data: Map<Long, List<ScopeSample>>, variables: List<ScopeVariable>, xAxis: ScopeXAxis?,
+        sharedTimeBounds: Pair<Long, Long>? = null,
+    ) {
         val previous = variableXAxis
         val axisChanged = previous?.channel?.channelId != xAxis?.channel?.channelId ||
             previous?.channel?.format != xAxis?.channel?.format
@@ -325,8 +396,18 @@ class ScopeWaveformPanel : JPanel() {
         }
         variableXAxis = xAxis
         this.data = data
+        xyData = if (xAxis == null) emptyMap() else data.mapValues { (_, series) ->
+            series as? ScopeXYSeries ?: ScopeXYSeries.index(series)
+        }
         this.variables = variables
-        if (xAxis == null) recomputeTimeExtremes()
+        cursorReadings = null
+        if (xAxis == null) {
+            if (sharedTimeBounds == null) recomputeTimeExtremes()
+            else {
+                cachedEarliestNanos = sharedTimeBounds.first
+                cachedLatestNanos = sharedTimeBounds.second
+            }
+        }
         if (axisChanged) resetView()
         if (!isPaused) {
             needsRepaint = true
@@ -335,9 +416,11 @@ class ScopeWaveformPanel : JPanel() {
 
     fun clear() {
         data = emptyMap()
+        xyData = emptyMap()
         variables = emptyList()
         variableXAxis = null
         variableSpan = null
+        cursorReadings = null
         cachedLatestNanos = Long.MIN_VALUE
         cachedEarliestNanos = Long.MAX_VALUE
         viewEndSec = 0.0
@@ -346,12 +429,14 @@ class ScopeWaveformPanel : JPanel() {
         autoRangeNeedsImmediateFit = true
         autoRangeShrinkHoldDeadline = 0L
         pinnedCursorTimeSec = null
+        linkedCursor = null
         hoverX = -1
         hoverY = -1
         returnToLiveBounds = null
         onFollowChange?.invoke(true)
         onAutoRangeChange?.invoke(true)
         onCursorChange?.invoke(null)
+        onHorizontalChange?.invoke()
         needsRepaint = true
     }
 
@@ -365,6 +450,7 @@ class ScopeWaveformPanel : JPanel() {
             viewEndSec = latestTimeSec()
         }
         onFollowChange?.invoke(follow)
+        onHorizontalChange?.invoke()
         needsRepaint = true
     }
 
@@ -401,6 +487,8 @@ class ScopeWaveformPanel : JPanel() {
         hoverX = -1
         hoverY = -1
         onCursorChange?.invoke(null)
+        onHorizontalChange?.invoke()
+        onHoverPositionChange?.invoke()
         needsRepaint = true
     }
 
@@ -414,7 +502,10 @@ class ScopeWaveformPanel : JPanel() {
     fun timePerDivision(): Double = horizontalSpan() / V_DIVS
 
     fun setTimePerDivision(value: Double) {
-        if (value.isFinite() && value > 0) setHorizontalSpan(value * V_DIVS)
+        if (value.isFinite() && value > 0) {
+            setHorizontalSpan(value * V_DIVS)
+            onHorizontalChange?.invoke()
+        }
         needsRepaint = true
     }
 
@@ -487,6 +578,8 @@ class ScopeWaveformPanel : JPanel() {
             menu.add(JMenuItem("在此放置标记游标 A (${formatPosition(clickT)})").apply {
                 addActionListener {
                     pinnedCursorTimeSec = clickT
+                    onHorizontalChange?.invoke()
+                    onHoverPositionChange?.invoke()
                     needsRepaint = true
                 }
             })
@@ -495,6 +588,8 @@ class ScopeWaveformPanel : JPanel() {
             menu.add(JMenuItem("清除标记游标 A").apply {
                 addActionListener {
                     pinnedCursorTimeSec = null
+                    onHorizontalChange?.invoke()
+                    onHoverPositionChange?.invoke()
                     needsRepaint = true
                 }
             })
@@ -594,18 +689,25 @@ class ScopeWaveformPanel : JPanel() {
         return Pair(end - span, end)
     }
 
-    private fun sampleValueAt(series: List<ScopeSample>, x: Double): Float? {
-        if (variableXAxis == null) return ScopeSamples.valueAt(series, (x * 1e9).toLong())
-        var nearest: Float? = null
-        var distance = horizontalSpan() * (6.0 / max(1, plotW()))
-        for (sample in series) {
-            val dx = abs(sample.plotX - x)
-            if (dx <= distance && sample.value.isFinite()) {
-                nearest = sample.value
-                distance = dx
+    private fun readingsAt(x: Double): Map<Long, CursorReading> {
+        val pin = pinnedCursorTimeSec
+        val tolerance = if (variableXAxis != null) horizontalSpan() * (6.0 / max(1, plotW())) else 0.0
+        cursorReadings?.let {
+            if (it.x == x && it.pin == pin && it.tolerance == tolerance) return it.readings
+        }
+        val readings = buildMap {
+            for (variable in variables) {
+                if (!variable.visible) continue
+                val series = data[variable.channelId] ?: continue
+                val xySeries = xyData[variable.channelId]
+                fun read(at: Double): Float? = if (xySeries == null) {
+                    ScopeSamples.valueAt(series, (at * 1e9).toLong())
+                } else xySeries.nearestValue(at, tolerance)
+                put(variable.channelId, CursorReading(read(x), pin?.let(::read)))
             }
         }
-        return nearest
+        cursorReadings = CursorReadings(x, pin, tolerance, readings)
+        return readings
     }
 
     /**
@@ -697,16 +799,21 @@ class ScopeWaveformPanel : JPanel() {
 
         for (v in variables) {
             if (!v.visible) continue
+            if (variableAxis) {
+                val (low, high) = xyData[v.channelId]?.valueRange(t0, t1) ?: continue
+                minVal = minOf(minVal, low)
+                maxVal = maxOf(maxVal, high)
+                continue
+            }
             val series = data[v.channelId] ?: continue
             if (series.isEmpty()) continue
-            val startIdx = if (variableAxis) 0 else ScopeSamples.firstAtOrAfter(series, t0Nanos)
-            val endIdx = if (variableAxis) series.size else ScopeSamples.firstAtOrAfter(series, t1Nanos)
+            val startIdx = ScopeSamples.firstAtOrAfter(series, t0Nanos)
+            val endIdx = ScopeSamples.firstAtOrAfter(series, t1Nanos)
             if (startIdx >= endIdx) continue
 
             // 完整遍历可见窗口内的有效采样点，杜绝抽样步长跳步造成的波峰漏判与数值抖动
             for (i in startIdx until endIdx) {
                 val sample = series[i]
-                if (variableAxis && (sample.plotX < t0 || sample.plotX > t1)) continue
                 val valF = sample.value
                 if (!valF.isNaN()) {
                     val d = valF.toDouble()
@@ -912,10 +1019,12 @@ class ScopeWaveformPanel : JPanel() {
             // --- 曲线（带裁切）---
             g2.clipRect(marginLeft, marginTop, plotW, plotH)
             val visibleVars = variables.filter { it.visible && it.resolved }
+            val clipPadding = (3.0 / plotW) * dt
             for (variable in visibleVars) {
                 val series = data[variable.channelId] ?: continue
                 if (variableXAxis != null) {
-                    drawVariableCurve(g2, series, variable, dark, ::xOf, ::yOf)
+                    val xySeries = xyData.getValue(variable.channelId)
+                    drawVariableCurve(g2, xySeries, t0 - clipPadding, t0 + dt + clipPadding, variable, dark, ::xOf, ::yOf)
                 } else if (series.size >= 2) {
                     drawCurve(g2, series, t0, t1, plotW, plotH, dark, variable, ::xOf, ::yOf)
                 }
@@ -926,7 +1035,21 @@ class ScopeWaveformPanel : JPanel() {
             drawPinnedCursorA(g2, t0, t1, plotW, plotH, dark, ::xOf)
 
             // --- 悬停十字线与游标浮层 ---
-            drawHoverOverlay(g2, t0, t1, plotW, plotH, dark, visibleVars, ::xOf, ::yOf)
+            drawHoverOverlay(g2, t0, t1, plotW, plotH, dark, visibleVars, ::yOf)
+            linkedCursor?.takeIf { it in t0..t1 }?.let { x ->
+                val pixel = xOf(x).toInt()
+                g2.color = if (dark) Color(255, 200, 60, 150) else Color(180, 120, 20, 160)
+                g2.stroke = BasicStroke(1f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_BEVEL, 0f, floatArrayOf(4f, 4f), 0f)
+                g2.drawLine(pixel, marginTop, pixel, marginTop + plotH)
+                val readings = readingsAt(x)
+                for (variable in visibleVars) {
+                    val value = readings[variable.channelId]?.atHover ?: continue
+                    val y = yOf(value.toDouble()).toInt()
+                    if (y !in marginTop..(marginTop + plotH)) continue
+                    g2.color = ScopePalette.colorForVar(variable)
+                    g2.fillOval(pixel - 3, y - 3, 6, 6)
+                }
+            }
 
             // --- 通道图例（大窗体开启时自绘；默认由底部紧凑通道芯片栏承载）---
             if (showInCanvasLegend && plotW > 450 && plotH > 240) {
@@ -934,8 +1057,10 @@ class ScopeWaveformPanel : JPanel() {
             }
 
             // --- 状态胶囊 & “返回实时” 交互按钮 ---
-            drawStatusPill(g2, dark, textColor, plotW)
-            drawReturnToLiveButton(g2, dark, plotW)
+            if (showPlotStatus) {
+                drawStatusPill(g2, dark, textColor, plotW)
+                drawReturnToLiveButton(g2, dark, plotW)
+            } else returnToLiveBounds = null
 
         } finally {
             g2.dispose()
@@ -943,9 +1068,14 @@ class ScopeWaveformPanel : JPanel() {
     }
 
     private fun drawVariableCurve(
-        g: Graphics2D, series: List<ScopeSample>, variable: ScopeVariable, dark: Boolean,
+        g: Graphics2D, series: ScopeXYSeries, left: Double, right: Double, variable: ScopeVariable, dark: Boolean,
         xOf: (Double) -> Double, yOf: (Double) -> Double,
     ) {
+        val contextPoints = when (displayMode) {
+            DisplayMode.SCATTER -> 0
+            DisplayMode.SMOOTH -> 2
+            else -> 1
+        }
         val color = ScopePalette.colorForVar(variable)
         g.color = if (dark) color else color.darker()
         g.stroke = BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
@@ -958,28 +1088,32 @@ class ScopeWaveformPanel : JPanel() {
             if (points > 1 && displayMode == DisplayMode.SMOOTH) path.lineTo(previousX, previousY)
             points = 0
         }
-        for (sample in series) {
-            if (sample.gapBefore || !sample.value.isFinite()) finishSegment()
-            if (!sample.value.isFinite()) continue
-            val x = xOf(sample.plotX).coerceIn(-1e6, width + 1e6)
-            val y = yOf(sample.value.toDouble()).coerceIn(-5000.0, height + 5000.0)
-            if (displayMode == DisplayMode.SCATTER) {
-                if (x in 0.0..width.toDouble()) g.fillOval(x.toInt() - 2, y.toInt() - 2, 4, 4)
-                continue
-            }
-            if (points == 0) path.moveTo(x, y) else when (displayMode) {
-                DisplayMode.STEP -> {
-                    path.lineTo(x, previousY)
-                    path.lineTo(x, y)
+        for (range in series.visibleRanges(left, right, contextPoints)) {
+            for (index in range) {
+                val sample = series[index]
+                val valid = sample.value.isFinite() && sample.plotX.isFinite()
+                if (sample.gapBefore || !valid) finishSegment()
+                if (!valid) continue
+                val x = xOf(sample.plotX).coerceIn(-1e6, width + 1e6)
+                val y = yOf(sample.value.toDouble()).coerceIn(-5000.0, height + 5000.0)
+                if (displayMode == DisplayMode.SCATTER) {
+                    if (x in 0.0..width.toDouble()) g.fillOval(x.toInt() - 2, y.toInt() - 2, 4, 4)
+                    continue
                 }
-                DisplayMode.SMOOTH -> path.quadTo(previousX, previousY, (previousX + x) / 2, (previousY + y) / 2)
-                else -> path.lineTo(x, y)
+                if (points == 0) path.moveTo(x, y) else when (displayMode) {
+                    DisplayMode.STEP -> {
+                        path.lineTo(x, previousY)
+                        path.lineTo(x, y)
+                    }
+                    DisplayMode.SMOOTH -> path.quadTo(previousX, previousY, (previousX + x) / 2, (previousY + y) / 2)
+                    else -> path.lineTo(x, y)
+                }
+                previousX = x
+                previousY = y
+                points++
             }
-            previousX = x
-            previousY = y
-            points++
+            finishSegment()
         }
-        finishSegment()
         g.draw(path)
     }
 
@@ -1162,11 +1296,11 @@ class ScopeWaveformPanel : JPanel() {
         plotH: Int,
         dark: Boolean,
         visibleVars: List<ScopeVariable>,
-        xOf: (Double) -> Double,
         yOf: (Double) -> Double,
     ) {
         if (hoverX < marginLeft || hoverX > marginLeft + plotW || hoverY < marginTop || hoverY > marginTop + plotH) return
         val tHover = t0 + ((hoverX - marginLeft).toDouble() / plotW) * (t1 - t0)
+        val readings = readingsAt(tHover)
 
         // 十字线
         val crossColor = if (dark) Color(255, 200, 60, 150) else Color(180, 120, 20, 160)
@@ -1177,8 +1311,7 @@ class ScopeWaveformPanel : JPanel() {
 
         // 各通道取样点高亮圆点
         for (variable in visibleVars) {
-            val series = data[variable.channelId] ?: continue
-            val valF = sampleValueAt(series, tHover) ?: continue
+            val valF = readings[variable.channelId]?.atHover ?: continue
             val sy = yOf(valF.toDouble())
             if (sy >= marginTop && sy <= marginTop + plotH) {
                 g2.color = ScopePalette.colorForVar(variable)
@@ -1189,7 +1322,7 @@ class ScopeWaveformPanel : JPanel() {
         }
 
         // 浮动数值 HUD 卡片（支持测距 dt、频率与各通道 dV）
-        drawHoverTipCard(g2, tHover, plotW, plotH, dark, visibleVars)
+        drawHoverTipCard(g2, tHover, plotW, plotH, dark, visibleVars, readings)
     }
 
     private fun drawHoverTipCard(
@@ -1199,6 +1332,7 @@ class ScopeWaveformPanel : JPanel() {
         plotH: Int,
         dark: Boolean,
         visibleVars: List<ScopeVariable>,
+        readings: Map<Long, CursorReading>,
     ) {
         val lines = mutableListOf<TipLine>()
         val tA = pinnedCursorTimeSec
@@ -1212,9 +1346,7 @@ class ScopeWaveformPanel : JPanel() {
                 else String.format(Locale.ROOT, "dt = %+.4fs  (f = %.1f Hz)", dt, freq)
             lines.add(TipLine(distance, Color(0xFF, 0xFF, 0x80)))
             for (v in visibleVars) {
-                val series = data[v.channelId] ?: continue
-                val valB = sampleValueAt(series, tHover)
-                val valA = sampleValueAt(series, tA)
+                val (valB, valA) = readings[v.channelId] ?: continue
                 val color = ScopePalette.colorForVar(v)
                 val valStr = if (valB != null) formatValue(valB) else "-"
                 val deltaStr = if (valA != null && valB != null) String.format(Locale.ROOT, " [d%+.4f]", valB - valA) else ""
@@ -1224,8 +1356,7 @@ class ScopeWaveformPanel : JPanel() {
             val name = variableXAxis?.channel?.name ?: "t"
             lines.add(TipLine("$name = ${formatPosition(tHover)}", if (dark) Color(0xD0, 0xD7, 0xDE) else Color(0x33, 0x3D, 0x47)))
             for (v in visibleVars) {
-                val series = data[v.channelId] ?: continue
-                val valB = sampleValueAt(series, tHover)
+                val valB = (readings[v.channelId] ?: continue).atHover
                 val color = ScopePalette.colorForVar(v)
                 val valStr = if (valB != null) formatValue(valB) else "-"
                 lines.add(TipLine("${v.name}: $valStr", color))
@@ -1365,16 +1496,15 @@ class ScopeWaveformPanel : JPanel() {
         val values = mutableListOf<Pair<String, Float>>()
         val deltas = mutableListOf<Pair<String, Float>>()
         val tA = pinnedCursorTimeSec
+        val readings = readingsAt(tHover)
 
         for (v in variables.filter { it.visible }) {
-            val series = data[v.channelId] ?: continue
-            val valB = sampleValueAt(series, tHover) ?: Float.NaN
+            val reading = readings[v.channelId] ?: continue
+            val valB = reading.atHover ?: Float.NaN
             values.add(v.name to valB)
-            if (tA != null) {
-                val valA = sampleValueAt(series, tA)
-                if (valA != null && !valB.isNaN()) {
-                    deltas.add(v.name to (valB - valA))
-                }
+            val valA = reading.atPin
+            if (valA != null && !valB.isNaN()) {
+                deltas.add(v.name to (valB - valA))
             }
         }
 

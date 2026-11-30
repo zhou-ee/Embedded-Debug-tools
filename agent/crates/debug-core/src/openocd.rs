@@ -499,6 +499,38 @@ impl DebugBackend for OpenOcdBackend {
         Ok(bytes)
     }
 
+    fn read_mmio(&mut self, addr: u64, width: usize, count: usize) -> Result<Vec<u8>, BackendError> {
+        let bits = width * 8;
+        let response = self.tcl(&format!("read_memory 0x{addr:x} {bits} {count}"))?;
+        let values: Option<Vec<u64>> = response
+            .trim()
+            .trim_matches(|c| c == '{' || c == '}')
+            .split_whitespace()
+            .map(|token| match token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")) {
+                Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                None => token.parse().ok(),
+            })
+            .collect();
+        match values {
+            Some(values)
+                if values.len() == count && values.iter().all(|value| width == 8 || *value < (1u64 << bits)) => Ok(values
+                .into_iter()
+                .flat_map(|value| value.to_le_bytes().into_iter().take(width))
+                .collect()),
+            _ => Err(BackendError::Transfer(response)),
+        }
+    }
+
+    fn write_mmio(&mut self, addr: u64, width: usize, value: u64) -> Result<(), BackendError> {
+        let bits = width * 8;
+        let response = self.tcl(&format!("write_memory 0x{addr:x} {bits} {{0x{value:x}}}"))?;
+        if response.trim().is_empty() {
+            Ok(())
+        } else {
+            Err(BackendError::Transfer(response))
+        }
+    }
+
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), BackendError> {
         if data.is_empty() {
             return Ok(());
@@ -1180,6 +1212,35 @@ mod tests {
         assert!(frames[1].0 >= frames[0].0);
         assert!(frames.iter().all(|(_, blocks)| blocks.len() == 1 && blocks[0].is_empty()));
         backend.stream = None;
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn mmio_preserves_access_width_and_does_not_retry_failed_reads() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for (request, reply) in [
+                ("read_memory 0x40000000 16 2\x1a", "0x1234 0xABCD\x1a"),
+                ("read_memory 0x40000008 32 1\x1a", "read_memory: failed\x1a"),
+                ("write_memory 0x40000008 32 {0x80000000}\x1a", "\x1a"),
+            ] {
+                let mut command = Vec::new();
+                reader.read_until(super::FRAME, &mut command).unwrap();
+                assert_eq!(command, request.as_bytes());
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let mut backend = super::OpenOcdBackend::new("unused".into(), "".into(), None, 4_000_000);
+        let stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        backend.stream = Some(BufReader::new(stream));
+        assert_eq!(backend.read_mmio(0x40000000, 2, 2).unwrap(), [0x34, 0x12, 0xCD, 0xAB]);
+        assert!(backend.read_mmio(0x40000008, 4, 1).is_err());
+        backend.write_mmio(0x40000008, 4, 1 << 31).unwrap();
         worker.join().unwrap();
     }
 

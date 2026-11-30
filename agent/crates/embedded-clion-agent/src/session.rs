@@ -11,12 +11,13 @@ use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use debug_core::probe;
 use debug_core::{BackendKind, ConnectParams, TargetState};
 use elf_info::ElfIndex;
-use monitor::{bandwidth, Command, Event, MemTarget, MonitorHandle, ScopeTarget};
+use monitor::{bandwidth, Command, Event, MemTarget, MmioAccess, MonitorHandle, ScopeTarget};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,7 @@ const READ_MEM_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_MEM_MAX: usize = 64 * 1024;
 /// 同步写内存超时：正常 <10ms；给满 2s 覆盖引擎忙于示波突发的窗口
 const WRITE_MEM_TIMEOUT: Duration = Duration::from_secs(2);
+const SCOPE_PERF_TIMEOUT: Duration = Duration::from_secs(2);
 /// 单行请求长度上限：超限视为协议错误并断开。elf_load 的变量树下发由
 /// agent → 插件方向承载，上行请求（targets 列表等）远小于此值
 const MAX_LINE_LEN: usize = 4 * 1024 * 1024;
@@ -81,6 +83,7 @@ pub struct Session {
     pump_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     watch_freq: Mutex<Option<f64>>,
     scope_freq: Mutex<Option<f64>>,
+    scope_perf_in_flight: Arc<AtomicBool>,
     watch_targets: Mutex<Option<Vec<MemTarget>>>,
     scope_targets: Mutex<Option<(Vec<ScopeTarget>, Option<u64>)>>,
     /// 用户武装的 DWT 数据观察点（跨引擎重启持久，engine_connect 重发）
@@ -117,6 +120,7 @@ impl Session {
             pump_join: Mutex::new(None),
             watch_freq: Mutex::new(None),
             scope_freq: Mutex::new(None),
+            scope_perf_in_flight: Arc::new(AtomicBool::new(false)),
             watch_targets: Mutex::new(None),
             scope_targets: Mutex::new(None),
             watchpoints: Mutex::new(Vec::new()),
@@ -365,7 +369,7 @@ impl Session {
         true
     }
 
-    /// 同步方法分发；慢操作（elf_load）在内部子线程自行回响应。
+    /// 分发方法；异步查询在后台发送响应。
     fn dispatch(&self, req: &Request) -> Result<(), String> {
         let id = req.id;
         let p = &req.params;
@@ -564,20 +568,8 @@ impl Session {
                     Err(_) => return Err("写内存超时（引擎忙或未连接）".to_string()),
                 }
             }
-            "scope_perf" => {
-                let cmd_tx = self
-                    .shared.cmd_slot
-                    .lock()
-                    .clone()
-                    .ok_or("引擎未启动，先调用 connect")?;
-                let (reply_tx, reply_rx) = bounded(1);
-                let _ = cmd_tx.send(Command::ScopePerf { reply: reply_tx });
-                match reply_rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                    Ok(Ok(v)) => self.send(response_ok(id, v)),
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => return Err("scope_perf 超时".to_string()),
-                }
-            }
+            "read_mmio" | "write_mmio" => self.mmio(id, req.method == "write_mmio", p)?,
+            "scope_perf" => self.scope_perf_async(id)?,
             "set_poll_suppression" => {
                 let enabled = p
                     .get("enabled")
@@ -696,6 +688,89 @@ impl Session {
 
     fn send(&self, line: String) {
         let _ = self.writer.send(line);
+    }
+
+    fn mmio(&self, id: u64, write: bool, params: &Value) -> Result<(), String> {
+        let addr = params.get("addr").and_then(Value::as_u64).ok_or("缺少 addr")?;
+        let width = params
+            .get("width")
+            .and_then(Value::as_u64)
+            .filter(|width| matches!(width, 1 | 2 | 4 | 8))
+            .ok_or("无效的寄存器访问宽度")?;
+        if !addr.is_multiple_of(width) {
+            return Err("寄存器地址与访问宽度未对齐".into());
+        }
+        let count = if write {
+            1
+        } else {
+            params
+                .get("count")
+                .and_then(Value::as_u64)
+                .filter(|count| *count > 0 && *count <= 1024 / width)
+                .ok_or("无效的寄存器读取数量")?
+        };
+        validate_mem_range(addr, width * count)?;
+        let access = if write {
+            let value = params
+                .get("value")
+                .and_then(Value::as_str)
+                .and_then(|value| u64::from_str_radix(value, 16).ok())
+                .filter(|value| width == 8 || *value < (1u64 << (width * 8)))
+                .ok_or("寄存器写入值超出访问宽度")?;
+            MmioAccess::Write { value }
+        } else {
+            MmioAccess::Read { count: count as usize }
+        };
+        let (reply_tx, reply_rx) = bounded(1);
+        self.send_cmd(Command::Mmio { addr, width: width as usize, access, reply: reply_tx })?;
+        let timeout = if write { WRITE_MEM_TIMEOUT } else { READ_MEM_TIMEOUT };
+        match reply_rx.recv_timeout(timeout) {
+            Ok(Ok(bytes)) => self.send(response_ok(id, if write { Value::Null } else { json!(bytes) })),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err("寄存器访问超时（引擎忙或未连接）".into()),
+        }
+        Ok(())
+    }
+
+    fn scope_perf_async(&self, id: u64) -> Result<(), String> {
+        let cmd_tx = self
+            .shared
+            .cmd_slot
+            .lock()
+            .clone()
+            .ok_or("引擎未启动，先调用 connect")?;
+        if self.scope_perf_in_flight.swap(true, Ordering::AcqRel) {
+            return Err("scope_perf 已在查询中".into());
+        }
+        let (reply_tx, reply_rx) = bounded(1);
+        if cmd_tx.send(Command::ScopePerf { reply: reply_tx }).is_err() {
+            self.scope_perf_in_flight.store(false, Ordering::Release);
+            return Err("引擎已关闭".into());
+        }
+        let writer = self.writer.clone();
+        let in_flight = Arc::clone(&self.scope_perf_in_flight);
+        // 诊断等待引擎取样期间，命令读取线程仍可下发暂停和停止。
+        let spawn = std::thread::Builder::new()
+            .name("agent-scope-perf".into())
+            .spawn(move || {
+                let response = match reply_rx.recv_timeout(SCOPE_PERF_TIMEOUT) {
+                    Ok(Ok(value)) => response_ok(id, value),
+                    Ok(Err(error)) => response_err(id, error),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                        response_err(id, "scope_perf 超时")
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        response_err(id, "引擎已关闭")
+                    }
+                };
+                in_flight.store(false, Ordering::Release);
+                let _ = writer.send(response);
+            });
+        if let Err(error) = spawn {
+            self.scope_perf_in_flight.store(false, Ordering::Release);
+            return Err(format!("无法启动 scope_perf 查询: {error}"));
+        }
+        Ok(())
     }
 
     fn send_cmd(&self, cmd: Command) -> Result<(), String> {
@@ -1084,5 +1159,56 @@ pub fn serve_one(listener: &TcpListener, token: String) {
             return;
         }
         debug_core::log_line("[agent] 握手失败的连接已断开，继续等待真实客户端");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_scope_perf_does_not_block_halt_or_disconnect() {
+        let (writer, responses) = unbounded();
+        let session = Session::new(writer, "test".into());
+        let (commands, engine) = unbounded();
+        *session.shared.cmd_slot.lock() = Some(commands);
+        let dispatch = |id, method: &str| {
+            session.dispatch(&Request {
+                id,
+                method: method.into(),
+                params: Value::Null,
+            })
+        };
+        let response = || {
+            let line = responses.recv_timeout(Duration::from_secs(1)).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+
+        dispatch(1, "scope_perf").unwrap();
+        let Command::ScopePerf { reply } = engine.try_recv().unwrap() else {
+            panic!("expected diagnostic command");
+        };
+        assert!(dispatch(2, "scope_perf").is_err());
+
+        dispatch(3, "halt").unwrap();
+        dispatch(4, "disconnect").unwrap();
+        assert!(matches!(engine.try_recv(), Ok(Command::Halt)));
+        assert!(matches!(engine.try_recv(), Ok(Command::Disconnect)));
+        assert_eq!(response()["id"], 3);
+        assert_eq!(response()["id"], 4);
+
+        reply.send(Ok(json!({"scopeGeneration": 17}))).unwrap();
+        assert_eq!(
+            response(),
+            json!({"id": 1, "ok": true, "result": {"scopeGeneration": 17}})
+        );
+        dispatch(5, "scope_perf").unwrap();
+        let Command::ScopePerf { reply } = engine.try_recv().unwrap() else {
+            panic!("expected diagnostic command");
+        };
+        drop(reply);
+        let failed = response();
+        assert_eq!(failed["id"], 5);
+        assert_eq!(failed["ok"], false);
     }
 }

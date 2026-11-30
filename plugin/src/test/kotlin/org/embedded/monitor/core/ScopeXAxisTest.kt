@@ -149,6 +149,7 @@ class ScopeXAxisTest {
         for (channel in channels) {
             val oldPoints = before.getValue(channel.channelId)
             val newPoints = after.getValue(channel.channelId)
+            assertTrue(newPoints is ScopeXYSeries)
             assertEquals(capacity, oldPoints.size)
             assertEquals(capacity - 1024 + 50, newPoints.size)
             for (index in 0 until capacity - 1024) assertSame(oldPoints[index + 1024], newPoints[index])

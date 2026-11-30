@@ -3,6 +3,7 @@ package org.embedded.monitor
 import org.embedded.monitor.registers.SvdAutoLocator
 import org.embedded.monitor.registers.SvdField
 import org.embedded.monitor.registers.SvdRegister
+import org.embedded.monitor.registers.SvdRegisterReadPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -18,52 +19,17 @@ class RegisterLiveWatchTest {
     val tmp = TemporaryFolder()
 
     @Test
-    fun testRegisterBlockMergingAlgorithm() {
-        // 模拟四个寄存器：
-        // r1: 0x48000000, size: 4
-        // r2: 0x48000004, size: 4 (gap = 0 <= 64) -> 合并
-        // r3: 0x48000020, size: 4 (gap = 28 <= 64) -> 合并
-        // r4: 0x48000400, size: 4 (gap = 988 > 64) -> 独立新块
-        val r1 = SvdRegister("MODER", null, 0x48000000L, 0x00, 4, "RW", null, emptyList(), "GPIOA/MODER")
-        val r2 = SvdRegister("OTYPER", null, 0x48000004L, 0x04, 4, "RW", null, emptyList(), "GPIOA/OTYPER")
-        val r3 = SvdRegister("AFR0", null, 0x48000020L, 0x20, 4, "RW", null, emptyList(), "GPIOA/AFR0")
-        val r4 = SvdRegister("B_MODER", null, 0x48000400L, 0x00, 4, "RW", null, emptyList(), "GPIOB/MODER")
-
-        val sorted = listOf(r4, r2, r1, r3).sortedBy { it.address }
-        assertEquals(0x48000000L, sorted[0].address)
-        assertEquals(0x48000004L, sorted[1].address)
-        assertEquals(0x48000020L, sorted[2].address)
-        assertEquals(0x48000400L, sorted[3].address)
-
-        data class Block(var start: Long, var size: Int, val regs: MutableList<SvdRegister>)
-        val blocks = mutableListOf<Block>()
-        val gapLimit = 64L
-        val maxBlock = 1024
-
-        for (reg in sorted) {
-            val last = blocks.lastOrNull()
-            if (last != null) {
-                val lastEnd = last.start + last.size
-                val gap = reg.address - lastEnd
-                val newSize = (reg.address + reg.size - last.start).toInt()
-                if (gap in 0..gapLimit && newSize <= maxBlock) {
-                    last.size = newSize
-                    last.regs.add(reg)
-                    continue
-                }
-            }
-            blocks.add(Block(reg.address, reg.size, mutableListOf(reg)))
-        }
-
-        // 验证合并结果：前三个寄存器合并为一块（start: 0x48000000, size: 36 字节），第四个独立一块
-        assertEquals(2, blocks.size)
-        assertEquals(0x48000000L, blocks[0].start)
-        assertEquals(36, blocks[0].size) // 0x20 + 4 = 36 字节
-        assertEquals(3, blocks[0].regs.size)
-
-        assertEquals(0x48000400L, blocks[1].start)
-        assertEquals(4, blocks[1].size)
-        assertEquals(1, blocks[1].regs.size)
+    fun adjacentRegistersOnlyMergeAtTheSameAccessWidth() {
+        val registers = listOf(
+            SvdRegister("A", address = 0x48000000, size = 4, path = "GPIOA/A"),
+            SvdRegister("B", address = 0x48000004, size = 4, path = "GPIOA/B"),
+            SvdRegister("C", address = 0x48000008, size = 2, path = "GPIOA/C"),
+            SvdRegister("D", address = 0x4800000A, size = 2, path = "GPIOA/D"),
+            SvdRegister("E", address = 0x48000010, size = 2, path = "GPIOA/E"),
+        )
+        val blocks = SvdRegisterReadPolicy(registers).plan(registers.reversed())
+        assertEquals(listOf(4 to 2, 2 to 2, 2 to 1), blocks.map { it.width to it.count })
+        assertEquals(registers, blocks.flatMap { it.registers })
     }
 
     @Test

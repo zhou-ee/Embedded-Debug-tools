@@ -50,8 +50,9 @@ class AgentService(private val project: Project) : Disposable {
     private val clientRef = AtomicReference<AgentClient?>()
     private val scopeConfigLock = Any()
     private var scopeConfigRevision = 0L
-    private var configuredScopeClient: AgentClient? = null
-    private var configuredScopeSource: String? = null
+    private var scopeSourceRevision = 0L
+    private class ScopeSourceRequest(val client: AgentClient, val kind: String, val revision: Long)
+    private var configuredScopeSource: ScopeSourceRequest? = null
     @Volatile var agentRunning: Boolean = false
         private set
     @Volatile var lastAgentError: String? = null
@@ -448,58 +449,101 @@ class AgentService(private val project: Project) : Disposable {
     /** 引擎日志事件监听器（实时日志面板等订阅） */
     val logListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
 
-    fun setScopeSource(kind: String): Boolean = applyScopeSource(kind, select = true)
-
-    private fun applyScopeSource(kind: String, select: Boolean): Boolean {
-        synchronized(scopeConfigLock) {
-            if (!select && settings.scopeSource != kind) return false
-            if (settings.scopeSource != kind) {
-                settings.setScopeSource(kind)
-                resetRttDiagnostics()
-                scopeBandwidthWarned.set(false)
+    fun setScopeSource(kind: String) {
+        val revision = synchronized(scopeConfigLock) {
+            if (disposed) return
+            settings.setScopeSource(kind)
+            configuredScopeSource = null
+            resetRttDiagnostics()
+            scopeBandwidthWarned.set(false)
+            ++scopeSourceRevision
+        }
+        java.awt.EventQueue.invokeLater {
+            if (synchronized(scopeConfigLock) { !disposed && scopeSourceRevision == revision }) {
+                scopeSourceListeners.forEach { runCatching { it(kind) } }
             }
         }
-        // 有效后端随源切换而变化（sim 承载 ↔ openocd/probe-rs）：仅当引擎
-        // 已在运行（用户此前显式启动过）才重连——sim 承载引擎在 SWD 源下
-        // 继续运行会让 sim 假值静默喂给 Watch/示波
-        if (agentRunning && engineState == "running") {
-            val eff = runCatching { determineEffectiveBackend() }.getOrNull()
-            if (eff != null && currentEffectiveBackend != eff.backend) {
-                logLine("数据源切换：有效后端 $currentEffectiveBackend → ${eff.backend}，重连引擎")
-                disconnectEngine()
-                connectEngine(supervised = false)
-            }
-        }
-        val client = clientRef.get() ?: return false
-        val resp = runCatching {
-            val request = synchronized(scopeConfigLock) {
-                if (settings.scopeSource != kind || clientRef.get() !== client) return false
-                val params = JsonObject().apply {
-                    addProperty("kind", kind)
-                    addProperty("freq", settings.scopeFrequency(kind))
-                    if (kind == "uart") {
-                        addProperty("port", settings.scopeSerialPort)
-                        addProperty("baud", settings.scopeSerialBaud)
-                    }
-                }
-                client.request("set_scope_source", params, 4000).also {
-                    configuredScopeClient = client
-                    configuredScopeSource = kind
-                }
-            }
-            request.get(5000, java.util.concurrent.TimeUnit.MILLISECONDS)
-        }.getOrNull() ?: return false
-        val ok = resp.get("ok")?.asBoolean ?: false
-        if (ok && settings.scopeSource == kind && clientRef.get() === client) {
-            val result = resp.get("result")?.takeIf { it.isJsonObject }?.asJsonObject
-            if (result?.get("rateApplied")?.asBoolean != true) pushScopeFrequency(kind)
-            scopeSourceListeners.forEach { runCatching { it(kind) } }
-        }
-        return ok
+        queueScopeSource(revision, userSelection = true)
     }
 
-    /** 数据源变更监听（面板间同步：示波器/实时变量监视共用同一全局源） */
-    val scopeSourceListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
+    private fun queueScopeSource(revision: Long, userSelection: Boolean) {
+        synchronized(scopeConfigLock) {
+            if (disposed) return
+            pushExecutor.execute { applyScopeSource(revision, userSelection) }
+        }
+    }
+
+    /** Runs on pushExecutor so source and rate commands are sent in order without holding the UI state lock. */
+    private fun applyScopeSource(revision: Long, userSelection: Boolean) {
+        val client = clientRef.get() ?: return
+        val (request, params) = synchronized(scopeConfigLock) {
+            if (disposed || revision != scopeSourceRevision || clientRef.get() !== client ||
+                configuredScopeSource?.let { it.client === client && it.revision == revision } == true
+            ) return
+            val kind = settings.scopeSource
+            val request = ScopeSourceRequest(client, kind, revision)
+            configuredScopeSource = request
+            request to JsonObject().apply {
+                addProperty("kind", kind)
+                addProperty("freq", settings.scopeFrequency(kind))
+                if (kind == "uart") {
+                    addProperty("port", settings.scopeSerialPort)
+                    addProperty("baud", settings.scopeSerialBaud)
+                }
+            }
+        }
+        val kind = request.kind
+        client.request("set_scope_source", params, 4000).whenComplete { reply, error ->
+            if (error == null && reply.get("ok")?.asBoolean == true) {
+                val result = reply.get("result")?.takeIf { it.isJsonObject }?.asJsonObject
+                if (result?.get("rateApplied")?.asBoolean != true) pushScopeFrequency(kind, request)
+            } else {
+                val isCurrent = synchronized(scopeConfigLock) {
+                    if (configuredScopeSource !== request || clientRef.get() !== client || disposed) {
+                        false
+                    } else {
+                        configuredScopeSource = null
+                        resetRttDiagnostics()
+                        true
+                    }
+                }
+                if (isCurrent) {
+                    log.warn("set_scope_source ($kind): ${error?.message ?: reply?.get("error")?.asString}")
+                    if (userSelection && kind != "swd") java.awt.EventQueue.invokeLater {
+                        val shouldNotify = synchronized(scopeConfigLock) {
+                            !disposed && desiredRunning.get() && scopeSourceRevision == revision &&
+                                configuredScopeSource == null && clientRef.get() === client
+                        }
+                        if (shouldNotify) notify("数据源切换失败（源暂不可用）")
+                    }
+                }
+            }
+        }
+        if (agentRunning && desiredRunning.get() && engineState == "running") {
+            ApplicationManager.getApplication().executeOnPooledThread {
+                val effectiveBackend = runCatching { determineEffectiveBackend(kind).backend }.getOrNull()
+                    ?: return@executeOnPooledThread
+                synchronized(scopeConfigLock) {
+                    // connect 在 Agent 内顺序收尾并替换旧引擎，避免 disconnect 与 connect 竞序。
+                    if (!disposed && clientRef.get() === client && configuredScopeSource === request &&
+                        currentEffectiveBackend != effectiveBackend && desiredRunning.get() && engineState == "running"
+                    ) {
+                        logLine("数据源切换：有效后端 $currentEffectiveBackend → $effectiveBackend，重连引擎")
+                        doConnectEngine()
+                    }
+                }
+            }
+        }
+    }
+
+    private val scopeSourceListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
+    internal val scopeSourceListenerCount: Int get() = scopeSourceListeners.size
+
+    /** 同步面板的数据源选择。回调在 EDT 执行，订阅随面板释放。 */
+    internal fun addScopeSourceListener(parent: Disposable, listener: (String) -> Unit) {
+        scopeSourceListeners.add(listener)
+        Disposer.register(parent) { scopeSourceListeners.remove(listener) }
+    }
 
     /** 枚举系统可用串口（agent 经注册表 SERIALCOMM 读取）。 */
     fun listUartPorts(): List<String> {
@@ -1409,6 +1453,7 @@ class AgentService(private val project: Project) : Disposable {
     // ================= 引擎连接 =================
 
     @Volatile private var inFlightConnectFuture: CompletableFuture<Void>? = null
+    private var engineConnectRevision = 0L
 
     /** 连接目标（启动监视/示波采样）。异步非阻塞。supervised=true 表示由监督线程发起的自动重连：
      *  不重置退避计数、不启看门狗、失败后保持期望运行态交回监督线程继续重试。 */
@@ -1449,10 +1494,7 @@ class AgentService(private val project: Project) : Disposable {
             hasConnectedOnce.set(false)
             reconnectAttempts.set(0)
         }
-        lastStateChangeAt = System.currentTimeMillis()
-        val future = doConnectEngine(supervised = supervised)
-        inFlightConnectFuture = future
-        return future
+        return doConnectEngine(supervised = supervised)
     }
 
     data class EffectiveBackendConfig(
@@ -1462,7 +1504,9 @@ class AgentService(private val project: Project) : Disposable {
     )
 
     /** 动态判定实际使用的采样后端：调试态或 OpenOCD 运行中时自动路由为 openocd attach-only */
-    fun determineEffectiveBackend(): EffectiveBackendConfig {
+    fun determineEffectiveBackend(): EffectiveBackendConfig = determineEffectiveBackend(settings.scopeSource)
+
+    private fun determineEffectiveBackend(scopeSource: String): EffectiveBackendConfig {
         val isDebugging = org.embedded.monitor.cmake.OpenOcdConfigReader.isDebuggingActive(project)
         val isOcdPortListening = if (isDebugging) false else org.embedded.monitor.cmake.OpenOcdConfigReader.isOpenOcdPortListening(settings.tclPort, 300)
 
@@ -1482,7 +1526,7 @@ class AgentService(private val project: Project) : Disposable {
         // UART 数据源：引擎不需要 DAP——无调试态时以 sim 后端承载
         // （COM 口独立于 DebugBackend 工作，示波/Watch/日志全部经 UART）。
         // 调试态仍走 openocd attach-only（UART 与 GDB 共存）。
-        if (settings.scopeSource == "uart" && !isDebugging && !isOcdPortListening) {
+        if (scopeSource == "uart" && !isDebugging && !isOcdPortListening) {
             return EffectiveBackendConfig(
                 backend = "sim",
                 attachOnly = false,
@@ -1554,35 +1598,36 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     private fun doConnectEngine(supervised: Boolean = false): CompletableFuture<Void> {
-        // 如果调试器此时处于断点暂停，则直接保持断点态，绝不启动看门狗与底层全量重连
-        if (org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)) {
-            isHaltedByDebug = true
-            engineState = "halted"
-            watchHalted = true
-            cancelConnectWatchdog()
-            sampleWatchOnceOnPause()
-            return CompletableFuture.completedFuture(null)
+        val (revision, scopeSource) = synchronized(scopeConfigLock) {
+            if (disposed || !desiredRunning.get()) return CompletableFuture.completedFuture(null)
+            // 断点暂停时只读快照，不启动新连接。
+            if (org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)) {
+                isHaltedByDebug = true
+                engineState = "halted"
+                watchHalted = true
+                cancelConnectWatchdog()
+                sampleWatchOnceOnPause()
+                return CompletableFuture.completedFuture(null)
+            }
+            engineState = "connecting"
+            lastEngineError = null
+            lastStateChangeAt = System.currentTimeMillis()
+            // 监督重连不启看门狗；瞬时失败交给监督线程重试。
+            if (!supervised) startConnectWatchdog(15)
+            ++engineConnectRevision to settings.scopeSource
         }
-
-        engineState = "connecting"
-        lastEngineError = null
-        // 监督重连不启看门狗：瞬时失败不应弹"连接超时"打扰用户，由监督线程按退避继续
-        if (!supervised) startConnectWatchdog(15)
-        return ensureAgent().thenComposeAsync({
+        val future = ensureAgent().thenComposeAsync({
             val client = clientRef.get()
                 ?: return@thenComposeAsync CompletableFuture.failedFuture<Void>(IllegalStateException("agent 未启动"))
             try {
-                val eff = determineEffectiveBackend()
+                val eff = determineEffectiveBackend(scopeSource)
                 if (eff.reason.isNotBlank()) {
                     logLine(eff.reason)
                 }
                 if (eff.backend == "probe-rs" && org.embedded.monitor.cmake.OpenOcdConfigReader.isDebuggingActive(project)) {
                     throw IllegalStateException("CLion 正在调试中，硬件探针已被调试器占用，禁止使用 probe-rs！请切换为 openocd 后端。")
                 }
-                currentEffectiveBackend = eff.backend
-                currentEffectiveAttachOnly = eff.attachOnly
                 val isDebugging = org.embedded.monitor.cmake.OpenOcdConfigReader.isDebuggingActive(project)
-                isAttachedToDebugSession = isDebugging || attachedSessions.isNotEmpty()
 
                 val p = JsonObject()
                 p.addProperty("backend", eff.backend)
@@ -1611,28 +1656,51 @@ class AgentService(private val project: Project) : Disposable {
                 p.addProperty("attachOnly", eff.attachOnly)
                 // sim 仅作 UART 数据源的引擎载体（对用户不可见）：引擎侧据此
                 // 硬门禁仿真假值喂 Watch/示波（覆盖连接竞态与源切换中间态）
-                if (eff.backend == "sim" && settings.scopeSource == "uart") {
+                if (eff.backend == "sim" && scopeSource == "uart") {
                     p.addProperty("carrierUart", true)
                 }
                 p.addProperty("tclPort", settings.tclPort)
                 settings.probeSerial.takeIf { it.isNotBlank() }?.let { p.addProperty("probeSerial", it) }
-                val resp = client.requestSync("connect", p, timeoutMs = 12000)
-                val ok = resp.get("ok")?.asBoolean ?: false
-                if (!ok) {
-                    val err = resp.get("error")?.asString ?: "connect 失败"
-                    throw IllegalStateException(err)
-                }
-                CompletableFuture.completedFuture<Void>(null)
+                // 和停止命令共用发送队列，并在发送前复查数据源与连接状态。
+                CompletableFuture.completedFuture(null).thenComposeAsync(sendConnect@{
+                    synchronized(scopeConfigLock) {
+                        if (disposed || !desiredRunning.get() || engineConnectRevision != revision ||
+                            clientRef.get() !== client
+                        ) {
+                            return@sendConnect CompletableFuture.completedFuture<Void>(null)
+                        }
+                        if (scopeSource != settings.scopeSource) return@sendConnect doConnectEngine(supervised)
+                        currentEffectiveBackend = eff.backend
+                        currentEffectiveAttachOnly = eff.attachOnly
+                        isAttachedToDebugSession = isDebugging || attachedSessions.isNotEmpty()
+                    }
+                    client.request("connect", p, timeoutMs = 12000).thenAccept { resp ->
+                        if (resp.get("ok")?.asBoolean != true) {
+                            throw IllegalStateException(resp.get("error")?.asString ?: "connect 失败")
+                        }
+                    }
+                }, pushExecutor)
             } catch (t: Throwable) {
                 val err = extractError(t) ?: t.message ?: "connect 失败"
                 CompletableFuture.failedFuture<Void>(IllegalStateException(err, t))
             }
         }, java.util.concurrent.Executor { ApplicationManager.getApplication().executeOnPooledThread(it) })
+            .exceptionallyCompose { error ->
+                synchronized(scopeConfigLock) {
+                    when {
+                        disposed || !desiredRunning.get() || engineConnectRevision != revision ->
+                            CompletableFuture.completedFuture(null)
+                        scopeSource != settings.scopeSource -> doConnectEngine(supervised)
+                        else -> CompletableFuture.failedFuture(error)
+                    }
+                }
+            }
             .whenComplete { _, err ->
-                inFlightConnectFuture = null
-                if (err != null) {
-                    // 若当前数据流已自愈恢复为 running，或已处于断点停机保护中，则不被异步阶段失败覆盖
-                    if (engineState == "connecting") {
+                synchronized(scopeConfigLock) {
+                    if (disposed || engineConnectRevision != revision) return@whenComplete
+                    inFlightConnectFuture = null
+                    if (err != null && engineState == "connecting") {
+                        // 已恢复的连接和断点暂停状态不受迟到错误影响。
                         cancelConnectWatchdog()
                         engineState = "disconnected"
                         val isOpenOcdDebugExited = isOpenOcdDebugExited()
@@ -1645,20 +1713,30 @@ class AgentService(private val project: Project) : Disposable {
                     }
                 }
             }
+        synchronized(scopeConfigLock) {
+            if (engineConnectRevision == revision && !future.isDone) inFlightConnectFuture = future
+        }
+        return future
     }
 
     fun disconnectEngine() {
-        inFlightConnectFuture = null
-        cancelConnectWatchdog()
-        desiredRunning.set(false)
-        hasConnectedOnce.set(false)
-        isAttachedToDebugSession = false
-        lastStateChangeAt = System.currentTimeMillis()
-        engineState = "disconnected"
-        lastEngineError = null
-        val client = clientRef.get() ?: return
-        ApplicationManager.getApplication().executeOnPooledThread {
-            runCatching { client.requestSync("disconnect", timeoutMs = 3000) }
+        synchronized(scopeConfigLock) {
+            if (disposed) return
+            engineConnectRevision++
+            inFlightConnectFuture = null
+            cancelConnectWatchdog()
+            desiredRunning.set(false)
+            hasConnectedOnce.set(false)
+            isAttachedToDebugSession = false
+            lastStateChangeAt = System.currentTimeMillis()
+            engineState = "disconnected"
+            lastEngineError = null
+            configuredScopeSource = null
+            resetRttDiagnostics()
+            val client = clientRef.get() ?: return
+            pushExecutor.execute {
+                if (clientRef.get() === client) client.request("disconnect", timeoutMs = 3000)
+            }
         }
     }
 
@@ -1667,44 +1745,34 @@ class AgentService(private val project: Project) : Disposable {
     private fun onEngineEvent(ev: EngineEvent) {
         when (ev) {
             is EngineEvent.Connected -> {
-                cancelConnectWatchdog()
-                if (!desiredRunning.get()) {
-                    val client = clientRef.get()
-                    client?.let {
-                        ApplicationManager.getApplication().executeOnPooledThread {
-                            runCatching { it.requestSync("disconnect", timeoutMs = 2000) }
-                        }
-                    }
-                    return
-                }
                 val isDebuggerPaused = org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
-                if (isDebuggerPaused) {
-                    isHaltedByDebug = true
-                    engineState = "halted"
-                    watchHalted = true
-                } else {
-                    isHaltedByDebug = false
-                    engineState = "running"
-                    watchHalted = false
-                }
-                hasConnectedOnce.set(true)
-                desiredRunning.set(true)
-                engineDescription = ev.description
-                lastEngineError = null
-                logLine("已连接: ${ev.description}" + if (isDebuggerPaused) "（目标当前处于暂停态）" else "")
-                isNewEngineSession = true
-                lastScopeDataAt = System.currentTimeMillis()
-                // 数据源必须显式重发：新 Agent 会话的引擎默认 SWD（kind=0），
-                // 用户持久化的 RTT/UART 选择若不下发，冷启动会以 SWD 源采样
-                //（慢+大量空档），直到手动切换数据源才恢复。
-                // 必须池化执行：本回调跑在事件接收线程上，requestSync 的
-                // 响应也由同一线程读取——同步调用会自锁到 4s 超时
-                synchronized(scopeConfigLock) { resetRttDiagnostics() }
-                pushExecutor.execute {
-                    ApplicationManager.getApplication().executeOnPooledThread {
-                        if (!disposed) runCatching { applyScopeSource(settings.scopeSource, select = false) }
+                val revision = synchronized(scopeConfigLock) {
+                    if (disposed) return
+                    if (!desiredRunning.get()) {
+                        val client = clientRef.get()
+                        pushExecutor.execute {
+                            if (!desiredRunning.get() && clientRef.get() === client) {
+                                client?.request("disconnect", timeoutMs = 2000)
+                            }
+                        }
+                        return
                     }
+                    cancelConnectWatchdog()
+                    isHaltedByDebug = isDebuggerPaused
+                    engineState = if (isDebuggerPaused) "halted" else "running"
+                    watchHalted = isDebuggerPaused
+                    hasConnectedOnce.set(true)
+                    engineDescription = ev.description
+                    lastEngineError = null
+                    isNewEngineSession = true
+                    lastScopeDataAt = System.currentTimeMillis()
+                    configuredScopeSource = null
+                    resetRttDiagnostics()
+                    scopeSourceRevision
                 }
+                logLine("已连接: ${ev.description}" + if (isDebuggerPaused) "（目标当前处于暂停态）" else "")
+                // 新 Agent 会话的引擎默认 SWD，连上后重发项目保存的数据源。
+                queueScopeSource(revision, userSelection = false)
                 pushWatchTargets()
                 pushScopeTargets()
                 setWatchFreq(settings.watchRefreshFreq.toDouble())
@@ -1715,7 +1783,10 @@ class AgentService(private val project: Project) : Disposable {
             }
             is EngineEvent.Disconnected -> {
                 cancelConnectWatchdog()
-                synchronized(scopeConfigLock) { resetRttDiagnostics() }
+                synchronized(scopeConfigLock) {
+                    configuredScopeSource = null
+                    resetRttDiagnostics()
+                }
                 // 退出判定统一走 confirmDebugExited（候选时间为 0 时启动
                 // 计时而非宣告窗口已满）
                 if (!desiredRunning.get() || confirmDebugExited()) {
@@ -2620,6 +2691,15 @@ class AgentService(private val project: Project) : Disposable {
         }
     }
 
+    internal fun setScopeDisplayLane(channelId: Long, lane: Int) {
+        synchronized(scopeVariables) {
+            val channel = scopeVariables.firstOrNull { it.channelId == channelId } ?: return
+            publishScopeBindings(mapOf(channelId to channel.copy(
+                displayLane = lane.coerceIn(1, org.embedded.monitor.core.SCOPE_LANE_COUNT),
+            )))
+        }
+    }
+
     fun setScopeVariableFormat(channelId: Long, format: ValueFormat?) {
         synchronized(elfLoadLock) {
             synchronized(scopeVariables) {
@@ -2663,20 +2743,23 @@ class AgentService(private val project: Project) : Disposable {
         pushScopeFrequency(source)
     }
 
-    private fun pushScopeFrequency(source: String) {
-        val client = clientRef.get() ?: return
-        pushExecutor.execute {
-            val request = synchronized(scopeConfigLock) {
-                if (disposed || clientRef.get() !== client || configuredScopeClient !== client ||
-                    settings.scopeSource != source || configuredScopeSource != source
-                ) return@execute
-                val params = JsonObject().apply { addProperty("freq", settings.scopeFrequency(source)) }
-                client.request("set_scope_freq", params, 5000)
-            }
-            request.whenComplete { reply, error ->
-                if (error != null) log.warn("set_scope_freq 失败", error)
-                else if (reply.get("ok")?.asBoolean != true) {
-                    log.warn("set_scope_freq: " + reply.get("error")?.asString)
+    private fun pushScopeFrequency(source: String, expectedRequest: ScopeSourceRequest? = null) {
+        synchronized(scopeConfigLock) {
+            if (disposed) return
+            pushExecutor.execute {
+                val (client, rate) = synchronized(scopeConfigLock) {
+                    val request = configuredScopeSource ?: return@execute
+                    if (disposed || clientRef.get() !== request.client || request.kind != source ||
+                        (expectedRequest != null && expectedRequest !== request)
+                    ) return@execute
+                    request.client to settings.scopeFrequency(source)
+                }
+                val params = JsonObject().apply { addProperty("freq", rate) }
+                client.request("set_scope_freq", params, 5000).whenComplete { reply, error ->
+                    if (error != null) log.warn("set_scope_freq 失败", error)
+                    else if (reply.get("ok")?.asBoolean != true) {
+                        log.warn("set_scope_freq: " + reply.get("error")?.asString)
+                    }
                 }
             }
         }
@@ -2697,36 +2780,48 @@ class AgentService(private val project: Project) : Disposable {
 
     internal fun refreshRttScopeDiagnostics() {
         val client = clientRef.get() ?: return
-        val (revision, generation, rate) = synchronized(scopeConfigLock) {
+        synchronized(scopeConfigLock) {
             val now = System.nanoTime()
             if (disposed || engineState != "running" || settings.scopeSource != "rtt" ||
-                configuredScopeClient !== client || configuredScopeSource != "rtt" ||
+                configuredScopeSource?.client !== client || configuredScopeSource?.kind != "rtt" ||
                 (nextRttDiagnosticsNanos != 0L && now - nextRttDiagnosticsNanos < 0) ||
                 !rttDiagnosticsInFlight.compareAndSet(false, true)
             ) return
             nextRttDiagnosticsNanos = now + 1_000_000_000L
-            Triple(scopeConfigRevision, scopeTargetState.stamp.generation, settings.scopeFrequency("rtt"))
+            val revision = scopeConfigRevision
+            val generation = scopeTargetState.stamp.generation
+            val rate = settings.scopeFrequency("rtt")
+            pushExecutor.execute { requestRttScopeDiagnostics(client, revision, generation, rate) }
         }
-        ApplicationManager.getApplication().executeOnPooledThread {
-            client.request("scope_perf", timeoutMs = 2500).whenComplete { reply, error ->
-                try {
-                    val report = if (error == null && reply.get("ok")?.asBoolean == true) {
-                        reply.get("result")?.takeIf { it.isJsonObject }?.asJsonObject?.let {
-                            RttScopeDiagnostics.from(it, rate, generation)
-                        }
-                    } else null
-                    synchronized(scopeConfigLock) {
-                        if (!disposed && clientRef.get() === client && scopeConfigRevision == revision &&
-                            scopeTargetState.stamp.generation == generation
-                        ) {
-                            rttDiagnostics = report?.let { generation to it }
-                            nextRttDiagnosticsNanos = System.nanoTime() +
-                                if (error == null) 1_000_000_000L else 3_000_000_000L
-                        }
+    }
+
+    private fun requestRttScopeDiagnostics(client: AgentClient, revision: Long, generation: Long, rate: Double) {
+        val stillCurrent = synchronized(scopeConfigLock) {
+            !disposed && engineState == "running" && clientRef.get() === client &&
+                scopeConfigRevision == revision && scopeTargetState.stamp.generation == generation
+        }
+        if (!stillCurrent) {
+            rttDiagnosticsInFlight.set(false)
+            return
+        }
+        client.request("scope_perf", timeoutMs = 2500).whenComplete { reply, error ->
+            try {
+                val report = if (error == null && reply.get("ok")?.asBoolean == true) {
+                    reply.get("result")?.takeIf { it.isJsonObject }?.asJsonObject?.let {
+                        RttScopeDiagnostics.from(it, rate, generation)
                     }
-                } finally {
-                    rttDiagnosticsInFlight.set(false)
+                } else null
+                synchronized(scopeConfigLock) {
+                    if (!disposed && engineState == "running" && clientRef.get() === client &&
+                        scopeConfigRevision == revision && scopeTargetState.stamp.generation == generation
+                    ) {
+                        rttDiagnostics = report?.let { generation to it }
+                        nextRttDiagnosticsNanos = System.nanoTime() +
+                            if (report != null) 1_000_000_000L else 3_000_000_000L
+                    }
                 }
+            } finally {
+                rttDiagnosticsInFlight.set(false)
             }
         }
     }
@@ -2935,6 +3030,38 @@ class AgentService(private val project: Project) : Disposable {
             }
         }
         return future
+    }
+
+    internal fun readMmio(addr: Long, width: Int, count: Int): CompletableFuture<ByteArray> =
+        requestMmio("read_mmio", JsonObject().apply {
+            addProperty("addr", addr)
+            addProperty("width", width)
+            addProperty("count", count)
+        }).thenApply { result ->
+            val values = result.getAsJsonArray("result") ?: error("Agent 未返回寄存器数据")
+            check(values.size() == width * count) { "寄存器读取长度不符" }
+            ByteArray(values.size()) { values[it].asByte }
+        }
+
+    internal fun writeMmio(addr: Long, width: Int, value: ULong): CompletableFuture<JsonObject> =
+        requestMmio("write_mmio", JsonObject().apply {
+            addProperty("addr", addr)
+            addProperty("width", width)
+            addProperty("value", value.toString(16))
+        })
+
+    private fun requestMmio(method: String, params: JsonObject): CompletableFuture<JsonObject> {
+        val client = clientRef.get() ?: return CompletableFuture.failedFuture(IllegalStateException("Agent 未启动"))
+        return CompletableFuture.supplyAsync({
+            check(!disposed && clientRef.get() === client) { "Agent 会话已切换" }
+            val response = client.requestSync(method, params, 4000)
+            check(response.get("ok")?.asBoolean == true) {
+                val message = response.get("error")?.asString.orEmpty()
+                if (message.contains("未知方法")) "当前 Agent 不支持按宽度访问寄存器，请使用随插件构建的 Agent"
+                else message.ifBlank { "寄存器访问失败" }
+            }
+            response
+        }, java.util.concurrent.Executor { ApplicationManager.getApplication().executeOnPooledThread(it) })
     }
 
     fun writeMem(addr: Long, data: ByteArray, watchItem: WatchItem? = null): CompletableFuture<Void> {
@@ -3232,6 +3359,7 @@ class AgentService(private val project: Project) : Disposable {
                     it.customColor?.rgb ?: -1,
                     it.expression ?: "", it.expression == null, it.formatOverride, it.declarationFile.orEmpty(),
                     useAsXAxis = it.channelId == scopeXAxisChannelId,
+                    displayLane = it.displayLane,
                 )
             }.toMutableList()
         }
@@ -3252,7 +3380,10 @@ class AgentService(private val project: Project) : Disposable {
         closeAgent()
         // 监督/推送调度器若不关闭，项目关闭后仍会周期性访问已 dispose 的 project
         supervisor.shutdownNow()
-        pushExecutor.shutdownNow()
+        synchronized(scopeConfigLock) {
+            scopeSourceListeners.clear()
+            pushExecutor.shutdownNow()
+        }
         scopePointerExecutor.shutdownNow()
         elfLoadExecutor.shutdownNow()
     }

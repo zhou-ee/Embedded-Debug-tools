@@ -92,6 +92,14 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
     // SVD 模型与树模型（pooled 线程写、EDT 读，需要 @Volatile 保证可见性）
     @Volatile
     private var svdDevice: SvdDevice? = null
+    private var readPolicy = SvdRegisterReadPolicy()
+    @Volatile private var disposed = false
+    private var svdLoadRevision = 0L
+    private val bulkReadPending = java.util.concurrent.atomic.AtomicBoolean()
+    private lateinit var editRegButton: JButton
+    private lateinit var readRegButton: JButton
+    private lateinit var addWatchButton: JButton
+    private lateinit var addScopeButton: JButton
     private val treeRoot = DefaultMutableTreeNode("Root")
     private val treeModel = DefaultTreeModel(treeRoot)
     private val tree = Tree(treeModel)
@@ -299,55 +307,25 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
 
             val actionsBar = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 0)).apply {
                 isOpaque = false
-                val editBtn = JButton("修改数值", AllIcons.Actions.Edit).apply {
-                    toolTipText = "写入寄存器新数值 (写内存)"
-                    addActionListener {
-                        val reg = selectedRegister
-                        if (reg != null) promptEditRegisterValue(reg)
-                    }
+                editRegButton = JButton("修改数值", AllIcons.Actions.Edit).apply {
+                    addActionListener { selectedRegister?.let(::promptEditRegisterValue) }
                 }
-                val refreshRegBtn = JButton(AllIcons.Actions.Refresh).apply {
-                    toolTipText = "立即刷新此寄存器"
-                    addActionListener {
-                        val reg = selectedRegister
-                        if (reg != null) readRegisterBlocks(listOf(reg))
-                    }
+                readRegButton = JButton(AllIcons.Actions.Refresh).apply {
+                    accessibleContext.accessibleName = "读取寄存器"
+                    addActionListener { selectedRegister?.let(::refreshRegister) }
                 }
-                val watchBtn = JButton(AllIcons.Debugger.Watch).apply {
-                    toolTipText = "添加到实时变量监视"
-                    addActionListener {
-                        val reg = selectedRegister
-                        if (reg != null) {
-                            // 按寄存器实际宽度生成类型后缀：硬编码 u32 会对 1/2 字节
-                            // 寄存器越界读到外设保留区
-                            val fmt = when (reg.size) { 1 -> "u8"; 2 -> "u16"; else -> "u32" }
-                            val expr = "0x%08X:$fmt".format(Locale.ROOT, reg.address)
-                            agentService?.addWatch(expr)?.whenComplete { _, err ->
-                                val msg = if (err != null) "添加 ${reg.name} 失败: ${err.message ?: "未知错误"}"
-                                else "已将 ${reg.name} (0x%08X) 添加到实时变量监视".format(Locale.ROOT, reg.address)
-                                val title = if (err != null) "添加失败" else "添加成功"
-                                com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
-                                    if (err != null) Messages.showErrorDialog(project, msg, title)
-                                    else Messages.showInfoMessage(project, msg, title)
-                                }
-                            }
-                        }
-                    }
+                addWatchButton = JButton(AllIcons.Debugger.Watch).apply {
+                    accessibleContext.accessibleName = "添加到实时变量监视"
+                    addActionListener { selectedRegister?.let(::addRegisterWatch) }
                 }
-                val scopeBtn = JButton(AllIcons.Toolwindows.ToolWindowPalette).apply {
-                    toolTipText = "添加到示波器通道"
-                    addActionListener {
-                        val reg = selectedRegister
-                        if (reg != null) {
-                            agentService?.addScopeVariable(reg.name, reg.address, reg.size, "unsigned", fixedAddress = true)
-                            Messages.showInfoMessage(project, "已将 ${reg.name} (0x%08X) 添加到示波器通道".format(Locale.ROOT, reg.address), "添加成功")
-                        }
-                    }
+                addScopeButton = JButton(AllIcons.Toolwindows.ToolWindowPalette).apply {
+                    accessibleContext.accessibleName = "添加到示波器"
+                    addActionListener { selectedRegister?.let(::addRegisterScope) }
                 }
-                add(editBtn)
-                add(refreshRegBtn)
-                add(watchBtn)
-                add(scopeBtn)
+                add(editRegButton)
+                add(readRegButton)
+                add(addWatchButton)
+                add(addScopeButton)
             }
             add(actionsBar, BorderLayout.EAST)
         }
@@ -431,8 +409,10 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         bitfieldTable.addMouseListener(object : MouseAdapter() {
             override fun mouseClicked(e: MouseEvent) {
                 if (e.clickCount == 2) {
-                    val reg = selectedRegister
-                    if (reg != null) promptEditRegisterValue(reg)
+                    val register = selectedRegister ?: return
+                    val row = bitfieldTable.rowAtPoint(e.point)
+                    val field = register.fields.getOrNull(row) ?: return
+                    promptEditField(register, field)
                 }
             }
         })
@@ -473,7 +453,7 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
                     // 点击行首复选框区域（0 ~ 24px）切换单寄存器实时刷新
                     val relX = e.x - rowBounds.x
                     if (relX in 0..JBUI.scale(24)) {
-                        toggleRegisterAutoRefresh(node.register.path)
+                        toggleRegisterAutoRefresh(node.register)
                         tree.repaint(rowBounds)
                         return
                     }
@@ -501,7 +481,7 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
             override fun keyPressed(e: KeyEvent) {
                 val node = tree.lastSelectedPathComponent as? RegisterTreeNode ?: return
                 if (e.keyCode == KeyEvent.VK_SPACE) {
-                    toggleRegisterAutoRefresh(node.register.path)
+                    toggleRegisterAutoRefresh(node.register)
                     tree.repaint()
                     e.consume()
                 } else if (e.keyCode == KeyEvent.VK_F2 || e.keyCode == KeyEvent.VK_ENTER) {
@@ -546,7 +526,7 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         UIUtil.invokeLaterIfNeeded {
             val hasAuto = autoRefreshAll || autoRefreshPaths.isNotEmpty()
             if (hasAuto) {
-                val countText = if (autoRefreshAll) "全部展开项" else "${autoRefreshPaths.size} 项已勾选"
+                val countText = if (autoRefreshAll) "可自动读取的展开项" else "${autoRefreshPaths.size} 项已勾选"
                 val failN = readFailCount.get()
                 val failText = if (failN > 0) " · 连续读取失败 $failN 次" else ""
                 statusLabel.text = "● 动态刷新中 ($countText @ ${autoRefreshFreq}Hz)$failText"
@@ -565,36 +545,31 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         val reg = node.register
 
         val menu = JPopupMenu()
-        val isAuto = isAutoRefresh(reg.path)
+        val mayPoll = readPolicy.mayPoll(reg)
+        val isAuto = mayPoll && isAutoRefresh(reg.path)
 
         menu.add(JMenuItem(if (isAuto) "关闭此寄存器实时刷新" else "开启此寄存器实时刷新").apply {
             icon = AllIcons.Actions.SyncPanels
-            addActionListener { toggleRegisterAutoRefresh(reg.path) }
+            isEnabled = mayPoll
+            addActionListener { toggleRegisterAutoRefresh(reg) }
         })
         menu.addSeparator()
-
         menu.add(JMenuItem("添加到实时变量监视", AllIcons.Debugger.Watch).apply {
-            addActionListener {
-                val expr = "0x%08X:u32".format(Locale.ROOT, reg.address)
-                agentService?.addWatch(expr)
-                Messages.showInfoMessage(project, "已将 ${reg.name} (0x%08X) 添加到实时变量监视".format(Locale.ROOT, reg.address), "添加成功")
-            }
+            isEnabled = mayPoll
+            addActionListener { addRegisterWatch(reg) }
         })
-
         menu.add(JMenuItem("添加到示波器", AllIcons.Toolwindows.ToolWindowPalette).apply {
-            addActionListener {
-                agentService?.addScopeVariable(reg.name, reg.address, reg.size, "unsigned", fixedAddress = true)
-                Messages.showInfoMessage(project, "已将 ${reg.name} (0x%08X) 添加到示波器通道".format(Locale.ROOT, reg.address), "添加成功")
-            }
+            isEnabled = mayPoll
+            addActionListener { addRegisterScope(reg) }
         })
-
         menu.addSeparator()
-
-        menu.add(JMenuItem("立即刷新此寄存器", AllIcons.Actions.Refresh).apply {
-            addActionListener { readRegisterBlocks(listOf(reg)) }
+        menu.add(JMenuItem(if (readPolicy.requiresExplicitRead(reg)) "单次读取（可能有副作用）…" else "立即读取",
+            AllIcons.Actions.Refresh).apply {
+            isEnabled = reg.canRead
+            addActionListener { refreshRegister(reg) }
         })
-
-        menu.add(JMenuItem("修改寄存器数值 (写内存)...", AllIcons.Actions.Edit).apply {
+        menu.add(JMenuItem("写入寄存器…", AllIcons.Actions.Edit).apply {
+            isEnabled = SvdRegisterWrite(reg).problem == null
             addActionListener { promptEditRegisterValue(reg) }
         })
 
@@ -624,7 +599,9 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         return autoRefreshAll || autoRefreshPaths.contains(path)
     }
 
-    private fun toggleRegisterAutoRefresh(path: String) {
+    private fun toggleRegisterAutoRefresh(reg: SvdRegister) {
+        if (!readPolicy.mayPoll(reg)) return
+        val path = reg.path
         if (autoRefreshPaths.contains(path)) {
             autoRefreshPaths.remove(path)
         } else {
@@ -636,54 +613,162 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         tree.repaint()
     }
 
-    private fun promptEditRegisterValue(reg: SvdRegister) {
-        val curVal = registerValues[reg.path] ?: reg.resetValue ?: 0L
-        val initHex = "0x" + curVal.toString(16).uppercase(Locale.ROOT)
-        val input = Messages.showInputDialog(
-            project,
-            "请输入写入 ${reg.name} (0x%08X) 的十六进制数值:".format(Locale.ROOT, reg.address),
-            "修改寄存器数值",
-            AllIcons.Actions.Edit,
-            initHex,
-            null
-        ) ?: return
+    private fun addRegisterWatch(reg: SvdRegister) {
+        if (!readPolicy.mayPoll(reg)) return
+        val expr = "0x%08X:u${reg.size * 8}".format(Locale.ROOT, reg.address)
+        agentService?.addWatch(expr)?.whenComplete { _, error ->
+            if (error != null) UIUtil.invokeLaterIfNeeded {
+                Messages.showErrorDialog(project, error.cause?.message ?: error.message, "添加监视失败")
+            }
+        }
+    }
 
-        val clean = input.trim().removePrefix("0x").removePrefix("0X")
-        val newVal = clean.toLongOrNull(16)
-        if (newVal == null) {
-            Messages.showErrorDialog(project, "无效的十六进制数值: $input", "错误")
+    private fun addRegisterScope(reg: SvdRegister) {
+        if (!readPolicy.mayPoll(reg)) return
+        agentService?.addScopeVariable(reg.name, reg.address, reg.size, "unsigned", fixedAddress = true)
+    }
+
+    private fun refreshRegister(reg: SvdRegister) {
+        if (!reg.canRead) return
+        val device = svdDevice
+        if (readPolicy.requiresExplicitRead(reg) && Messages.showYesNoDialog(
+                project, "读取 ${reg.name} 可能改变硬件状态。执行一次读取？",
+                "读取带副作用的寄存器", Messages.getWarningIcon(),
+            ) != Messages.YES
+        ) return
+        if (!disposed && svdDevice === device) readRegisterBlocks(listOf(reg), explicit = true)
+    }
+
+    private fun promptEditRegisterValue(reg: SvdRegister) {
+        val write = SvdRegisterWrite(reg)
+        val problem = write.problem
+        if (problem != null) {
+            Messages.showInfoMessage(project, problem, "寄存器无法写入")
             return
         }
-
-        val bytes = ByteArray(reg.size) { i -> ((newVal ushr (i * 8)) and 0xFF).toByte() }
         val svc = agentService ?: return
-        svc.writeMem(reg.address, bytes).thenAccept {
-            // 写入成功后立即重读该寄存器
-            readRegisterBlocks(listOf(reg))
-        }.exceptionally { err ->
+        val device = svdDevice
+        val epoch = svc.watchBindingEpoch
+        val current = registerValues[reg.path]?.toULong()?.takeIf { readPolicy.mayPoll(reg) }
+        val input = promptHex(
+            "写入寄存器",
+            buildString {
+                append("${reg.name} @ 0x${reg.address.toString(16)}，请输入 ${reg.size * 8} 位总线写入值。")
+                if (write.effects.isNotEmpty()) append("\n${write.effects.joinToString("、")}")
+            },
+            write.defaultWord(current),
+        ) ?: return
+        val word = runCatching { write.validateWord(input) }.getOrElse {
+            Messages.showErrorDialog(project, it.message, "寄存器写入值无效")
+            return
+        }
+        if (write.effects.isNotEmpty() && Messages.showYesNoDialog(
+                project, "向 ${reg.name} 写入 0x${word.toString(16)}？\n${write.effects.joinToString("、")}",
+                "确认寄存器写入", Messages.getWarningIcon(),
+            ) != Messages.YES
+        ) return
+        if (isCurrentAccess(device, svc, epoch)) {
+            completeRegisterWrite(reg, device, svc.writeMmio(reg.address, reg.size, word))
+        }
+    }
+
+    private fun promptEditField(reg: SvdRegister, field: SvdField) {
+        val write = SvdRegisterWrite(reg)
+        val canPoll = readPolicy.mayPoll(reg)
+        write.fieldProblem(field, canPoll)?.let {
+            Messages.showInfoMessage(project, it, "位域无法写入")
+            return
+        }
+        val svc = agentService ?: return
+        val device = svdDevice
+        val epoch = svc.watchBindingEpoch
+        val action = field.writeAction ?: reg.writeAction
+        val currentField = if (canPoll && action == SvdWriteAction.MODIFY) {
+            registerValues[reg.path]?.let(field::extractValue)?.toULong() ?: 0UL
+        } else 0UL
+        val hint = when {
+            action == SvdWriteAction.MODIFY -> "请输入位域的新值。"
+            action.unconditional -> "确认后，任意写入都会触发「${action.label}」。"
+            else -> "${action.label}。掩码中的 1 表示要操作该位。"
+        }
+        val input = promptHex("写入位域", "${reg.name}.${field.name} ${field.bitsText}\n$hint", currentField) ?: return
+        if (!isCurrentAccess(device, svc, epoch)) return
+        val read = if (write.needsCurrentForField(field)) {
+            svc.readMmio(reg.address, reg.size, 1).thenApply { decodeRegister(it, 0, reg.size).toULong() }
+        } else java.util.concurrent.CompletableFuture.completedFuture(null)
+        val operation = read.thenCompose { current ->
+            check(isCurrentAccess(device, svc, epoch)) { "SVD 或调试会话已切换" }
+            val word = write.wordForField(field, input, current, canPoll)
+            svc.writeMmio(reg.address, reg.size, word)
+        }
+        completeRegisterWrite(reg, device, operation)
+    }
+
+    private fun promptHex(title: String, message: String, initial: ULong): ULong? {
+        val input = Messages.showInputDialog(project, message, title, AllIcons.Actions.Edit,
+            "0x${initial.toString(16).uppercase(Locale.ROOT)}", null) ?: return null
+        val value = input.trim().removePrefix("0x").removePrefix("0X").toULongOrNull(16)
+        if (value == null) Messages.showErrorDialog(project, "请输入有效的十六进制数。", title)
+        return value
+    }
+
+    private fun isCurrentAccess(device: SvdDevice?, svc: AgentService, epoch: Long): Boolean =
+        !disposed && svdDevice === device && svc.watchBindingEpoch == epoch
+
+    private fun completeRegisterWrite(reg: SvdRegister, device: SvdDevice?, operation: java.util.concurrent.CompletableFuture<*>) {
+        operation.whenComplete { _, error ->
             UIUtil.invokeLaterIfNeeded {
-                Messages.showErrorDialog(project, "写入失败: ${err.message}", "寄存器写错误")
+                if (disposed || svdDevice !== device) return@invokeLaterIfNeeded
+                if (error != null) {
+                    Messages.showErrorDialog(project, error.cause?.message ?: error.message, "寄存器写入失败")
+                } else if (readPolicy.mayPoll(reg)) {
+                    readRegisterBlocks(listOf(reg), explicit = true)
+                } else {
+                    registerValues.remove(reg.path)
+                    updateBitfieldTable()
+                    tree.repaint()
+                }
             }
-            null
         }
     }
 
     private fun updateBitfieldTableFor(reg: SvdRegister) {
         selectedRegister = reg
+        val mayPoll = readPolicy.mayPoll(reg)
+        val write = SvdRegisterWrite(reg)
+        editRegButton.isEnabled = write.problem == null
+        editRegButton.toolTipText = write.problem ?: "按寄存器宽度写入总线值"
+        readRegButton.isEnabled = reg.canRead
+        readRegButton.toolTipText = if (!reg.canRead) "SVD 不允许读取" else if (!mayPoll)
+            "单次读取，可能改变目标状态" else "立即读取"
+        addWatchButton.isEnabled = mayPoll
+        addWatchButton.toolTipText = if (mayPoll) "添加到实时变量监视" else "此寄存器不参与周期读取"
+        addScopeButton.isEnabled = mayPoll
+        addScopeButton.toolTipText = if (mayPoll) "添加到示波器" else "此寄存器不参与周期读取"
         val curVal = registerValues[reg.path]
         val curHex = if (curVal != null) "0x%08X".format(Locale.ROOT, curVal) else "—"
         val resetHex = if (reg.resetValue != null) "0x%08X".format(Locale.ROOT, reg.resetValue) else "?"
 
         regNameLabel.text = "${reg.path.substringBefore("/")}  ➜  ${reg.name}"
         metaLabel.text = "物理地址: 0x%08X    大小: ${reg.size * 8} 位    访问: ${reg.access ?: "RW"}    复位值: $resetHex    当前值: $curHex".format(Locale.ROOT, reg.address)
-        descLabel.text = if (!reg.description.isNullOrBlank()) "说明: ${reg.description}" else ""
-        descLabel.isVisible = !reg.description.isNullOrBlank()
+        val readHint = when {
+            !reg.canRead -> "不可读取"
+            !mayPoll -> "仅读取一次 · 可能改变硬件状态"
+            else -> null
+        }
+        descLabel.text = (listOfNotNull(readHint, reg.description) + write.effects).joinToString(" · ")
+        descLabel.toolTipText = descLabel.text.takeIf(String::isNotBlank)
+        descLabel.isVisible = descLabel.text.isNotBlank()
 
         bitfieldModel.rowCount = 0
         for (f in reg.fields) {
-            val fValStr = if (curVal != null) "0x" + f.extractValue(curVal).toString(16).uppercase(Locale.ROOT) else "—"
-            val enumName = if (curVal != null) f.enumName(curVal) else null
-            val desc = listOfNotNull(enumName?.let { "[$it]" }, f.description).joinToString(" ")
+            val readable = curVal?.takeIf { reg.canReadField(f) }
+            val fValStr = if (readable != null) "0x" + f.extractValue(readable).toULong().toString(16).uppercase(Locale.ROOT) else "—"
+            val enumName = readable?.let(f::enumName)
+            val action = f.writeAction ?: reg.writeAction
+            val desc = listOfNotNull(enumName?.let { "[$it]" }, f.access,
+                action.takeUnless { it == SvdWriteAction.MODIFY }?.label,
+                f.readAction?.let { "读取有副作用" }, f.description).joinToString(" ")
             bitfieldModel.addRow(arrayOf(f.name, f.bitsText, fValStr, desc))
         }
         rightCardLayout.show(rightCardPanel, "DETAILS")
@@ -736,17 +821,25 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
     }
 
     fun loadSvdFile(file: File) {
+        val revision = ++svdLoadRevision
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
                 val dev = SvdParser.parse(file)
-                svdDevice = dev
+                val policy = SvdRegisterReadPolicy(dev.peripherals.flatMap { it.registers })
                 UIUtil.invokeLaterIfNeeded {
+                    if (disposed || revision != svdLoadRevision) return@invokeLaterIfNeeded
+                    svdDevice = dev
+                    readPolicy = policy
+                    registerValues.clear()
+                    selectedRegister = null
+                    rightCardLayout.show(rightCardPanel, "EMPTY")
                     deviceLabel.text = "${dev.name} (${dev.peripherals.size} 外设)"
                     deviceLabel.toolTipText = "${file.absolutePath} - ${dev.description ?: ""}"
                     applyFilter(currentFilter)
                 }
             } catch (e: Exception) {
                 UIUtil.invokeLaterIfNeeded {
+                    if (disposed || revision != svdLoadRevision) return@invokeLaterIfNeeded
                     deviceLabel.text = "解析 SVD 失败: ${e.message}"
                     deviceLabel.toolTipText = e.message
                 }
@@ -825,63 +918,43 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         }
     }
 
-    /**
-     * 底层读块执行：相邻地址合并（gap <= 64 字节，max_block <= 1024 字节）。
-     * 对标 software_ref/src/stores/svd.ts 中的 readRegisterBlocks 核心算法。
-     */
-    fun readRegisterBlocks(regs: List<SvdRegister>) {
-        if (regs.isEmpty()) return
-        val sorted = regs.sortedBy { it.address }
-
-        data class Block(var start: Long, var size: Int, val regs: MutableList<SvdRegister>)
-        val blocks = mutableListOf<Block>()
-        val gapLimit = 64L
-        val maxBlock = 1024
-
-        for (reg in sorted) {
-            val last = blocks.lastOrNull()
-            if (last != null) {
-                val lastEnd = last.start + last.size
-                val gap = reg.address - lastEnd
-                val newSize = (reg.address + reg.size - last.start).toInt()
-                if (gap in 0..gapLimit && newSize <= maxBlock) {
-                    last.size = newSize
-                    last.regs.add(reg)
-                    continue
-                }
-            }
-            blocks.add(Block(reg.address, reg.size, mutableListOf(reg)))
-        }
-
+    /** 批量只读相邻、同宽且可安全轮询的寄存器。显式读取最多访问一个寄存器。 */
+    private fun readRegisterBlocks(regs: List<SvdRegister>, explicit: Boolean = false) {
         val svc = agentService ?: return
-        for (block in blocks) {
-            svc.readMem(block.start, block.size).thenAccept { bytes ->
-                if (bytes.isEmpty()) {
-                    readFailCount.incrementAndGet()
-                    UIUtil.invokeLaterIfNeeded { updateStatusLabel() }
-                } else {
-                    readFailCount.set(0)
-                    for (reg in block.regs) {
-                        val off = (reg.address - block.start).toInt()
-                        var v = 0L
-                        for (i in 0 until reg.size.coerceAtMost(8)) {
-                            if (off + i < bytes.size) {
-                                v = v or ((bytes[off + i].toLong() and 0xFF) shl (8 * i))
-                            }
+        val blocks = readPolicy.plan(regs, explicit)
+        if (blocks.isEmpty() || (!explicit && !bulkReadPending.compareAndSet(false, true))) return
+        val device = svdDevice
+        val epoch = svc.watchBindingEpoch
+        val reads = blocks.map { block ->
+            svc.readMmio(block.address, block.width, block.count).whenComplete { bytes, error ->
+                UIUtil.invokeLaterIfNeeded {
+                    if (!isCurrentAccess(device, svc, epoch)) return@invokeLaterIfNeeded
+                    if (error != null) {
+                        readFailCount.incrementAndGet()
+                        statusLabel.toolTipText = error.cause?.message ?: error.message
+                        if (explicit) Messages.showErrorDialog(project, statusLabel.toolTipText, "寄存器读取失败")
+                    } else {
+                        readFailCount.set(0)
+                        statusLabel.toolTipText = null
+                        for (reg in block.registers) {
+                            registerValues[reg.path] = decodeRegister(bytes, (reg.address - block.address).toInt(), reg.size)
                         }
-                        registerValues[reg.path] = v
-                    }
-                    UIUtil.invokeLaterIfNeeded {
                         tree.repaint()
                         updateBitfieldTable()
                     }
+                    updateStatusLabel()
                 }
-            }.exceptionally {
-                readFailCount.incrementAndGet()
-                UIUtil.invokeLaterIfNeeded { updateStatusLabel() }
-                null
             }
         }
+        if (!explicit) java.util.concurrent.CompletableFuture.allOf(*reads.toTypedArray()).whenComplete { _, _ ->
+            bulkReadPending.set(false)
+        }
+    }
+
+    private fun decodeRegister(bytes: ByteArray, offset: Int, width: Int): Long {
+        var value = 0L
+        for (i in 0 until width) value = value or ((bytes[offset + i].toLong() and 0xFF) shl (i * 8))
+        return value
     }
 
     /** 同步/重启动态刷新定时器 */
@@ -902,6 +975,7 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
     }
 
     override fun dispose() {
+        disposed = true
         refreshTimer?.stop()
         refreshTimer = null
         stateListenerRemover?.invoke()
@@ -958,15 +1032,23 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
                 }
                 is RegisterTreeNode -> {
                     val reg = value.register
-                    val isChecked = isAutoRefresh(reg.path)
+                    val mayPoll = readPolicy.mayPoll(reg)
+                    val isChecked = mayPoll && isAutoRefresh(reg.path)
                     autoCheckBox.isVisible = true
+                    autoCheckBox.isEnabled = mayPoll
                     autoCheckBox.isSelected = isChecked
-                    autoCheckBox.toolTipText = if (isChecked) "已开启动态自动刷新" else "点击开启此寄存器动态自动刷新"
+                    autoCheckBox.toolTipText = when {
+                        !mayPoll -> "此寄存器不参与周期读取"
+                        isChecked -> "已开启动态自动刷新"
+                        else -> "点击开启此寄存器动态自动刷新"
+                    }
 
                     coloredComponent.clear()
                     // 移除冗余图标，对标独立软件：复选框 + 寄存器名 + 地址 + 实时值
                     coloredComponent.icon = null
                     coloredComponent.append(reg.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
+                    if (!mayPoll) coloredComponent.append(if (reg.canRead) " [手动读]" else " [不可读]",
+                        SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
                     coloredComponent.append("  0x%08X".format(Locale.ROOT, reg.address), SimpleTextAttributes.GRAYED_ATTRIBUTES)
 
                     val curVal = registerValues[reg.path]

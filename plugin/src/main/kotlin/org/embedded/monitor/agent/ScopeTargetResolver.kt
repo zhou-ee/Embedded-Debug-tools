@@ -4,6 +4,7 @@ import java.awt.Color
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ValueFormat
 import org.embedded.monitor.settings.PersistedScopeChannel
+import org.embedded.monitor.core.SCOPE_LANE_COUNT
 import org.embedded.monitor.watch.WatchExpressionParser
 
 internal typealias ElfSymbolsByName = Map<String, List<SymbolNode>>
@@ -26,6 +27,7 @@ object ScopeTargetResolver {
                 channelId = nextId(),
                 formatOverride = channel.formatOverride,
                 declarationFile = channel.declarationFile.ifBlank { null },
+                displayLane = channel.displayLane.coerceIn(1, SCOPE_LANE_COUNT),
             ) to channel.useAsXAxis
         }.groupBy { (channel, _) ->
             channel.expression?.let { it to channel.declarationFile?.replace('\\', '/') } ?: channel.address

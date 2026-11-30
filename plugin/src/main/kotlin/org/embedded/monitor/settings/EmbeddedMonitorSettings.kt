@@ -31,6 +31,7 @@ data class PersistedScopeChannel(
     var formatOverride: Boolean = false,
     var declarationFile: String = "",
     var useAsXAxis: Boolean = false,
+    var displayLane: Int = 1,
 )
 
 /**
@@ -81,6 +82,7 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
         var watchRefreshFreq: Int = 5,
         var watchItems: MutableList<PersistedWatchItem> = mutableListOf(),
         var scopeChannels: MutableList<PersistedScopeChannel> = mutableListOf(),
+        var scopeSplitDisplay: Boolean = false,
         /** 示波数据源：swd（SWD 轮询）/ rtt（RTT 推送）/ uart（串口，待硬件） */
         var scopeSource: String = "swd",
         /** UART 数据源串口号（如 COM5）；空 = 未配置 */

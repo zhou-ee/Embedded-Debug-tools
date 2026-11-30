@@ -20,9 +20,8 @@ internal class ScopeXAxis private constructor(
     }
 
     /** One worker owns this cache. Returned frames contain only immutable sample views. */
-    internal class Projector {
-        private class ChannelProjection {
-            val points = SampleSeries()
+    internal class Projector(private val indexCurves: Boolean = true) {
+        private class ChannelProjection(val points: SampleSeries = SampleSeries()) {
             var processed: ScopeSample? = null
             var missingX = false
 
@@ -47,6 +46,10 @@ internal class ScopeXAxis private constructor(
         private val curves = mutableMapOf<Long, ChannelProjection>()
         private val minima = ArrayDeque<ScopeSample>()
         private val maxima = ArrayDeque<ScopeSample>()
+
+        private fun newCurve(): ChannelProjection = if (indexCurves) {
+            ChannelProjection(SampleSeries(ScopeXYSeries.BLOCK_SIZE))
+        } else ChannelProjection()
 
         fun clear() {
             key = null
@@ -104,15 +107,16 @@ internal class ScopeXAxis private constructor(
             val through = source.lastOrNull()?.timestampNanos
             curves.keys.retainAll(samples.keys)
             samples.replaceAll { id, series ->
-                var curve = curves.getOrPut(id, ::ChannelProjection)
+                var curve = curves.getOrPut(id, ::newCurve)
                 var from = curve.resumeAt(series)
                 if (from < 0) {
-                    curve = ChannelProjection()
+                    curve = newCurve()
                     curves[id] = curve
                     from = 0
                 }
                 if (through != null) appendCurve(curve, series, from, retained, through)
-                curve.retainedFrom(maxOf(firstTime, series.firstOrNull()?.timestampNanos ?: Long.MAX_VALUE))
+                val retainFrom = maxOf(firstTime, series.firstOrNull()?.timestampNanos ?: Long.MAX_VALUE)
+                if (indexCurves) curve.points.freezeXYFrom(retainFrom) else curve.retainedFrom(retainFrom)
             }
             return ScopeXAxis(channel, source, origin ?: BigDecimal.ZERO, min, max)
         }
@@ -142,7 +146,7 @@ internal class ScopeXAxis private constructor(
 
     companion object {
         fun project(samples: MutableMap<Long, List<ScopeSample>>, channel: ScopeVariable): ScopeXAxis =
-            Projector().project(samples, channel)
+            Projector(indexCurves = false).project(samples, channel)
 
         private fun ScopeSample.rawValue(format: ValueFormat): BigDecimal? {
             val bits = rawBits ?: return null

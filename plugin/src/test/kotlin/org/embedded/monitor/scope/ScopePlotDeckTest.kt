@@ -1,0 +1,61 @@
+package org.embedded.monitor.scope
+
+import org.embedded.monitor.core.ScopeSample
+import org.embedded.monitor.core.ScopeVariable
+import org.embedded.monitor.core.ScopeWaveformPanel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Test
+import java.awt.Container
+import java.awt.event.InputEvent
+import java.awt.event.MouseEvent
+import javax.swing.JScrollPane
+import javax.swing.SwingUtilities
+
+class ScopePlotDeckTest {
+    @Test
+    fun splitChartsShareHostRangeAndPinWhileKeepingIndependentYAxes() = SwingUtilities.invokeAndWait {
+        val deck = ScopePlotDeck()
+        val a = ScopeVariable("rpm", 0x20000000, 4, displayLane = 1)
+        val b = ScopeVariable("current", 0x20000004, 4, displayLane = 3)
+        val frame = mapOf(a.channelId to listOf(ScopeSample(1_000_000_000L, 700f), ScopeSample(2_000_000_000L, 800f)),
+            b.channelId to listOf(ScopeSample(10_000_000_000L, 0.4f), ScopeSample(11_000_000_000L, 0.5f)))
+        try {
+            deck.setFrame(frame, listOf(a, b), null)
+            deck.setSplitDisplay(true)
+            val rows = (deck.components.single() as JScrollPane).viewport.view as Container
+            val plots = rows.components.map { row -> (row as Container).components.filterIsInstance<ScopeWaveformPanel>().single() }
+            val (top, bottom) = plots
+            assertEquals(11.0, top.latestTimeSec(), 0.0)
+            assertEquals(top.timeRange(), bottom.timeRange())
+            assertEquals(800f, top.referenceSeries()?.last()?.value)
+            assertEquals(0.5f, bottom.referenceSeries()?.last()?.value)
+
+            deck.setYRange(0.0, 1000.0, 1)
+            deck.setYRange(-1.0, 1.0, 3)
+            assertEquals(0.0 to 1000.0, top.yRange())
+            assertEquals(-1.0 to 1.0, bottom.yRange())
+            assertFalse(top.isAutoRange())
+            assertFalse(bottom.isAutoRange())
+            deck.setTimePerDivision(0.25)
+            assertEquals(top.timeRange(), bottom.timeRange())
+
+            bottom.setSize(640, 200)
+            bottom.dispatchEvent(MouseEvent(bottom, MouseEvent.MOUSE_CLICKED, 0, InputEvent.ALT_DOWN_MASK,
+                300, 80, 1, false, MouseEvent.BUTTON1))
+            assertNotNull(bottom.horizontalView().pinned)
+            assertEquals(bottom.horizontalView().pinned, top.horizontalView().pinned)
+
+            deck.setSplitDisplay(false)
+            val overlay = deck.components.single() as ScopeWaveformPanel
+            assertEquals(bottom.timeRange(), overlay.timeRange())
+            assertEquals(bottom.horizontalView().pinned, overlay.horizontalView().pinned)
+            deck.setSplitDisplay(true)
+            assertEquals(0.0 to 1000.0, top.yRange())
+            assertEquals(-1.0 to 1.0, bottom.yRange())
+        } finally {
+            deck.stopRepaintTimer()
+        }
+    }
+}

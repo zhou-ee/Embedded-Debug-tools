@@ -23,6 +23,7 @@ import org.embedded.monitor.core.ScopePalette
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ScopeWaveformPanel
 import org.embedded.monitor.core.ScopeXAxis
+import org.embedded.monitor.core.SCOPE_LANE_COUNT
 import org.embedded.monitor.core.ValueFormat
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
 import org.embedded.monitor.settings.ScopeFrequencyField
@@ -97,7 +98,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private val droppedLabel = JBLabel("")
 
     // 主体画布
-    private val waveform = ScopeWaveformPanel()
+    private val waveform = ScopePlotDeck()
 
     // 底部通道芯片栏（只占极少垂直空间，水平自适应滚动）
     private val chipsContainer = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(6), JBUI.scale(3))).apply {
@@ -136,22 +137,18 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         toolTipText = "示波数据来源：SWD 轮询（默认）/ RTT（目标机经调试通道推送）/ UART（COM 口独立通路，" +
                 "承载示波与日志链路；实时变量监视不走 UART，仍需 SWD 调试态）"
         addActionListener {
-            // init 的编程式选中（恢复持久化源）不触发切换——否则打开 CLion
-            // 面板即自动拉起引擎（实测"调试默认开启"的根因）
+            // 恢复已保存的选择或同步其他面板时，无需重发源配置。
             if (suppressSourceEvents) return@addActionListener
             val kind = when (selectedIndex) {
                 1 -> "rtt"; 2 -> "uart"; else -> "swd"
             }
+            service.setScopeSource(kind)
             updateUartControlsVisibility(kind)
             syncScopeFrequency(kind)
-            val ok = service.setScopeSource(kind)
-            if (!ok && kind != "swd") {
-                service.notify("数据源切换失败（引擎未连接或源暂不可用）", com.intellij.notification.NotificationType.WARNING)
-            }
         }
     }
 
-    /** true = init 编程式选中期间（抑制"恢复持久化源"触发引擎自动连接） */
+    /** 初始化或同步其他面板时抑制编程式选中事件。 */
     private var suppressSourceEvents = true
 
     /** UART 子控件可见性：源=UART 时显示串口号/波特率选择。 */
@@ -213,6 +210,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         font = JBFont.label().deriveFont(10.5f)
         toolTipText = "曲线显示策略：连线（缺样维持）/ 散点 / 阶梯 / 平滑"
     }
+    private val plotLayoutCombo = JComboBox(arrayOf("叠加", "分区")).apply {
+        toolTipText = "分区共用横轴和游标，每区独立设置 Y 轴。在通道菜单中分配分区。"
+        accessibleContext.accessibleName = "示波器布局"
+    }
     private val timeAxisCombo = JComboBox(arrayOf("主机时间")).apply {
         preferredSize = Dimension(JBUI.scale(110), JBUI.scale(22))
         font = JBFont.label().deriveFont(10.5f)
@@ -239,19 +240,15 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         suppressSourceEvents = false
         suppressUartEvents = false
         // 面板间同步：另一面板切换源时更新本下拉（避免双向监听回环）
-        service.scopeSourceListeners.add { kind ->
-            javax.swing.SwingUtilities.invokeLater {
-                val idx = when (kind) { "rtt" -> 1; "uart" -> 2; else -> 0 }
-                if (scopeSourceCombo.selectedIndex != idx) {
-                    // 另一面板已完成 setScopeSource，此处仅同步 UI（编程式
-                    // 选中同样触发 ActionListener——抑制避免重复引擎请求）
-                    suppressSourceEvents = true
-                    scopeSourceCombo.selectedIndex = idx
-                    suppressSourceEvents = false
-                }
-                updateUartControlsVisibility(kind)
-                syncScopeFrequency(kind)
+        service.addScopeSourceListener(this) { kind ->
+            val idx = when (kind) { "rtt" -> 1; "uart" -> 2; else -> 0 }
+            if (scopeSourceCombo.selectedIndex != idx) {
+                suppressSourceEvents = true
+                scopeSourceCombo.selectedIndex = idx
+                suppressSourceEvents = false
             }
+            updateUartControlsVisibility(kind)
+            syncScopeFrequency(kind)
         }
         // 枚举系统串口（后台请求 agent，不阻塞 EDT）
         com.intellij.util.ui.update.UiNotifyConnector.doWhenFirstShown(uartPortCombo) {
@@ -324,15 +321,23 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
         followButton.addActionListener { waveform.setFollowLatest(followButton.isSelected) }
         autoRangeButton.addActionListener { waveform.setAutoRange(autoRangeButton.isSelected) }
-        gridButton.addActionListener { waveform.showGrid = gridButton.isSelected }
+        gridButton.addActionListener { waveform.setGrid(gridButton.isSelected) }
         exportButton.addActionListener { exportCsv() }
         displayModeCombo.addActionListener {
-            waveform.displayMode = when (displayModeCombo.selectedIndex) {
+            waveform.setDisplayMode(when (displayModeCombo.selectedIndex) {
                 1 -> ScopeWaveformPanel.DisplayMode.SCATTER
                 2 -> ScopeWaveformPanel.DisplayMode.STEP
                 3 -> ScopeWaveformPanel.DisplayMode.SMOOTH
                 else -> ScopeWaveformPanel.DisplayMode.LINE
-            }
+            })
+        }
+        plotLayoutCombo.selectedIndex = if (settings.state.scopeSplitDisplay) 1 else 0
+        waveform.setSplitDisplay(settings.state.scopeSplitDisplay)
+        plotLayoutCombo.addActionListener {
+            val split = plotLayoutCombo.selectedIndex == 1
+            settings.update { it.scopeSplitDisplay = split }
+            waveform.setSplitDisplay(split)
+            refreshChannelChips()
         }
         timeAxisCombo.addActionListener {
             if (timeAxisSelecting) return@addActionListener
@@ -389,7 +394,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         followButton.preferredSize = btnDim
 
         autoRangeButton.icon = AllIcons.Actions.MoveTo2
-        autoRangeButton.toolTipText = "Y 轴自动量程 (Auto Range)"
+        autoRangeButton.toolTipText = "当前波形分区的 Y 轴自动量程"
         autoRangeButton.preferredSize = btnDim
 
         gridButton.icon = GridIcon(JBUI.scale(14))
@@ -431,6 +436,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar2.add(uartBaudCombo)
         bar2.add(JBLabel("显示").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar2.add(displayModeCombo)
+        bar2.add(plotLayoutCombo)
         bar2.add(JBLabel("横轴").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar2.add(timeAxisCombo)
 
@@ -574,8 +580,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             val isXAxis = variable.channelId == service.scopeXAxisChannelId
             val visStr = when {
                 isXAxis -> "横轴"
-                variable.visible -> "已显示"
-                else -> "已隐藏"
+                else -> listOfNotNull(
+                    "分区 ${variable.displayLane}".takeIf { settings.state.scopeSplitDisplay },
+                    if (variable.visible) "已显示" else "已隐藏",
+                ).joinToString(" · ")
             }
             val addrStr = if (variable.resolved && !service.watchBindingsSuspended)
                 String.format(Locale.ROOT, "0x%08X", variable.address) else "待定位"
@@ -585,7 +593,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 "末值: $valStr<br/>" +
                 "<hr/>" +
                 (if (isXAxis) "" else "• 左键单击：切换显示/隐藏<br/>") +
-                "• 右击：更改颜色 / 调节 Y 轴 / 数据格式<br/>" +
+                "• 右击：分配分区 / 更改颜色 / 调节 Y 轴 / 数据格式<br/>" +
                 "• 点击右侧 ×：移除该通道</html>"
         }
 
@@ -601,7 +609,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         private fun buildText(): String {
             if (variable.channelId == service.scopeXAxisChannelId) return "X · ${variable.name}"
             val valStr = lastValue?.let { ": " + formatValue(it) } ?: ""
-            return "${variable.name}$valStr"
+            val lane = if (settings.state.scopeSplitDisplay) "${variable.displayLane} · " else ""
+            return "$lane${variable.name}$valStr"
         }
 
         override fun paintComponent(g: Graphics) {
@@ -779,6 +788,20 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
         menu.addSeparator()
 
+        val laneMenu = JMenu("移动到波形分区").apply {
+            isEnabled = variable.channelId != service.scopeXAxisChannelId
+        }
+        for (lane in 1..SCOPE_LANE_COUNT) {
+            laneMenu.add(javax.swing.JRadioButtonMenuItem("分区 $lane", variable.displayLane == lane).apply {
+                addActionListener {
+                    service.setScopeDisplayLane(variable.channelId, lane)
+                    if (plotLayoutCombo.selectedIndex != 1) plotLayoutCombo.selectedIndex = 1
+                    refreshChannelChips()
+                }
+            })
+        }
+        menu.add(laneMenu)
+
         // 2. 更改通道颜色 (Preset + Custom Color)
         val colorMenu = JMenu("更改通道颜色").apply {
             icon = AllIcons.General.Modified
@@ -851,6 +874,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         // 4. 调节 Y 轴范围 (Y-Axis Range)
         val yMenu = JMenu("调节 Y 轴范围").apply {
             icon = AllIcons.Actions.MoveTo2
+            isEnabled = variable.channelId != service.scopeXAxisChannelId
         }
         yMenu.add(JMenuItem("自适应此通道范围 (Fit Channel Range)").apply {
             addActionListener {
@@ -865,17 +889,15 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 val maxV = valid.maxOrNull()!!.toDouble()
                 val span = if (maxV > minV) maxV - minV else if (abs(maxV) > 0) abs(maxV) * 0.2 else 1.0
                 val pad = span * 0.15
-                waveform.setYRange(minV - pad, maxV + pad)
-                autoRangeButton.isSelected = false
+                waveform.setYRange(minV - pad, maxV + pad, variable.displayLane)
             }
         })
         yMenu.add(JMenuItem("手动设置 Y 轴每格数值...").apply {
-            addActionListener { promptSetValuePerDiv() }
+            addActionListener { promptSetValuePerDiv(variable.displayLane) }
         })
-        yMenu.add(JMenuItem("恢复全局自动量程 (Auto Range)").apply {
+        yMenu.add(JMenuItem("恢复此分区自动量程").apply {
             addActionListener {
-                waveform.setAutoRange(true)
-                autoRangeButton.isSelected = true
+                waveform.setAutoRange(true, variable.displayLane)
             }
         })
         menu.add(yMenu)
@@ -1006,19 +1028,19 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         waveform.setTimePerDivision(value)
     }
 
-    private fun promptSetValuePerDiv() {
-        val current = waveform.valuePerDivision()
+    private fun promptSetValuePerDiv(lane: Int? = null) {
+        val current = waveform.valuePerDivision(lane)
         val input = Messages.showInputDialog(
             project,
             String.format(Locale.ROOT, "Y 轴每格数值，当前 %.4g：", current),
             "设置 Y 单位长度", null,
         )?.trim() ?: return
         val value = input.toDoubleOrNull()
-        if (value == null || value <= 0) {
+        if (value == null || !value.isFinite() || value <= 0) {
             Messages.showErrorDialog(project, "请输入正数。", "设置 Y 单位长度")
             return
         }
-        waveform.setValuePerDivision(value)
+        waveform.setValuePerDivision(value, lane)
     }
 
     private fun exportCsv() {

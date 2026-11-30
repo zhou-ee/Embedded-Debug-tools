@@ -19,7 +19,10 @@ data class ScopeVariable @JvmOverloads constructor(
     val formatOverride: Boolean = false,
     val declarationFile: String? = null,
     val bindingIssue: String? = null,
+    val displayLane: Int = 1,
 )
+
+internal const val SCOPE_LANE_COUNT = 4
 
 /** 曲线调色板（对齐独立软件 software_ref PALETTE: #61afef, #98c379, #e06c75, #e5c07b, #c678dd, #56b6c2）。 */
 object ScopePalette {

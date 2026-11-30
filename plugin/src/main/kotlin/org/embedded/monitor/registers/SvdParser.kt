@@ -52,249 +52,194 @@ object SvdParser {
         val deviceName = root.childText("name") ?: "UnknownDevice"
         val deviceDesc = root.childText("description")
 
-        // 收集所有外设元素
-        val rawPeripherals = mutableMapOf<String, RawPeripheral>()
-        val pList = root.childElements("peripherals")
-        val pElements = if (pList.isNotEmpty()) {
-            pList.first().childElements("peripheral")
-        } else {
-            root.childElements("peripheral")
-        }
-
-        for (pe in pElements) {
-            val pName = pe.childText("name") ?: continue
-            val derivedFrom = pe.getAttribute("derivedFrom").takeIf { it.isNotBlank() }
-                ?: pe.childText("derivedFrom")
-            val baseAddress = parseNumber(pe.childText("baseAddress"))
-            val desc = pe.childText("description")
-            val group = pe.childText("groupName")
-            rawPeripherals[pName] = RawPeripheral(
-                name = pName,
-                derivedFrom = derivedFrom,
-                baseAddress = baseAddress,
-                description = desc,
-                groupName = group,
-                element = pe,
-            )
-        }
-
-        // 解析寄存器列表并处理 derivedFrom 继承
-        val peripherals = mutableListOf<SvdPeripheral>()
-        for (raw in rawPeripherals.values) {
-            val registers = resolveRegistersForPeripheral(raw, rawPeripherals)
-            peripherals.add(
-                SvdPeripheral(
-                    name = raw.name,
-                    description = raw.description,
-                    groupName = raw.groupName,
-                    baseAddress = raw.baseAddress,
-                    registers = registers.sortedBy { it.address },
-                )
-            )
-        }
-
-        return SvdDevice(
-            name = deviceName,
-            description = deviceDesc,
-            peripherals = peripherals.sortedBy { it.name },
-        )
+        val peripherals = root.childElements("peripherals").firstOrNull()?.childElements("peripheral")
+            ?: root.childElements("peripheral")
+        val declarations = Declarations(peripherals)
+        val deviceDefaults = RegisterDefaults().with(root)
+        return SvdDevice(deviceName, deviceDesc, peripherals.mapNotNull { peripheral ->
+            val name = peripheral.childText("name") ?: return@mapNotNull null
+            val resolved = declarations.resolve(peripheral)
+            val baseAddress = resolved.text("baseAddress")?.let(::parseAddress)
+            val base = baseAddress ?: 0L
+            val definition = Definition(resolved.layers, resolved.complete && baseAddress != null)
+            val registers = mutableListOf<SvdRegister>()
+            parseRegisterNodes(definition, base, base, name, deviceDefaults, declarations, registers)
+            SvdPeripheral(name, definition.text("description"), definition.text("groupName"), base,
+                registers.sortedBy { it.address })
+        }.sortedBy { it.name })
     }
 
-    private data class RawPeripheral(
-        val name: String,
-        val derivedFrom: String?,
-        val baseAddress: Long,
-        val description: String?,
-        val groupName: String?,
-        val element: Element,
-    )
-
-    private fun resolveRegistersForPeripheral(
-        raw: RawPeripheral,
-        all: Map<String, RawPeripheral>,
-        visited: MutableSet<String> = mutableSetOf(),
-    ): List<SvdRegister> {
-        if (!visited.add(raw.name)) return emptyList()
-
-        val directRegisters = parseRegistersFromElement(raw.element, raw.baseAddress, raw.name)
-        if (directRegisters.isNotEmpty()) {
-            return directRegisters
-        }
-
-        // 若无自身寄存器且存在 derivedFrom，则复制目标外设的寄存器并以自身 baseAddress 重定位
-        val sourceName = raw.derivedFrom ?: return emptyList()
-        val sourceRaw = all[sourceName] ?: return emptyList()
-        val sourceRegisters = resolveRegistersForPeripheral(sourceRaw, all, visited)
-
-        return sourceRegisters.map { reg ->
-            val relOffset = reg.addressOffset
-            val absAddr = raw.baseAddress + relOffset
-            val newPath = "${raw.name}/${reg.name}"
-            reg.copy(
-                address = absAddr,
-                path = newPath,
-            )
-        }
-    }
-
-    private fun parseRegistersFromElement(
-        pElem: Element,
-        baseAddress: Long,
-        peripheralName: String,
-    ): List<SvdRegister> {
-        val out = mutableListOf<SvdRegister>()
-        val regsElem = pElem.childElements("registers").firstOrNull() ?: pElem
-
-        for (child in regsElem.childElements()) {
-            when (child.tagName) {
-                "register" -> {
-                    out.addAll(parseRegisterElement(child, baseAddress, peripheralName))
-                }
-                "cluster" -> {
-                    parseCluster(child, baseAddress, peripheralName, out)
-                }
-            }
-        }
-        return out
-    }
-
-    private fun parseCluster(
-        clusterElem: Element,
-        parentBase: Long,
-        parentPath: String,
-        out: MutableList<SvdRegister>,
+    private data class RegisterDefaults(
+        val bits: Long = 32,
+        val access: String? = null,
+        val reset: Long? = null,
     ) {
-        val clusterOffset = parseNumber(clusterElem.childText("addressOffset"))
-        val clusterName = clusterElem.childText("name") ?: "cluster"
-        val clusterBase = parentBase + clusterOffset
-        val clusterPath = "$parentPath/$clusterName"
-
-        for (child in clusterElem.childElements()) {
-            when (child.tagName) {
-                "register" -> {
-                    out.addAll(parseRegisterElement(child, clusterBase, clusterPath))
-                }
-                "cluster" -> {
-                    parseCluster(child, clusterBase, clusterPath, out)
-                }
-            }
-        }
-    }
-
-    private fun parseRegisterElement(
-        regElem: Element,
-        baseAddress: Long,
-        parentPath: String,
-    ): List<SvdRegister> {
-        val rawName = regElem.childText("name") ?: return emptyList()
-        val offset = parseNumber(regElem.childText("addressOffset"))
-        val sizeBits = (regElem.childText("size")?.let { parseNumber(it).toInt() } ?: 32).coerceAtLeast(8)
-        val sizeBytes = (sizeBits / 8).coerceAtLeast(1)
-        val access = regElem.childText("access")
-        val resetValue = regElem.childText("resetValue")?.let { parseNumber(it) }
-        val desc = regElem.childText("description")
-
-        // 位域解析
-        val fields = mutableListOf<SvdField>()
-        val fieldsElem = regElem.childElements("fields").firstOrNull()
-        if (fieldsElem != null) {
-            for (fe in fieldsElem.childElements("field")) {
-                parseFieldElement(fe)?.let { fields.add(it) }
-            }
-        }
-        val sortedFields = fields.sortedBy { it.bitOffset }
-
-        // 检查 dim 数组（畸形 SVD 的超大 dim/dimIndex 会展开出巨量对象，必须封顶）
-        val dimStr = regElem.childText("dim")
-        val dimCount = (dimStr?.let { parseNumber(it).toInt() } ?: 0).coerceIn(0, MAX_DIM_EXPAND)
-        if (dimCount > 1) {
-            val dimInc = (regElem.childText("dimIncrement")?.let { parseNumber(it) } ?: sizeBytes.toLong())
-                .coerceIn(0L, MAX_DIM_INCREMENT)
-            val dimIndexStr = regElem.childText("dimIndex")
-            val indices = resolveDimIndices(dimIndexStr, dimCount)
-
-            return (0 until dimCount).map { i ->
-                val idx = indices.getOrElse(i) { i.toString() }
-                val expandedName = formatDimName(rawName, idx)
-                val regAddr = baseAddress + offset + i * dimInc
-                val regPath = "$parentPath/$expandedName"
-                SvdRegister(
-                    name = expandedName,
-                    description = desc,
-                    address = regAddr,
-                    addressOffset = offset + i * dimInc,
-                    size = sizeBytes,
-                    access = access,
-                    resetValue = resetValue,
-                    fields = sortedFields,
-                    path = regPath,
-                )
-            }
-        }
-
-        val regAddr = baseAddress + offset
-        val regPath = "$parentPath/$rawName"
-        return listOf(
-            SvdRegister(
-                name = rawName,
-                description = desc,
-                address = regAddr,
-                addressOffset = offset,
-                size = sizeBytes,
-                access = access,
-                resetValue = resetValue,
-                fields = sortedFields,
-                path = regPath,
-            )
+        fun with(element: Element) = RegisterDefaults(
+            element.childText("size")?.let(::parseNumber) ?: bits,
+            element.childText("access") ?: access,
+            element.childText("resetValue")?.let(::parseNumber) ?: reset,
         )
     }
 
-    private fun parseFieldElement(fe: Element): SvdField? {
-        val name = fe.childText("name") ?: return null
-        val desc = fe.childText("description")
-        val access = fe.childText("access")
+    private class Definition(val layers: List<Element>, val complete: Boolean) {
+        fun text(name: String): String? = layers.firstNotNullOfOrNull { it.childText(name) }
+        fun children(list: (Element) -> List<Element>): List<Element> {
+            val nodes = linkedMapOf<String, Element>()
+            for (layer in layers.asReversed()) {
+                for (element in list(layer)) {
+                    element.childText("name")?.let { nodes[it] = element }
+                }
+            }
+            return nodes.values.toList()
+        }
+        fun defaults(parent: RegisterDefaults): RegisterDefaults =
+            layers.asReversed().fold(parent) { defaults, layer -> defaults.with(layer) }
+        fun writeConstraint(): SvdWriteConstraint? {
+            val item = layers.firstNotNullOfOrNull { it.childElements("writeConstraint").firstOrNull() }
+                ?: return null
+            val range = item.childElements("range").firstOrNull()
+            val minimum = range?.childText("minimum")?.let(::parseUnsigned)
+            val maximum = range?.childText("maximum")?.let(::parseUnsigned)
+            return SvdWriteConstraint(minimum, maximum,
+                item.childText("useEnumeratedValues").isTrue(),
+                item.childText("writeAsRead").isTrue() || (range != null && (minimum == null || maximum == null)))
+        }
+    }
 
+    private class Declarations(peripherals: List<Element>) {
+        private val elements = mutableMapOf<String, Element>()
+        private val paths = java.util.IdentityHashMap<Element, String>()
+
+        init {
+            peripherals.forEach { index(it, "") }
+        }
+
+        private fun index(element: Element, parent: String) {
+            val name = element.childText("name") ?: return
+            val key = if (parent.isEmpty()) name else "$parent.$name"
+            elements[key] = element
+            paths[element] = key
+            val children = when (element.tagName) {
+                "register" -> element.childElements("fields").firstOrNull()?.childElements("field").orEmpty()
+                "peripheral", "cluster" -> registerNodes(element)
+                else -> emptyList()
+            }
+            children.forEach { index(it, key) }
+        }
+
+        fun resolve(element: Element): Definition {
+            val layers = mutableListOf<Element>()
+            val visited = mutableSetOf<Element>()
+            var next = element
+            while (visited.add(next)) {
+                layers.add(next)
+                val reference = next.getAttribute("derivedFrom").ifBlank { next.childText("derivedFrom").orEmpty() }
+                if (reference.isBlank()) return Definition(layers, true)
+                val scope = paths[next].orEmpty().substringBeforeLast('.', "")
+                val parents = generateSequence(scope.takeIf { it.isNotEmpty() }) {
+                    it.substringBeforeLast('.', "").takeIf(String::isNotEmpty)
+                }
+                val candidates = parents.map { "$it.$reference" } + sequenceOf(reference)
+                next = candidates.mapNotNull { elements[it] }.firstOrNull { it.tagName == element.tagName }
+                    ?: break
+            }
+            return Definition(layers, false)
+        }
+    }
+
+    private fun registerNodes(element: Element): List<Element> =
+        (element.childElements("registers").firstOrNull() ?: element).childElements()
+            .filter { it.tagName == "register" || it.tagName == "cluster" }
+
+    private fun parseRegisterNodes(
+        parent: Definition, peripheralBase: Long, base: Long, path: String,
+        inherited: RegisterDefaults, declarations: Declarations, out: MutableList<SvdRegister>,
+    ) {
+        for (node in parent.children(::registerNodes)) {
+            val resolved = declarations.resolve(node)
+            val offsetText = resolved.text("addressOffset")
+            val addressOffset = offsetText?.let(::parseAddress)
+            val definition = Definition(resolved.layers, parent.complete && resolved.complete &&
+                (offsetText == null || addressOffset != null))
+            val name = definition.text("name") ?: continue
+            val offset = addressOffset ?: 0L
+            val defaults = definition.defaults(inherited)
+            if (node.tagName == "cluster") {
+                parseRegisterNodes(definition, peripheralBase, base + offset, "$path/$name", defaults, declarations, out)
+                continue
+            }
+            val size = if (defaults.bits in 1..64) ((defaults.bits + 7) / 8).toInt() else 0
+            val fields = definition.children { it.childElements("fields").firstOrNull()?.childElements("field").orEmpty() }
+                .mapNotNull { parseField(declarations.resolve(it)) }.sortedBy { it.bitOffset }
+            val count = parseNumber(definition.text("dim")).coerceIn(0, MAX_DIM_EXPAND.toLong()).toInt().coerceAtLeast(1)
+            val increment = (definition.text("dimIncrement")?.let(::parseNumber) ?: size.toLong())
+                .coerceIn(0, MAX_DIM_INCREMENT)
+            val indices = resolveDimIndices(definition.text("dimIndex"), count)
+            for (i in 0 until count) {
+                val expanded = if (count == 1 && definition.text("dim") == null) name
+                    else formatDimName(name, indices.getOrElse(i) { i.toString() })
+                val address = base + offset + i * increment
+                out.add(SvdRegister(expanded, definition.text("description"), address, address - peripheralBase,
+                    size, defaults.access, defaults.reset, fields, "$path/$expanded",
+                    definition.text("readAction"), definition.text("modifiedWriteValues")?.let(SvdWriteAction::parse)
+                        ?: SvdWriteAction.MODIFY,
+                    definition.writeConstraint(), !definition.complete))
+            }
+        }
+    }
+
+    private fun parseField(field: Definition): SvdField? {
+        val name = field.text("name") ?: return null
         var bitOffset = 0
         var bitWidth = 1
-
-        val rangeStr = fe.childText("bitRange")
-        if (rangeStr != null) {
-            val m = Regex("""\[(\d+):(\d+)\]""").find(rangeStr.trim())
-            if (m != null) {
-                val msb = m.groupValues[1].toInt()
-                val lsb = m.groupValues[2].toInt()
-                bitOffset = lsb
-                bitWidth = (msb - lsb + 1).coerceAtLeast(1)
-            }
-        } else if (fe.childText("bitOffset") != null) {
-            bitOffset = parseNumber(fe.childText("bitOffset")).toInt()
-            bitWidth = (fe.childText("bitWidth")?.let { parseNumber(it).toInt() } ?: 1).coerceAtLeast(1)
-        } else if (fe.childText("lsb") != null && fe.childText("msb") != null) {
-            val lsb = parseNumber(fe.childText("lsb")).toInt()
-            val msb = parseNumber(fe.childText("msb")).toInt()
-            bitOffset = lsb
-            bitWidth = (msb - lsb + 1).coerceAtLeast(1)
+        // A derived field can replace its base field's location using a different SVD notation.
+        val location = field.layers.firstOrNull { node ->
+            listOf("bitRange", "bitOffset", "lsb", "msb").any { node.childText(it) != null }
+        }
+        val bitRange = location?.childText("bitRange")
+        if (bitRange != null) {
+            val match = Regex("""\[(\d+)(?::(\d+))?\]""").matchEntire(bitRange)
+            val msb = match?.groupValues?.get(1)?.toIntOrNull() ?: -1
+            bitOffset = match?.groupValues?.get(2)?.toIntOrNull() ?: msb
+            bitWidth = msb - bitOffset + 1
+        } else if (location?.childText("bitOffset") != null) {
+            bitOffset = parseNumber(field.text("bitOffset")).toInt()
+            bitWidth = (field.text("bitWidth")?.let(::parseNumber) ?: 1).toInt()
+        } else if (location != null) {
+            bitOffset = parseNumber(field.text("lsb")).toInt()
+            bitWidth = parseNumber(field.text("msb")).toInt() - bitOffset + 1
         }
 
-        // 枚举值
+        val enumGroups = field.layers.firstNotNullOfOrNull {
+            it.childElements("enumeratedValues").takeIf(List<Element>::isNotEmpty)
+        }.orEmpty()
         val enums = mutableListOf<Pair<Long, String>>()
-        for (evs in fe.childElements("enumeratedValues")) {
-            for (ev in evs.childElements("enumeratedValue")) {
-                val evName = ev.childText("name") ?: continue
-                val evValStr = ev.childText("value") ?: continue
-                val evVal = parseNumber(evValStr)
-                enums.add(evVal to evName)
+        val writable = mutableListOf<Long>()
+        for (group in enumGroups) {
+            for (item in group.childElements("enumeratedValue")) {
+                val enumName = item.childText("name") ?: continue
+                val value = item.childText("value")?.let(::parseUnsigned)?.toLong() ?: continue
+                enums.add(value to enumName)
+                if (group.childText("usage") != "read") writable.add(value)
             }
         }
+        return SvdField(name, field.text("description"), bitOffset, bitWidth, field.text("access"), enums,
+            field.text("readAction"), field.text("modifiedWriteValues")?.let(SvdWriteAction::parse),
+            field.writeConstraint(), writable, !field.complete)
+    }
 
-        return SvdField(
-            name = name,
-            description = desc,
-            bitOffset = bitOffset,
-            bitWidth = bitWidth,
-            access = access,
-            enums = enums,
-        )
+    private fun String?.isTrue(): Boolean = this == "true" || this == "1"
+
+    private fun parseAddress(value: String): Long? = parseUnsigned(value)?.takeIf { it <= UInt.MAX_VALUE.toULong() }?.toLong()
+
+    private fun parseUnsigned(value: String): ULong? {
+        val trimmed = value.trim().replace("_", "")
+        return when {
+            trimmed.startsWith("0x", true) -> trimmed.drop(2).toULongOrNull(16)
+            trimmed.startsWith("0b", true) -> trimmed.drop(2).toULongOrNull(2)
+            trimmed.startsWith("#") -> trimmed.drop(1).toULongOrNull(2)
+            else -> trimmed.toULongOrNull()
+        }
     }
 
     private fun resolveDimIndices(dimIndexStr: String?, count: Int): List<String> {
@@ -334,7 +279,7 @@ object SvdParser {
         return try {
             when {
                 binLiteral -> clean.toLong(2)
-                clean.startsWith("0x", ignoreCase = true) -> clean.substring(2).toLong(16)
+                clean.startsWith("0x", ignoreCase = true) -> clean.substring(2).toULong(16).toLong()
                 clean.startsWith("0b", ignoreCase = true) -> clean.substring(2).toLong(2)
                 else -> clean.toLongOrNull() ?: clean.toLongOrNull(16) ?: 0L
             }
