@@ -644,7 +644,7 @@ class ScopeWaveformPanel : JPanel() {
 
         for (v in variables) {
             if (!v.visible) continue
-            val series = data[v.address] ?: continue
+            val series = data[v.channelId] ?: continue
             if (series.isEmpty()) continue
             val startIdx = lowerBound(series, t0Nanos)
             val endIdx = lowerBound(series, t1Nanos)
@@ -834,7 +834,7 @@ class ScopeWaveformPanel : JPanel() {
             g2.clipRect(marginLeft, marginTop, plotW, plotH)
             val visibleVars = variables.filter { it.visible && it.resolved }
             for (variable in visibleVars) {
-                val series = data[variable.address] ?: continue
+                val series = data[variable.channelId] ?: continue
                 if (series.size < 2) continue
                 drawCurve(g2, series, t0, t1, plotW, plotH, dark, variable, ::xOf, ::yOf)
             }
@@ -1054,7 +1054,7 @@ class ScopeWaveformPanel : JPanel() {
 
         // 各通道取样点高亮圆点
         for (variable in visibleVars) {
-            val series = data[variable.address] ?: continue
+            val series = data[variable.channelId] ?: continue
             val valF = sampleValueAt(series, tHover) ?: continue
             val sy = yOf(valF.toDouble())
             if (sy >= marginTop && sy <= marginTop + plotH) {
@@ -1087,7 +1087,7 @@ class ScopeWaveformPanel : JPanel() {
             lines.add(TipLine("Cursor B: " + String.format(Locale.ROOT, "%.4fs", tHover), Color(0xFF, 0xCB, 0x6B)))
             lines.add(TipLine(String.format(Locale.ROOT, "dt = %+.4fs  (f = %.1f Hz)", dt, freq), Color(0xFF, 0xFF, 0x80)))
             for (v in visibleVars) {
-                val series = data[v.address] ?: continue
+                val series = data[v.channelId] ?: continue
                 val valB = sampleValueAt(series, tHover)
                 val valA = sampleValueAt(series, tA)
                 val color = ScopePalette.colorForVar(v)
@@ -1098,7 +1098,7 @@ class ScopeWaveformPanel : JPanel() {
         } else {
             lines.add(TipLine("t = " + String.format(Locale.ROOT, "%.4fs", tHover), if (dark) Color(0xD0, 0xD7, 0xDE) else Color(0x33, 0x3D, 0x47)))
             for (v in visibleVars) {
-                val series = data[v.address] ?: continue
+                val series = data[v.channelId] ?: continue
                 val valB = sampleValueAt(series, tHover)
                 val color = ScopePalette.colorForVar(v)
                 val valStr = if (valB != null) formatValue(valB) else "-"
@@ -1144,7 +1144,7 @@ class ScopeWaveformPanel : JPanel() {
         g2.font = labelFont(Font.BOLD, 10f)
         val fm = g2.fontMetrics
         for (variable in visibleVars) {
-            val series = data[variable.address] ?: continue
+            val series = data[variable.channelId] ?: continue
             val lastValid = series.asReversed().firstOrNull { !it.value.isNaN() }?.value
             var color = ScopePalette.colorForVar(variable)
             if (!dark) color = color.darker()
@@ -1241,7 +1241,7 @@ class ScopeWaveformPanel : JPanel() {
         val tA = pinnedCursorTimeSec
 
         for (v in variables.filter { it.visible }) {
-            val series = data[v.address] ?: continue
+            val series = data[v.channelId] ?: continue
             val valB = sampleValueAt(series, tHover) ?: Float.NaN
             values.add(v.name to valB)
             if (tA != null) {

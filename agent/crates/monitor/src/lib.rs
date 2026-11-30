@@ -62,6 +62,10 @@ pub enum Command {
     Disconnect,
     UpdateWatchTargets(Vec<MemTarget>),
     UpdateScopeTargets(Vec<ScopeTarget>),
+    UpdateScopeBindings {
+        targets: Vec<ScopeTarget>,
+        generation: Option<u64>,
+    },
     SetScopeFreq(f64),
     SetWatchFreq(f64),
     SetBreakpoints(Vec<BreakpointDef>),
@@ -157,6 +161,8 @@ pub enum Event {
         seq0: u64,
         /// 目标侧 edt_scope_dropped_frames 最近读值（固件提供符号时有效）
         target_drops: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope_generation: Option<u64>,
     },
     BreakpointHit {
         pc: u64,
@@ -305,6 +311,7 @@ struct Engine {
     watch_targets: Vec<MemTarget>,
     watch_freq: f64,
     scope_targets: Vec<ScopeTarget>,
+    scope_generation: Option<u64>,
     scope_freq: f64,
     breakpoints: Vec<BreakpointDef>,
     symbol_refs: Vec<SymbolRef>,
@@ -457,6 +464,7 @@ impl Engine {
             watch_targets: Vec::new(),
             watch_freq: 5.0,
             scope_targets: Vec::new(),
+            scope_generation: None,
             scope_freq: 50.0,
             breakpoints: Vec::new(),
             symbol_refs: Vec::new(),
@@ -956,28 +964,9 @@ impl Engine {
                     self.next_watch = Instant::now();
                 }
             }
-            Command::UpdateScopeTargets(targets) => {
-                self.stream_dirty = true;
-                if self.scope_targets != targets {
-                    if self.scope_source_kind != 0
-                        && self.scope_targets.is_empty()
-                        && !targets.is_empty()
-                    {
-                        self.rtt_clock = edt_source::SampleClock::default();
-                    }
-                    self.scope_targets = targets;
-                    self.mark_edt_selection_changed();
-                    self.service_edt_control();
-                    if self.scope_targets.is_empty() {
-                        if let Some(b) = self.backend.as_mut() {
-                            let _ = b.configure_buffered_scope(false);
-                        }
-                    }
-                    self.scope_buffer.clear();
-                    self.rebuild_scope_blocks();
-                    self.rebuild_edt_channel_map();
-                    self.next_scope = Instant::now();
-                }
+            Command::UpdateScopeTargets(targets) => self.update_scope_targets(targets, None),
+            Command::UpdateScopeBindings { targets, generation } => {
+                self.update_scope_targets(targets, generation);
             }
             Command::SetScopeFreq(freq) => {
                 self.stream_dirty = true;
@@ -3232,6 +3221,32 @@ impl Engine {
         Duration::from_millis(ms.min(50))
     }
 
+    fn update_scope_targets(&mut self, targets: Vec<ScopeTarget>, generation: Option<u64>) {
+        self.stream_dirty = true;
+        if self.scope_generation != generation {
+            self.scope_generation = generation;
+            self.scope_buffer.clear();
+        }
+        if self.scope_targets == targets {
+            return;
+        }
+        if self.scope_source_kind != 0 && self.scope_targets.is_empty() && !targets.is_empty() {
+            self.rtt_clock = edt_source::SampleClock::default();
+        }
+        self.scope_targets = targets;
+        self.mark_edt_selection_changed();
+        self.service_edt_control();
+        if self.scope_targets.is_empty() {
+            if let Some(backend) = self.backend.as_mut() {
+                let _ = backend.configure_buffered_scope(false);
+            }
+        }
+        self.scope_buffer.clear();
+        self.rebuild_scope_blocks();
+        self.rebuild_edt_channel_map();
+        self.next_scope = Instant::now();
+    }
+
     fn flush_scope(&mut self) {
         if self.scope_buffer.is_empty() {
             return;
@@ -3249,6 +3264,7 @@ impl Engine {
             interval_us,
             seq0,
             target_drops: self.edt_target_drops,
+            scope_generation: self.scope_generation,
         });
     }
 

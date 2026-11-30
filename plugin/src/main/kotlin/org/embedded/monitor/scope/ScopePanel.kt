@@ -124,8 +124,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     // 表格模型（保留用于底层数据同步及单元测试兼容性）
     private val tableModel = ScopeChannelTableModel(
-        onVariableVisibleChange = { addr, vis -> service.setScopeVariableVisible(addr, vis) },
-        onVariableFormatChange = { addr, fmt -> service.setScopeVariableFormat(addr, fmt) },
+        onVariableVisibleChange = service::setScopeVariableVisible,
+        onVariableFormatChange = service::setScopeVariableFormat,
     )
     private val table = JBTable(tableModel)
 
@@ -226,7 +226,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         toolTipText = "tick 变量的时间单位"
     }
     /** 时间轴变量下拉的项签名（地址集合变化才重建，避免 250ms 重建闪烁） */
-    private var timeAxisItemsSig: String = ""
+    private var timeAxisChannels: List<Pair<Long, String>> = emptyList()
     private var timeAxisSelecting = false
 
     private val refreshTimer = Timer(50) { refreshWaveform() }
@@ -471,14 +471,12 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private fun refreshChannelChips() {
         val vars = service.scopeVariables.toList()
         val lastValues = service.scopeLastValues()
-        val currentAddrs = vars.map { it.address }
-        val existingPanels = chipsContainer.components.filterIsInstance<ChannelChipPanel>()
-        val existingAddrs = existingPanels.map { it.variable.address }
-
-        if (currentAddrs != existingAddrs) {
-            chipsContainer.removeAll()
-            if (vars.isEmpty()) {
-                val emptyLabel = JBLabel("暂无通道 · 点击 [+] 添加").apply {
+        val existing = chipsContainer.components.filterIsInstance<ChannelChipPanel>()
+            .associateBy { it.variable.channelId }
+        val desired = mutableListOf<Component>()
+        if (vars.isEmpty()) {
+            val empty = chipsContainer.components.filterIsInstance<JBLabel>().firstOrNull()
+                ?: JBLabel("暂无通道 · 点击 [+] 添加").apply {
                     foreground = JBColor.GRAY
                     font = JBFont.label().deriveFont(11f)
                     cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
@@ -488,24 +486,26 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                         }
                     })
                 }
-                chipsContainer.add(emptyLabel)
-            } else {
-                for (v in vars) {
-                    chipsContainer.add(ChannelChipPanel(v, lastValues[v.address]))
-                }
+            desired.add(empty)
+        }
+        for (channel in vars) {
+            val last = lastValues[channel.channelId]
+            val chip = existing[channel.channelId] ?: ChannelChipPanel(channel, last)
+            chip.variable = channel
+            chip.lastValue = last
+            chip.updateTooltip()
+            chip.repaint()
+            desired.add(chip)
+        }
+        desired.add(chipsContainer.components.filterIsInstance<AddChannelChip>().firstOrNull() ?: AddChannelChip())
+        if (chipsContainer.components.toList() != desired) {
+            chipsContainer.components.filterNot { it in desired }.forEach { chipsContainer.remove(it) }
+            desired.forEachIndexed { index, component ->
+                if (component.parent !== chipsContainer) chipsContainer.add(component, index)
+                else if (chipsContainer.getComponentZOrder(component) != index) chipsContainer.setComponentZOrder(component, index)
             }
-            chipsContainer.add(AddChannelChip())
             chipsContainer.revalidate()
             chipsContainer.repaint()
-        } else {
-            // 通道结构未变，就地更新状态与末值，彻底杜绝定时器频繁重建销毁 Swing 组件与焦点丢失
-            for (comp in existingPanels) {
-                val v = vars.firstOrNull { it.address == comp.variable.address } ?: continue
-                comp.variable = v
-                comp.lastValue = lastValues[v.address]
-                comp.updateTooltip()
-                comp.repaint()
-            }
         }
     }
 
@@ -562,12 +562,12 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                         val closeBoxX = width - JBUI.scale(18)
                         if (e.x >= closeBoxX) {
                             // 点击右侧小 × 移除该变量
-                            service.removeScopeVariable(variable.address)
+                            service.removeScopeVariable(variable.channelId)
                             refreshChannelChips()
                         } else {
                             // 点击变量标签快速切换显示/隐藏
                             val newVal = !variable.visible
-                            service.setScopeVariableVisible(variable.address, newVal)
+                            service.setScopeVariableVisible(variable.channelId, newVal)
                             variable.visible = newVal
                             waveform.repaint()
                             updateTooltip()
@@ -583,7 +583,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         fun updateTooltip() {
             val valStr = lastValue?.let { formatValue(it) } ?: "-"
             val visStr = if (variable.visible) "已显示" else "已隐藏"
-            val addrStr = String.format(Locale.ROOT, "0x%08X", variable.address)
+            val addrStr = if (variable.resolved && !service.watchBindingsSuspended)
+                String.format(Locale.ROOT, "0x%08X", variable.address) else "待定位"
             toolTipText = "<html><b>${variable.name}</b> ($visStr)<br/>" +
                 "地址: $addrStr (${variable.size}B, ${variable.format})<br/>" +
                 "末值: $valStr<br/>" +
@@ -772,7 +773,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         menu.add(JMenuItem(toggleText, toggleIcon).apply {
             addActionListener {
                 val newVal = !variable.visible
-                service.setScopeVariableVisible(variable.address, newVal)
+                service.setScopeVariableVisible(variable.channelId, newVal)
                 variable.visible = newVal
                 waveform.repaint()
                 refreshChannelChips()
@@ -794,7 +795,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             val name = presetNames.getOrElse(i) { "颜色 #${i + 1}" }
             val item = JMenuItem(name, ColorDotIcon(c, 10)).apply {
                 addActionListener {
-                    service.setScopeVariableColor(variable.address, c)
+                    service.setScopeVariableColor(variable.channelId, c)
                     variable.customColor = c
                     waveform.repaint()
                     refreshChannelChips()
@@ -813,7 +814,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                     true,
                 )
                 if (chosen != null) {
-                    service.setScopeVariableColor(variable.address, chosen)
+                    service.setScopeVariableColor(variable.channelId, chosen)
                     variable.customColor = chosen
                     waveform.repaint()
                     refreshChannelChips()
@@ -826,13 +827,22 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         val formatMenu = JMenu("数据解码格式 (${variable.format})").apply {
             icon = AllIcons.Actions.Edit
         }
-        for (fmt in ValueFormat.values()) {
-            val isCurrent = variable.format == fmt
+        if (variable.expression != null) {
+            formatMenu.add(JMenuItem(if (variable.formatOverride) "自动（跟随固件类型）" else "自动（跟随固件类型）  ✓").apply {
+                addActionListener {
+                    service.setScopeVariableFormat(variable.channelId, null)
+                    refreshChannelChips()
+                }
+            })
+        }
+        for (fmt in ValueFormat.entries) {
+            val isCurrent = variable.format == fmt && (variable.expression == null || variable.formatOverride)
             val mark = if (isCurrent) "  ✓" else ""
             formatMenu.add(JMenuItem("${fmt.name} (${fmt.byteSize}B)$mark").apply {
                 if (isCurrent) font = font.deriveFont(Font.BOLD)
+                isEnabled = variable.expression == null || fmt.byteSize == variable.size
                 addActionListener {
-                    service.setScopeVariableFormat(variable.address, fmt)
+                    service.setScopeVariableFormat(variable.channelId, fmt)
                     waveform.repaint()
                     refreshChannelChips()
                 }
@@ -847,7 +857,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         yMenu.add(JMenuItem("自适应此通道范围 (Fit Channel Range)").apply {
             addActionListener {
                 // 单通道轻量快照：scopeSnapshot() 在版本变化时全通道整份克隆
-                val series = service.scopeSeriesSnapshot(variable.address)
+                val series = service.scopeSeriesSnapshot(variable.channelId)
                 val valid = series?.map { it.value }?.filter { !it.isNaN() && !it.isInfinite() }
                 if (valid.isNullOrEmpty()) {
                     Messages.showInfoMessage(project, "该通道暂无有效采样数据", "自适应范围")
@@ -878,8 +888,13 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         val addrStr = String.format(Locale.ROOT, "0x%08X", variable.address)
         menu.add(JMenuItem("复制地址 ($addrStr)").apply {
             icon = AllIcons.Actions.Copy
+            isEnabled = variable.resolved && !service.watchBindingsSuspended
             addActionListener {
-                Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(addrStr), null)
+                val current = service.scopeVariables.firstOrNull { it.channelId == variable.channelId && it.resolved }
+                    ?: return@addActionListener
+                if (service.watchBindingsSuspended) return@addActionListener
+                val address = String.format(Locale.ROOT, "0x%08X", current.address)
+                Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(address), null)
             }
         })
         menu.add(JMenuItem("复制变量名 (${variable.name})").apply {
@@ -894,7 +909,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         // 6. 移除 / 全部清空
         menu.add(JMenuItem("移除该通道", AllIcons.Actions.Close).apply {
             addActionListener {
-                service.removeScopeVariable(variable.address)
+                service.removeScopeVariable(variable.channelId)
                 refreshChannelChips()
             }
         })
@@ -1011,8 +1026,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         // （50k×通道数），与 refreshWaveform 的 snapshotInFlight 池化处理同理。
         // 流程：pooled 取快照 → EDT 弹文件框 → pooled 写文件
         ApplicationManager.getApplication().executeOnPooledThread {
-            val vars = service.scopeVariables.toList()
-            val snapshot = service.scopeSnapshot()
+            val (vars, snapshot) = service.scopeSnapshot()
             if (vars.isEmpty() || snapshot.isEmpty()) {
                 com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
                     Messages.showInfoMessage(project, "暂无数据可导出。", "导出 CSV")
@@ -1068,31 +1082,32 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             1 -> 1_000.0       // µs
             else -> 1.0        // s
         }
-        service.mcuTimeConfig = if (idx > 0) {
-            val item = timeAxisCombo.getItemAt(idx) ?: return
-            val addr = item.substringAfterLast("@").removePrefix("0x").toLongOrNull(16) ?: return
-            org.embedded.monitor.agent.AgentService.McuTimeConfig(addr, unitNanos)
-        } else null
+        service.mcuTimeConfig = timeAxisChannels.getOrNull(idx - 1)?.let { (id, _) ->
+            org.embedded.monitor.agent.AgentService.McuTimeConfig(id, unitNanos)
+        }
         waveform.clear()
     }
 
-    /** 时间轴变量下拉随解析结果重建（签名去重防闪烁）。 */
+    /** Keep the selected time base attached to the channel when its address moves. */
     private fun refreshTimeAxisItems() {
-        val resolved = service.scopeVariables.filter { it.resolved }
-        val sig = resolved.joinToString(",") { "0x%08x".format(it.address) }
-        if (sig == timeAxisItemsSig) return
-        timeAxisItemsSig = sig
+        val selected = timeAxisChannels.getOrNull(timeAxisCombo.selectedIndex - 1)?.first
+        val next = service.scopeVariables.map { channel ->
+            val address = if (channel.resolved) "0x%08x".format(channel.address) else "待定位"
+            channel.channelId to "${channel.name}@$address"
+        }
+        if (next == timeAxisChannels) return
+        val selectedIndex = next.indexOfFirst { it.first == selected } + 1
+        timeAxisChannels = next
         timeAxisSelecting = true
         try {
             timeAxisCombo.removeAllItems()
             timeAxisCombo.addItem("时间轴: 主机")
-            for (v in resolved) {
-                timeAxisCombo.addItem("${v.name}@0x%08x".format(v.address))
-            }
+            next.forEach { timeAxisCombo.addItem(it.second) }
+            timeAxisCombo.selectedIndex = selectedIndex
         } finally {
             timeAxisSelecting = false
         }
-        applyTimeAxisSelection()
+        if (selected != null && selectedIndex == 0) applyTimeAxisSelection()
     }
 
     private fun refreshWaveform() {
@@ -1103,8 +1118,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         if (snapshotInFlight.compareAndSet(false, true)) {
             com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
                 try {
-                    val snap = service.scopeSnapshot()
-                    val vars = service.scopeVariables.toList()
+                    val (vars, snap) = service.scopeSnapshot()
                     com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
                         waveform.setFrame(snap, vars)
                     }
@@ -1140,8 +1154,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
 
         val bufText = if (bufSpan > 0) String.format(Locale.ROOT, " (缓冲 %.0fHz/%.1fs)", bufHz, bufSpan) else ""
-        statusLabel.text = when (state) {
-            "running" -> String.format(
+        statusLabel.text = when {
+            service.watchBindingsSuspended -> if (service.isElfBindingPending) "正在同步固件符号，暂缓采样…"
+                else service.lastAgentError ?: "等待固件符号"
+            state == "running" -> String.format(
                 Locale.ROOT,
                 "采样中 | 目标 %.0f Hz | 实际 %.1f Hz%s | 样本 %d | 缺样 %d | 空档 %d | 丢帧 %d | 错误 %d",
                 (freqSpinner.value as Number).toDouble(),
@@ -1153,8 +1169,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 lost,
                 service.scopeErrorCount(),
             ) + (service.lastEngineError?.let { " | $it" } ?: "")
-            "halted" -> "目标已暂停"
-            "connecting" -> "连接中..." + (service.lastEngineError?.let { " | $it" } ?: "")
+            state == "halted" -> "目标已暂停"
+            state == "connecting" -> "连接中..." + (service.lastEngineError?.let { " | $it" } ?: "")
             else -> "就绪（监视/调试请在实时变量监视窗口或 CLion 调试器操作）" +
                 (service.lastEngineError?.let { " | $it" } ?: service.lastAgentError?.let { " | $it" } ?: "")
         }
@@ -1164,7 +1180,12 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         if (!isShowing()) return
         val vars = service.scopeVariables.toList()
         val lastValues = service.scopeLastValues()
+        val selected = tableModel.variableAt(table.selectedRow)?.channelId
         tableModel.update(vars, lastValues)
+        if (selected != null && table.selectedRow < 0) {
+            val row = vars.indexOfFirst { it.channelId == selected }
+            if (row >= 0) table.setRowSelectionInterval(row, row)
+        }
         refreshChannelChips()
         refreshTimeAxisItems()
     }
@@ -1236,7 +1257,7 @@ class ScopeChannelTableModel(
     private var cursorValues: Map<String, Float> = emptyMap()
 
     fun update(variables: List<ScopeVariable>, last: Map<Long, Float?>) {
-        val structureChanged = vars.size != variables.size || vars.indices.any { vars[it].address != variables[it].address }
+        val structureChanged = vars.size != variables.size || vars.indices.any { vars[it].channelId != variables[it].channelId }
         vars = variables
         lastValues = last
         if (structureChanged) {
@@ -1276,7 +1297,7 @@ class ScopeChannelTableModel(
             2 -> v.format
             3 -> if (v.resolved) String.format(Locale.ROOT, "0x%08X", v.address) else "待定位"
             4 -> "${v.size} B"
-            5 -> if (v.resolved) lastValues[v.address]?.let { formatValue(it) } ?: "-" else "-"
+            5 -> if (v.resolved) lastValues[v.channelId]?.let { formatValue(it) } ?: "-" else "-"
             6 -> if (v.resolved) cursorValues[v.name]?.let { formatValue(it) } ?: "-" else "-"
             else -> ""
         }
@@ -1285,8 +1306,8 @@ class ScopeChannelTableModel(
     override fun setValueAt(aValue: Any?, rowIndex: Int, columnIndex: Int) {
         val v = vars.getOrNull(rowIndex) ?: return
         when (columnIndex) {
-            0 -> onVariableVisibleChange(v.address, aValue as Boolean)
-            2 -> onVariableFormatChange(v.address, aValue as ValueFormat)
+            0 -> onVariableVisibleChange(v.channelId, aValue as Boolean)
+            2 -> onVariableFormatChange(v.channelId, aValue as ValueFormat)
         }
     }
 

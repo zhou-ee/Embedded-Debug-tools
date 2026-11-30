@@ -40,17 +40,17 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
      *  系列填满（50s@1kHz）后"缺样"以 1024/秒 永久虚增。 */
     fun appendSample(
         timestampNanos: Long, bytes: ByteArray?, variable: ScopeVariable,
-        periodNanos: Long, capacity: Int,
+        periodNanos: Long, capacity: Int, breakBefore: Boolean = false,
     ): Int {
         val missing = bytes == null || bytes.size != variable.size
         val value = if (missing) Float.NaN else variable.format.decode(bytes)
         val previous = lastSample()
         val gap = previous != null &&
-            ScopeSamples.isLongGap(previous.timestampNanos, timestampNanos, periodNanos)
+            (breakBefore || ScopeSamples.isLongGap(previous.timestampNanos, timestampNanos, periodNanos))
         // 真实缺样 = 与前有效点之间按节拍折算的跳档周期数（2ms/3ms 间隔
         // 在 1kHz 下分别缺 1/2 点）+ 引擎显式 NaN 标记。不再以 isLongGap
         // 为门控——短空档曾全部漏计
-        val missed = if (previous != null && periodNanos > 0) {
+        val missed = if (previous != null && periodNanos > 0 && !breakBefore) {
             val skippedPeriods =
                 ((timestampNanos - previous.timestampNanos) / periodNanos - 1)
                     .coerceAtLeast(0)

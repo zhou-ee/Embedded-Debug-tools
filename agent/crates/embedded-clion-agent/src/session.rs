@@ -82,7 +82,7 @@ pub struct Session {
     watch_freq: Mutex<Option<f64>>,
     scope_freq: Mutex<Option<f64>>,
     watch_targets: Mutex<Option<Vec<MemTarget>>>,
-    scope_targets: Mutex<Option<Vec<ScopeTarget>>>,
+    scope_targets: Mutex<Option<(Vec<ScopeTarget>, Option<u64>)>>,
     /// 用户武装的 DWT 数据观察点（跨引擎重启持久，engine_connect 重发）
     watchpoints: Mutex<Vec<u64>>,
     /// 示波数据源（0=swd 1=rtt；跨引擎重启持久，engine_connect 重发）
@@ -172,8 +172,8 @@ impl Session {
         if let Some(targets) = self.watch_targets.lock().clone() {
             let _ = cmd_tx.send(Command::UpdateWatchTargets(targets));
         }
-        if let Some(targets) = self.scope_targets.lock().clone() {
-            let _ = cmd_tx.send(Command::UpdateScopeTargets(targets));
+        if let Some((targets, generation)) = self.scope_targets.lock().clone() {
+            let _ = cmd_tx.send(Command::UpdateScopeBindings { targets, generation });
         }
         let wps = self.watchpoints.lock().clone();
         if !wps.is_empty() {
@@ -431,8 +431,9 @@ impl Session {
                 for t in &targets {
                     validate_mem_range(t.addr, t.size as u64)?;
                 }
-                *self.scope_targets.lock() = Some(targets.clone());
-                let _ = self.send_cmd(Command::UpdateScopeTargets(targets));
+                let generation = p.get("generation").and_then(Value::as_u64);
+                *self.scope_targets.lock() = Some((targets.clone(), generation));
+                let _ = self.send_cmd(Command::UpdateScopeBindings { targets, generation });
                 self.send(response_ok(id, Value::Null));
             }
             "set_scope_source" => {
@@ -619,7 +620,9 @@ impl Session {
                     ..SessionElf::default()
                 };
                 *self.watch_targets.lock() = Some(Vec::new());
-                *self.scope_targets.lock() = Some(Vec::new());
+                if let Some((targets, _)) = self.scope_targets.lock().as_mut() {
+                    targets.clear();
+                }
                 if let Some(tx) = self.shared.cmd_slot.lock().as_ref() {
                     let _ = tx.send(Command::UpdateWatchTargets(Vec::new()));
                     let _ = tx.send(Command::UpdateScopeTargets(Vec::new()));

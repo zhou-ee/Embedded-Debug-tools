@@ -51,7 +51,8 @@ sealed class EngineEvent {
      *  seq 连续 + 时间线空档 = 引擎缺拍。旧 agent 缺省 null。 */
     data class ScopeData(val samples: List<ScopeRawSample>, val intervalUs: Long? = null,
                          val seq0: Long? = null,
-                         val targetDrops: Long? = null) : EngineEvent()
+                         val targetDrops: Long? = null,
+                         val scopeGeneration: Long? = null) : EngineEvent()
     data class Error(val message: String) : EngineEvent()
     data class Log(val message: String) : EngineEvent()
     data class Unknown(val kind: String) : EngineEvent()
@@ -94,7 +95,8 @@ object EngineEventParser {
                     }
                     samples.add(ScopeRawSample(o.get("t")?.asDouble ?: 0.0, values))
                 }
-                EngineEvent.ScopeData(samples, intervalUs, seq0, targetDrops)
+                val generation = data.get("scopeGeneration")?.takeIf { it.isJsonPrimitive }?.asLong
+                EngineEvent.ScopeData(samples, intervalUs, seq0, targetDrops, generation)
             }
             else -> EngineEvent.Unknown(kind)
         }

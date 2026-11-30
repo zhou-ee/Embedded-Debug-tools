@@ -1952,3 +1952,41 @@ fn rtt_rebinds_when_new_firmware_hint_becomes_valid() {
     assert_ne!(e.rtt_request_generation, previous_generation);
     assert!(e.rtt_config.is_none());
 }
+
+
+#[test]
+fn scope_binding_generation_drops_buffered_samples_even_when_addresses_are_reused() {
+    let (mut e, _, events) = engine(true);
+    let targets = vec![ScopeTarget {
+        addr: 0x2000_1000,
+        size: 4,
+    }];
+    e.handle_command(Command::UpdateScopeBindings {
+        targets: targets.clone(),
+        generation: Some(4),
+    });
+    e.scope_buffer.push(ScopeSample {
+        t: 1.0,
+        values: Default::default(),
+    });
+    e.scope_seq = 1;
+
+    e.handle_command(Command::UpdateScopeBindings {
+        targets,
+        generation: Some(5),
+    });
+    assert!(e.scope_buffer.is_empty());
+    e.scope_buffer.push(ScopeSample {
+        t: 2.0,
+        values: Default::default(),
+    });
+    e.scope_seq = 2;
+    e.flush_scope();
+    let data = events
+        .try_iter()
+        .find(|event| matches!(event, Event::ScopeData { .. }))
+        .unwrap();
+    let encoded = serde_json::to_value(data).unwrap();
+    assert_eq!(encoded["scopeGeneration"], 5);
+    assert_eq!(encoded["samples"][0]["t"], 2.0);
+}

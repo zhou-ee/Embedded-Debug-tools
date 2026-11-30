@@ -13,7 +13,10 @@ data class ScopeVariable @JvmOverloads constructor(
     var customColor: Color? = null,
     /** 可重新定位的符号表达式；null 表示用户指定的固定地址。 */
     val expression: String? = null,
-    @Volatile var resolved: Boolean = true,
+    val resolved: Boolean = true,
+    /** Stable lookup key for chart data and controls, independent of the current target address. */
+    val channelId: Long = address,
+    val formatOverride: Boolean = false,
 )
 
 /** 曲线调色板（对齐独立软件 software_ref PALETTE: #61afef, #98c379, #e06c75, #e5c07b, #c678dd, #56b6c2）。 */

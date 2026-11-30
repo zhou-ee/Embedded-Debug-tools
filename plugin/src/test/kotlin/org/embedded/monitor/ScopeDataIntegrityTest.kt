@@ -118,10 +118,11 @@ class ScopeDataIntegrityTest {
 
     @Test
     fun csvMergesActualTimestampsWithoutFillingMissingCells() {
-        val second = variable.copy(name = "other,\"channel\"", address = 0x20001000L)
+        // Different channels can move to the same address without merging their histories.
+        val second = variable.copy(name = "other,\"channel\"", channelId = 2)
         val snapshot = mapOf(
-            variable.address to listOf(ScopeSample(1_000_000, 1f), ScopeSample(3_000_000, Float.NaN)),
-            second.address to listOf(ScopeSample(2_000_000, 2f), ScopeSample(3_000_000, 3f)),
+            variable.channelId to listOf(ScopeSample(1_000_000, 1f), ScopeSample(3_000_000, Float.NaN)),
+            second.channelId to listOf(ScopeSample(2_000_000, 2f), ScopeSample(3_000_000, 3f)),
         )
         val csv = StringWriter()
         assertEquals(3, ScopeCsv.write(csv, listOf(variable, second), snapshot))

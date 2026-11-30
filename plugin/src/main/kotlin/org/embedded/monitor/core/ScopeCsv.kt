@@ -17,7 +17,7 @@ object ScopeCsv {
         writer.write((listOf("time") + variables.map { quoted(it.name) }).joinToString(",") + "\n")
         val cursors = PriorityQueue<Cursor>(compareBy { it.sample.timestampNanos })
         variables.forEachIndexed { i, variable ->
-            snapshot[variable.address]?.takeIf { it.isNotEmpty() }?.let { cursors.add(Cursor(i, it)) }
+            snapshot[variable.channelId]?.takeIf { it.isNotEmpty() }?.let { cursors.add(Cursor(i, it)) }
         }
         var rows = 0
         while (cursors.isNotEmpty()) {

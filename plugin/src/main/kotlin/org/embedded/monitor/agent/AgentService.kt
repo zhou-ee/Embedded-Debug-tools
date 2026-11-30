@@ -265,7 +265,8 @@ class AgentService(private val project: Project) : Disposable {
     @Volatile private var elfRequest = 0L
     @Volatile private var elfLoadFuture: CompletableFuture<Boolean>? = null
     @Volatile private var debugElfProcess: XDebugProcess? = null
-    @Volatile private var watchBindingsSuspended = false
+    @Volatile var watchBindingsSuspended = false
+        private set
     val isElfBindingPending: Boolean get() = elfLoadFuture?.isDone == false
     @Volatile var watchBindingEpoch: Long = 0
         private set
@@ -287,8 +288,25 @@ class AgentService(private val project: Project) : Disposable {
     val watchItems = CopyOnWriteArrayList(settings.watchItems.map { saved ->
         WatchItem.unbound(saved.expr, saved.autoRefresh, saved.evalOnly)
     })
-    val scopeVariables = CopyOnWriteArrayList<ScopeVariable>()
-    private val colorSeq = AtomicInteger(0)
+    private val scopeChannelSequence = AtomicLong()
+    val scopeVariables = CopyOnWriteArrayList(settings.scopeChannels.map { channel ->
+        val expression = ScopeTargetResolver.binding(channel.name, channel.address, channel.expression, channel.fixedAddress)
+        ScopeVariable(
+            name = channel.name,
+            address = channel.address,
+            size = channel.size,
+            format = runCatching { ValueFormat.valueOf(channel.format) }.getOrDefault(ValueFormat.U32),
+            colorIndex = channel.colorIndex,
+            visible = channel.visible,
+            customColor = channel.customColorRgb.takeUnless { it == -1 }?.let { java.awt.Color(it, true) },
+            expression = expression,
+            resolved = expression == null,
+            channelId = scopeChannelSequence.incrementAndGet(),
+            formatOverride = channel.formatOverride,
+        )
+    }.distinctBy { it.expression ?: it.address })
+    private val colorSeq = AtomicInteger((scopeVariables.maxOfOrNull { it.colorIndex } ?: -1) + 1)
+    @Volatile private var incompleteScopeRoots: Set<String> = emptySet()
 
     data class DynamicWatchTarget(
         val id: String,
@@ -297,6 +315,10 @@ class AgentService(private val project: Project) : Disposable {
         val autoRefresh: Boolean = true,
     )
     val dynamicWatchTargets = ConcurrentHashMap<String, DynamicWatchTarget>()
+
+    // The debug tool window disposes its panel at the end of a session.
+    // Only the EDT reads or writes the paths needed by the next panel.
+    private val liveWatchDebugExpansions = mutableSetOf<String>()
 
     private val watchDataListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
 
@@ -364,6 +386,8 @@ class AgentService(private val project: Project) : Disposable {
         private set
     private val bufLock = Any()
     private val scopeSeries = LinkedHashMap<Long, SampleSeries>()
+    private val scopeGapPending = mutableSetOf<Long>()
+    @Volatile private var scopeGeneration = 0L
     var scopeCapacity: Int = 50000
     private val scopeSampleCounter = AtomicLong(0)
     private val scopeErrorCounter = AtomicLong(0)
@@ -486,7 +510,7 @@ class AgentService(private val project: Project) : Disposable {
         val resp = runCatching { client.requestSync("resume", timeoutMs = 3000) }.getOrNull()
         return resp?.get("ok")?.asBoolean ?: false
     }
-    private val scopeResolveLock = Any()
+    private val scopePointerRetryPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Volatile var isScopePaused: Boolean = false
     @Volatile var continueScopeHistory: Boolean = true
@@ -937,7 +961,7 @@ class AgentService(private val project: Project) : Disposable {
                 )
             }
 
-            val panel = org.embedded.monitor.watch.LiveWatchPanel(project)
+            val panel = org.embedded.monitor.watch.LiveWatchPanel(project, liveWatchDebugExpansions)
             val content = ui.createContent(
                 LIVE_WATCH_DEBUG_CONTENT_ID,
                 panel,
@@ -1958,7 +1982,9 @@ class AgentService(private val project: Project) : Disposable {
                 watchDataListeners.forEach { runCatching { it() } }
             }
             is EngineEvent.ScopeData -> {
-                if (!desiredRunning.get()) return
+                if (!desiredRunning.get() || watchBindingsSuspended ||
+                    (ev.scopeGeneration != null && ev.scopeGeneration != scopeGeneration)
+                ) return
                 // 自愈机制：持续收到示波数据即证明通信与引擎正常，修复状态机失真错位
                 cancelConnectWatchdog()
                 hasConnectedOnce.set(true)
@@ -1977,6 +2003,9 @@ class AgentService(private val project: Project) : Disposable {
                 watchHalted = isDebuggerPaused || isHaltedByDebug
                 if (!isScopePaused && !watchBindingsSuspended) {
                     synchronized(bufLock) {
+                        if (watchBindingsSuspended ||
+                            (ev.scopeGeneration != null && ev.scopeGeneration != scopeGeneration)
+                        ) return
                         val variables = scopeVariables.filter { it.resolved }
                         // 空档判定周期优先用本批数据自带的采样间隔——配置切换期间的
                         // 在途帧按其真实节拍判定，不按前端当前配置误判
@@ -2032,12 +2061,16 @@ class AgentService(private val project: Project) : Disposable {
                             lastEmittedTimestampNanos = tNanos
 
                             for (variable in variables) {
-                                val series = scopeSeries.getOrPut(variable.address) { SampleSeries() }
-                                val bytes: ByteArray? = keyByAddr[variable.address]?.let { sample.values[it] }
+                                val series = scopeSeries.getOrPut(variable.channelId) { SampleSeries() }
+                                val raw = keyByAddr[variable.address]?.let(sample.values::get)
+                                val bytes = if (raw != null && raw.size > variable.size) raw.copyOf(variable.size) else raw
+                                val newBinding = variable.channelId in scopeGapPending
+                                if (newBinding && bytes?.size != variable.size) continue
+                                if (newBinding) scopeGapPending.remove(variable.channelId)
                                 // 返回值=真实缺样周期数（长跳档+显式 NaN）；
                                 // 容量淘汰不计入——否则系列填满后缺样按 1024/秒虚增
                                 val dropped = series.appendSample(tNanos, bytes, variable,
-                                    periodNanos, scopeCapacity)
+                                    periodNanos, scopeCapacity, breakBefore = newBinding)
                                 if (dropped > 0) {
                                     scopeDroppedCounter.addAndGet(dropped.toLong())
                                 }
@@ -2219,15 +2252,19 @@ class AgentService(private val project: Project) : Disposable {
         watchBindingsSuspended = true
         elfLoaded = false
         watchBindingEpoch++
+        synchronized(bufLock) {
+            advanceScopeGeneration()
+            scopeGapPending.addAll(scopeVariables.map { it.channelId })
+        }
         watchValues.clear()
         synchronized(dynamicWatchTargets) { dynamicWatchTargets.clear() }
-        watchStructureRevision++
         pushWatchTargets()
         pushScopeTargets()
         if (debug != null) {
             elfPath = null
             elfSource = source
         }
+        watchDataListeners.forEach { runCatching { it() } }
         elfLoadExecutor.execute {
             fun current() = !disposed && request == elfRequest && (debug == null || !debug.session.isStopped)
             try {
@@ -2272,6 +2309,8 @@ class AgentService(private val project: Project) : Disposable {
                     runCatching { SymtabSourceTypeResolver.buildIndex(ElfAutoResolver.projectRoots(project)) }.getOrNull()
                 } else null
                 val symbols = if (sourceIndex == null) raw else raw.map { SymtabSourceTypeResolver.enrichNode(it, sourceIndex) }
+                val incompleteLayouts = raw.filter { SymtabSourceTypeResolver.isSymtabFallback(it) }.mapTo(HashSet()) { it.name }
+                val scopeSymbols = ScopeTargetResolver.indexSymbols(symbols)
                 val watchSnapshot = synchronized(watchItems) { watchItems.toList() }
                 val resolved = watchSnapshot.associate { item ->
                     if (!current()) {
@@ -2292,22 +2331,27 @@ class AgentService(private val project: Project) : Disposable {
                         return@execute
                     }
                     synchronized(watchItems) {
-                        val rebound = watchItems.mapNotNull { item ->
-                            resolved[item.id]?.apply { autoRefresh = item.autoRefresh }
+                        // Remove vanished expressions, then publish new bindings in the surviving order.
+                        var settingsChanged = watchItems.removeIf { resolved[it.id] == null }
+                        watchItems.replaceAll { item ->
+                            checkNotNull(resolved.getValue(item.id)).apply {
+                                autoRefresh = item.autoRefresh
+                                settingsChanged = settingsChanged || evalOnly != item.evalOnly
+                            }
                         }
-                        watchItems.clear()
-                        watchItems.addAll(rebound)
-                        persistWatches()
+                        if (settingsChanged) persistWatches()
                     }
                     watchValues.clear()
                     watchFormatOverrides.clear()
-                    synchronized(bufLock) {
-                        scopeVariables.filter { it.expression != null }.forEach {
-                            it.resolved = false
-                            scopeSeries.remove(it.address)
+                    synchronized(scopeVariables) {
+                        val updates = scopeVariables.filter { it.expression != null }.associate { channel ->
+                            val layout = ScopeTargetResolver.layout(checkNotNull(channel.expression), scopeSymbols, incompleteLayouts)
+                            val address = (layout as? ScopeTargetResolver.Layout.Found)?.address { null }
+                            channel.channelId to ScopeTargetResolver.rebind(channel, layout, removeMissing, address)
                         }
-                        scopeVersion++
+                        publishScopeBindings(updates)
                     }
+                    incompleteScopeRoots = incompleteLayouts
                     cachedSourceTypeIndex = sourceIndex
                     elfVariables = symbols
                     elfPath = file.path
@@ -2319,7 +2363,6 @@ class AgentService(private val project: Project) : Disposable {
                     lastAgentError = null
                     logLine("ELF 已加载: ${file.name}（${symbols.size} 个全局变量）")
                 }
-                restorePersistedScope()
                 pushWatchTargets()
                 pushScopeTargets()
                 if (isHaltedByDebug) {
@@ -2470,7 +2513,7 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     fun visibleWatchItems(): List<WatchItem> =
-        synchronized(watchItems) { if (watchBindingsSuspended) emptyList() else watchItems.toList() }
+        synchronized(watchItems) { watchItems.toList() }
 
     fun hasCurrentWatchItem(item: WatchItem): Boolean =
         !watchBindingsSuspended && watchItems.any { it === item }
@@ -2651,72 +2694,71 @@ class AgentService(private val project: Project) : Disposable {
 
     // ================= 示波通道 =================
 
-    fun addScopeVariable(name: String, address: Long, size: Int, encoding: String, fixedAddress: Boolean = false): ScopeVariable? {
+    fun addScopeVariable(
+        name: String, address: Long, size: Int, encoding: String,
+        fixedAddress: Boolean = false, formatOverride: Boolean = false,
+    ): ScopeVariable? {
         if (address < 0x1000L) return null
-        val v = ScopeVariable(
+        val expression = ScopeTargetResolver.binding(name, address, fixedAddress = fixedAddress)
+        val channel = ScopeVariable(
             name = name,
             address = address,
             size = size,
             format = ValueFormat.fromEncoding(encoding, size),
             colorIndex = colorSeq.getAndIncrement(),
-            visible = true,
-            expression = ScopeTargetResolver.binding(name, address, fixedAddress = fixedAddress),
+            expression = expression,
+            resolved = expression == null || (elfLoaded && !watchBindingsSuspended),
+            channelId = scopeChannelSequence.incrementAndGet(),
+            formatOverride = formatOverride,
         )
         synchronized(scopeVariables) {
-            if (scopeVariables.any { it.address == address }) return null
-            scopeVariables.add(v)
-        }
-        persistScope()
-        pushScopeTargets()
-        return v
-    }
-
-    fun removeScopeVariable(address: Long) {
-        synchronized(scopeVariables) {
-            scopeVariables.removeIf { it.address == address }
+            if (scopeVariables.any { (expression != null && it.expression == expression) ||
+                    (it.resolved && it.address == address) }) return null
             synchronized(bufLock) {
-                scopeSeries.remove(address)
+                scopeVariables.add(channel)
+                advanceScopeGeneration()
                 scopeVersion++
             }
+            persistScope()
         }
-        persistScope()
+        pushScopeTargets()
+        return channel
+    }
+
+    fun removeScopeVariable(channelId: Long) {
+        synchronized(scopeVariables) { publishScopeBindings(mapOf(channelId to null)) }
         pushScopeTargets()
     }
 
     fun clearScopeVariables() {
-        synchronized(scopeVariables) {
-            scopeVariables.clear()
-            synchronized(bufLock) {
-                scopeSeries.clear()
-                scopeVersion++
-            }
-        }
-        persistScope()
+        synchronized(scopeVariables) { publishScopeBindings(scopeVariables.associate { it.channelId to null }) }
         pushScopeTargets()
     }
 
-    fun setScopeVariableVisible(address: Long, visible: Boolean) {
-        scopeVariables.firstOrNull { it.address == address }?.visible = visible
-        persistScope()
+    fun setScopeVariableVisible(channelId: Long, visible: Boolean) {
+        synchronized(scopeVariables) {
+            val channel = scopeVariables.firstOrNull { it.channelId == channelId } ?: return
+            channel.visible = visible
+            persistScope()
+        }
     }
 
-    fun setScopeVariableFormat(address: Long, format: ValueFormat) {
+    fun setScopeVariableFormat(channelId: Long, format: ValueFormat?) {
         synchronized(scopeVariables) {
-            val idx = scopeVariables.indexOfFirst { it.address == address }
-            if (idx < 0) return
-            scopeVariables[idx] = scopeVariables[idx].copy(format = format)
-            synchronized(bufLock) {
-                scopeSeries.remove(address)
-                scopeVersion++
-            }
+            val channel = scopeVariables.firstOrNull { it.channelId == channelId } ?: return
+            if (channel.expression == null && format == null) return
+            if (channel.expression != null && format != null && format.byteSize != channel.size) return
+            // Automatic format will be recomputed from the current ELF on the next target update.
+            val replacement = channel.copy(format = format ?: channel.format, formatOverride = format != null)
+            publishScopeBindings(mapOf(channelId to replacement))
         }
-        persistScope()
         pushScopeTargets()
     }
 
-    fun setScopeVariableColor(address: Long, color: java.awt.Color) {
-        scopeVariables.firstOrNull { it.address == address }?.let { v ->
-            v.customColor = color
+    fun setScopeVariableColor(channelId: Long, color: java.awt.Color) {
+        synchronized(scopeVariables) {
+            val channel = scopeVariables.firstOrNull { it.channelId == channelId } ?: return
+            channel.customColor = color
             persistScope()
         }
     }
@@ -2771,61 +2813,70 @@ class AgentService(private val project: Project) : Disposable {
         lastScopeSeqNext = -1L
     }
 
-    /** 快照：地址 → 序列（画布/CSV 用）。带版本缓存，避免高频重复克隆全量序列引发 GC 与 EDT 卡顿。 */
-    /** 下位机时间轴配置：以某通道的采样值（固件 tick，如 ms 计数器）作为
-     *  绘图与 CSV 导出的时间戳。unitNanos = 每 tick 对应的纳秒数。 */
-    data class McuTimeConfig(val addr: Long, val unitNanos: Double)
+    /** Use a scope channel as the MCU time base. unitNanos is the duration of one tick. */
+    data class McuTimeConfig(val channelId: Long, val unitNanos: Double)
+    data class ScopeSnapshot(val channels: List<ScopeVariable>, val samples: Map<Long, List<ScopeSample>>)
 
     @Volatile var mcuTimeConfig: McuTimeConfig? = null
 
-    fun scopeSnapshot(): Map<Long, List<ScopeSample>> {
-        // 零拷贝：SampleSeries 追加安全（分块不可变 + volatile 尾），消费端
-        // List API 直接共享实例——快照不再产生大克隆（GC churn 治本）。
-        val copy = synchronized(bufLock) {
-            val m = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
-            for ((k, v) in scopeSeries) m[k] = v
-            m
+    fun scopeSnapshot(): ScopeSnapshot {
+        // SampleSeries is safe for concurrent readers. Keep bindings and series from one snapshot.
+        val (channels, copy) = synchronized(bufLock) {
+            val samples = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
+            for ((id, series) in scopeSeries) samples[id] = series
+            scopeVariables.toList() to samples
         }
-        // MCU 时间轴变换在锁外执行（遍历 live SampleSeries 追加安全），
-        // 避免每秒 20 次 × 最多 15 万点的变换阻塞采集线程的 bufLock
         applyMcuTimeAxis(copy)
-        return copy
+        return ScopeSnapshot(channels, copy)
     }
 
-    /** 下位机时间轴变换：把各通道时间戳重写为 tick 通道值 × unitNanos。
-     *  tick 缺样（NaN）沿用主机 t；计数器复位/回绕用单调化兜底（防 x 倒退）。
-     *  精度注意：通道值经 Float 解码（24 位有效数字），tick 计数建议选
-     *  ms/s 级（µs 级计数器超过 ~16.7M 后会失真）。 */
     private fun applyMcuTimeAxis(copy: LinkedHashMap<Long, List<ScopeSample>>) {
-        val cfg = mcuTimeConfig ?: return
-        val ticks = copy[cfg.addr] ?: return
-        if (ticks.isEmpty()) return
-        for ((k, list) in copy) {
-            if (list.isEmpty()) continue
-            val out = ArrayList<ScopeSample>(list.size)
-            var prev = Long.MIN_VALUE
-            for ((i, s) in list.withIndex()) {
-                val nt = (ticks.getOrNull(i)?.value)?.takeUnless { it.isNaN() }?.let { v ->
-                    val cand = (v * cfg.unitNanos).toLong()
-                    if (cand > prev) { prev = cand; cand } else { prev + 100_000L }
-                } ?: (if (prev != Long.MIN_VALUE) prev else s.timestampNanos)
-                out.add(ScopeSample(nt, s.value, s.gapBefore))
+        val config = mcuTimeConfig ?: return
+        val ticks = copy[config.channelId] ?: return
+        val timePoints = ArrayList<Pair<Long, Long>>()
+        var offset = 0L
+        var previousTick: Long? = null
+        for (sample in ticks) {
+            if (!sample.value.isFinite()) continue
+            val tick = (sample.value * config.unitNanos).toLong()
+            val previous = timePoints.lastOrNull()
+            if (previous != null && previousTick?.let { tick < it } == true) {
+                offset = previous.second + (sample.timestampNanos - previous.first) - tick
             }
-            copy[k] = out
+            val time = if (previous == null) tick else (tick + offset).coerceAtLeast(previous.second)
+            timePoints.add(sample.timestampNanos to time)
+            previousTick = tick
+        }
+        if (timePoints.isEmpty()) return
+        // A rebound channel can have a different history length. Align by the host timestamp,
+        // and use the same converted timeline for all curves, including after a firmware reset.
+        for ((id, series) in copy) {
+            var index = 0
+            copy[id] = series.map { sample ->
+                while (index + 1 < timePoints.size && timePoints[index + 1].first <= sample.timestampNanos) index++
+                val (hostTime, targetTime) = timePoints[index]
+                val time = if (timePoints.getOrNull(index + 1)?.first?.let { it > sample.timestampNanos } == true &&
+                    sample.timestampNanos >= hostTime
+                ) targetTime else targetTime + (sample.timestampNanos - hostTime)
+                sample.copy(timestampNanos = time)
+            }
         }
     }
 
     /** 单通道快照：只克隆该通道序列。轻量查询（如"自适应通道范围"）专用，
      *  避免 scopeSnapshot() 在版本变化时对全通道做整份克隆。 */
-    fun scopeSeriesSnapshot(addr: Long): List<ScopeSample>? = synchronized(bufLock) {
-        scopeSeries[addr]  // 零拷贝共享（SampleSeries 追加安全）
+    fun scopeSeriesSnapshot(channelId: Long): List<ScopeSample>? = synchronized(bufLock) {
+        scopeSeries[channelId]  // 零拷贝共享（SampleSeries 追加安全）
     }
 
     /** 获取各通道最新有效末值（O(1) 快速查询，供表格刷新，绝不克隆全量历史数据）。 */
     fun scopeLastValues(): Map<Long, Float> = synchronized(bufLock) {
+        if (watchBindingsSuspended) return@synchronized emptyMap()
         val map = LinkedHashMap<Long, Float>(scopeSeries.size)
-        for ((addr, series) in scopeSeries) {
-            series.lastValidValue()?.let { map[addr] = it }
+        for (channel in scopeVariables) {
+            if (channel.resolved && channel.channelId !in scopeGapPending) {
+                scopeSeries[channel.channelId]?.lastValidValue()?.let { map[channel.channelId] = it }
+            }
         }
         map
     }
@@ -2867,7 +2918,7 @@ class AgentService(private val project: Project) : Disposable {
     /** 带宽预检：(fits, bytesPerSecond)。 */
     fun checkBandwidth(freq: Double): CompletableFuture<Pair<Boolean, Long>> {
         val future = CompletableFuture<Pair<Boolean, Long>>()
-        val targets = scopeVariables.map { listOf(it.address, it.size.toLong()) }
+        val targets = if (watchBindingsSuspended) emptyMap() else scopeReadSizes(scopeVariables.filter { it.resolved })
         val client = clientRef.get()
         if (targets.isEmpty()) {
             future.complete(true to 0L)
@@ -2880,10 +2931,10 @@ class AgentService(private val project: Project) : Disposable {
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
                 val arr = JsonArray()
-                targets.forEach { t ->
+                targets.forEach { (address, size) ->
                     val pair = JsonArray()
-                    pair.add(t[0])
-                    pair.add(t[1])
+                    pair.add(address)
+                    pair.add(size)
                     arr.add(pair)
                 }
                 val p = JsonObject()
@@ -3050,78 +3101,126 @@ class AgentService(private val project: Project) : Disposable {
     private fun doPushScopeTargets() {
         val client = clientRef.get() ?: return
         val epoch = watchBindingEpoch
-        reResolveScopeVariables()
+        resolveScopePointers(client, epoch)
         val isDebuggerPaused = org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
-        if (!watchBindingsSuspended && isDebuggerPaused && settings.pausePollingOnBreakpoint) {
-            // 目标正处于断点暂停态：挂起示波器高频轮询（避免打扰 GDB 单步与上下文恢复）
-            return
+        if (!watchBindingsSuspended && isDebuggerPaused && settings.pausePollingOnBreakpoint) return
+
+        val (generation, channels) = synchronized(bufLock) {
+            scopeGeneration to scopeVariables.filter { it.resolved }
         }
         val arr = JsonArray()
-        scopeVariables.forEach { v ->
-            if (!watchBindingsSuspended && v.resolved && v.address >= 0x1000L) {
-                val o = JsonObject()
-                o.addProperty("addr", v.address)
-                o.addProperty("size", v.size)
-                arr.add(o)
+        if (!watchBindingsSuspended) {
+            for ((address, size) in scopeReadSizes(channels)) {
+                arr.add(JsonObject().apply {
+                    addProperty("addr", address)
+                    addProperty("size", size)
+                })
             }
         }
-        // pushExecutor 串行发布，防止多个 pooled 请求把旧地址覆盖回新地址。
         val response = synchronized(elfLoadLock) {
-            if (epoch != watchBindingEpoch || clientRef.get() !== client) {
+            if (epoch != watchBindingEpoch || generation != scopeGeneration || clientRef.get() !== client) {
                 pushScopeTargets()
                 return
             }
             val targets = if (watchBindingsSuspended) JsonArray() else arr
-            client.request("set_scope_targets", JsonObject().apply { add("targets", targets) }, 5000)
+            client.request("set_scope_targets", JsonObject().apply {
+                add("targets", targets)
+                addProperty("generation", generation)
+            }, 5000)
         }
         runCatching { response.get(6, java.util.concurrent.TimeUnit.SECONDS) }
             .onFailure { log.warn("set_scope_targets 失败", it) }
         checkScopeBandwidth(arr)
     }
 
-    /** 每次 ELF 重载、重连或恢复采样时，以当前符号和现场指针重新定位。 */
-    private fun reResolveScopeVariables() = synchronized(scopeResolveLock) {
-        if (!elfLoaded) return@synchronized
-        val client = clientRef.get()
-        val epoch = watchBindingEpoch
-        var changed = false
+    /** Read fresh pointer values once the target engine is ready. A null pointer only pauses its channel. */
+    private fun resolveScopePointers(client: AgentClient, epoch: Long) {
+        if (!elfLoaded || watchBindingsSuspended) return
+        val byName = ScopeTargetResolver.indexSymbols(elfVariables)
+        var needsRetry = false
         for (old in scopeVariables.toList()) {
+            if (epoch != watchBindingEpoch || watchBindingsSuspended) return
             val expression = old.expression ?: continue
-            val staticNode = ScopeTargetResolver.resolve(expression, elfVariables) { null }
-            val node = if (staticNode != null) staticNode else if (client == null ||
-                engineState !in listOf("running", "halted")
-            ) null else {
-                val response = runCatching {
-                    client.requestSync("elf_resolve_runtime", JsonObject().apply { addProperty("expr", expression) }, 5000)
+            val layout = ScopeTargetResolver.layout(expression, byName, incompleteScopeRoots)
+            val live = layout is ScopeTargetResolver.Layout.Found && layout.pointerOffsets.isNotEmpty()
+            if (live && engineState !in listOf("running", "halted")) continue
+            val readPointer: (Long) -> Long? = { pointerAddress ->
+                runCatching {
+                    val result = client.requestSync("read_mem", JsonObject().apply {
+                        addProperty("addr", pointerAddress)
+                        addProperty("size", 4)
+                    }, 2500).getAsJsonArray("result")
+                    if (result.size() != 4) null else {
+                        val bytes = ByteArray(4) { result[it].asByte }
+                        java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                    }
                 }.getOrNull()
-                response?.takeIf { it.get("ok")?.asBoolean == true }?.get("result")
-                    ?.takeIf { it.isJsonObject }?.let { gson.fromJson(it, SymbolNode::class.java) }
             }
-            if (epoch != watchBindingEpoch || watchBindingsSuspended) return@synchronized
-            synchronized(scopeVariables) channel@{
-                val idx = scopeVariables.indexOfFirst { it === old }
-                if (idx < 0) return@channel
-                val relocated = node != null && (old.address != node.address || old.size != node.size)
-                if (node == null || relocated) {
-                    synchronized(bufLock) {
-                        scopeSeries.remove(old.address)
-                        if (node != null) scopeSeries.remove(node.address)
-                        scopeVersion++
-                    }
-                }
-                if (node == null) {
-                    if (old.resolved) logLine("示波通道 ${old.name} 无法定位，已暂停该通道")
-                    old.resolved = false
-                } else {
-                    scopeVariables[idx] = old.copy(address = node.address, size = node.size, resolved = true)
-                    if (relocated) {
-                        changed = true
-                        logLine("示波通道 ${old.name} 已重新定位到 0x${node.address.toString(16)}")
-                    }
+            // Compute the target address outside the lock. Reapply its latest UI settings on commit.
+            val address = (layout as? ScopeTargetResolver.Layout.Found)?.address(readPointer)
+            synchronized(elfLoadLock) {
+                if (epoch != watchBindingEpoch || watchBindingsSuspended || clientRef.get() !== client) return
+                synchronized(scopeVariables) channel@{
+                    val current = scopeVariables.firstOrNull { it.channelId == old.channelId } ?: return@channel
+                    val next = ScopeTargetResolver.rebind(current, layout, removeMissing = false, address = address)
+                        ?: return@channel
+                    needsRetry = needsRetry || (live && address == null && next.size in listOf(1, 2, 4, 8))
+                    if (next !== current) publishScopeBindings(mapOf(current.channelId to next))
                 }
             }
         }
+        if (needsRetry && scopePointerRetryPending.compareAndSet(false, true)) {
+            pushExecutor.schedule({
+                scopePointerRetryPending.set(false)
+                // A new firmware may have found an unresolved pointer while this retry was pending.
+                if (!disposed && !watchBindingsSuspended && engineState == "running" &&
+                    scopeVariables.any { !it.resolved }
+                ) pushScopeTargets()
+            }, 750, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+    }
+
+    /** The caller holds scopeVariables. Update the bindings and their sample history together. */
+    private fun publishScopeBindings(updates: Map<Long, ScopeVariable?>) {
+        var changed = false
+        var targetsChanged = false
+        synchronized(bufLock) {
+            for (previous in scopeVariables.toList()) {
+                val id = previous.channelId
+                if (!updates.containsKey(id)) continue
+                val next = updates[id]
+                if (next == previous) continue
+                changed = true
+                if (next == null || previous.format != next.format || previous.size != next.size) {
+                    scopeSeries.remove(id)
+                }
+                if (next == null) {
+                    scopeGapPending.remove(id)
+                    if (mcuTimeConfig?.channelId == id) mcuTimeConfig = null
+                    scopeVariables.remove(previous)
+                } else {
+                    if (previous.address != next.address || previous.resolved != next.resolved) scopeGapPending.add(id)
+                    scopeVariables[scopeVariables.indexOf(previous)] = next
+                }
+                targetsChanged = targetsChanged || next == null || previous.address != next.address ||
+                    previous.size != next.size || previous.resolved != next.resolved
+            }
+            if (targetsChanged) advanceScopeGeneration()
+            if (changed) scopeVersion++
+        }
         if (changed) persistScope()
+    }
+
+    private fun scopeReadSizes(channels: List<ScopeVariable>): Map<Long, Int> = buildMap {
+        for (channel in channels) {
+            put(channel.address, maxOf(channel.size, get(channel.address) ?: 0))
+        }
+    }
+
+    /** The caller holds bufLock. Discard older batches without counting the change as lost IPC. */
+    private fun advanceScopeGeneration() {
+        scopeGeneration++
+        lastScopeSeqNext = -1L
     }
 
     /** 带宽预警标志：目标/频率变化时重置，同类告警只提示一次 */
@@ -3187,35 +3286,10 @@ class AgentService(private val project: Project) : Disposable {
                     it.name, it.address, it.size,
                     encodingOf(it.format), it.format.name, it.colorIndex, it.visible,
                     it.customColor?.rgb ?: -1,
-                    it.expression ?: "", it.expression == null,
+                    it.expression ?: "", it.expression == null, it.formatOverride,
                 )
             }.toMutableList()
         }
-    }
-
-    /** ELF 加载后恢复持久化的示波配置。 */
-    private fun restorePersistedScope() {
-        val s = settings.state
-        for (c in s.scopeChannels) {
-            val expression = ScopeTargetResolver.binding(c.name, c.address, c.expression, c.fixedAddress)
-            if (scopeVariables.none { it.name == c.name && it.expression == expression }) {
-                val customColor = if (c.customColorRgb != -1) java.awt.Color(c.customColorRgb, true) else null
-                scopeVariables.add(
-                    ScopeVariable(
-                        name = c.name,
-                        address = c.address,
-                        size = c.size,
-                        format = runCatching { ValueFormat.valueOf(c.format) }.getOrDefault(ValueFormat.U32),
-                        colorIndex = c.colorIndex,
-                        visible = c.visible,
-                        customColor = customColor,
-                        expression = expression,
-                        resolved = expression == null,
-                    ),
-                )
-            }
-        }
-        pushScopeTargets()
     }
 
     fun elfVariableCount(): Int = elfVariables.size
