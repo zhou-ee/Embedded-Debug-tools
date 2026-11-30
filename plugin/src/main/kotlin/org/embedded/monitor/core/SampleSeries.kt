@@ -127,6 +127,22 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
     override val size: Int
         get() = chunks.size * chunkSize + tailCount
 
+    /** Capture a stable view while the caller holds the same lock used for append. */
+    fun freeze(): List<ScopeSample> {
+        val frozen = chunks.toTypedArray()
+        val remainder = tail.copyOf(tailCount)
+        val frozenSize = frozen.size * chunkSize
+        return object : AbstractList<ScopeSample>(), RandomAccess {
+            override val size: Int = frozenSize + remainder.size
+
+            override fun get(index: Int): ScopeSample {
+                java.util.Objects.checkIndex(index, size)
+                return if (index < frozenSize) frozen[index / chunkSize].samples[index % chunkSize]
+                    else checkNotNull(remainder[index - frozenSize])
+            }
+        }
+    }
+
     /** 全序列时间戳极值（O(块数)）：乱序数据下与逐点全扫严格一致。 */
     fun nanosRange(): Pair<Long, Long>? {
         var lo = tailMinNanos

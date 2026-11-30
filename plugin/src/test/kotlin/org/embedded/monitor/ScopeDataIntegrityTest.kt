@@ -1,6 +1,7 @@
 package org.embedded.monitor
 
 import org.embedded.monitor.core.ScopeCsv
+import org.embedded.monitor.core.SampleSeries
 import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.ScopeSamples
 import org.embedded.monitor.core.ScopeVariable
@@ -128,6 +129,25 @@ class ScopeDataIntegrityTest {
         assertEquals(3, ScopeCsv.write(csv, listOf(variable, second), snapshot))
         assertEquals("time,sin_20hz,\"other,\"\"channel\"\"\"\n" +
             "0.001000000,1.0,\n0.002000000,,2.0\n0.003000000,,3.0\n", csv.toString())
+    }
+
+    @Test
+    fun csvUsesTheCapturedWindowWhenTheRingRollsDuringExport() {
+        val live = SampleSeries(chunkSize = 2)
+        for (i in 1..3) live.append(ScopeSample(i * period, i.toFloat()), 3)
+        val captured = live.freeze()
+        val csv = object : StringWriter() {
+            override fun write(text: String) {
+                super.write(text)
+                if (text == "0.001000000") {
+                    for (i in 4..6) live.append(ScopeSample(i * period, i.toFloat()), 3)
+                }
+            }
+        }
+
+        assertEquals(3, ScopeCsv.write(csv, listOf(variable), mapOf(variable.channelId to captured)))
+        assertEquals("time,sin_20hz\n0.001000000,1.0\n0.002000000,2.0\n0.003000000,3.0\n", csv.toString())
+        assertEquals(6f, live.last().value, 0f)
     }
 
     @Test

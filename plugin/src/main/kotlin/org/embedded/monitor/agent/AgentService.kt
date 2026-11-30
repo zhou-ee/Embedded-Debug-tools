@@ -285,7 +285,7 @@ class AgentService(private val project: Project) : Disposable {
 
     // ---------- 监视 / 示波 ----------
     val watchItems = CopyOnWriteArrayList(settings.watchItems.map { saved ->
-        WatchItem.unbound(saved.expr, saved.autoRefresh, saved.evalOnly)
+        WatchItem.unbound(saved.expr, saved.autoRefresh, saved.evalOnly, saved.declarationFile.ifBlank { null })
     })
     private val scopeChannelSequence = AtomicLong()
     val scopeVariables = CopyOnWriteArrayList(settings.scopeChannels.map { channel ->
@@ -302,10 +302,12 @@ class AgentService(private val project: Project) : Disposable {
             resolved = expression == null,
             channelId = scopeChannelSequence.incrementAndGet(),
             formatOverride = channel.formatOverride,
+            declarationFile = channel.declarationFile.ifBlank { null },
         )
     }.distinctBy { it.expression ?: it.address })
     private val colorSeq = AtomicInteger((scopeVariables.maxOfOrNull { it.colorIndex } ?: -1) + 1)
     @Volatile private var incompleteScopeRoots: Set<String> = emptySet()
+    @Volatile private var elfSymbolsByName: ElfSymbolsByName = emptyMap()
 
     data class DynamicWatchTarget(
         val id: String,
@@ -313,7 +315,8 @@ class AgentService(private val project: Project) : Disposable {
         val size: Int,
         val autoRefresh: Boolean = true,
     )
-    val dynamicWatchTargets = ConcurrentHashMap<String, DynamicWatchTarget>()
+    private val dynamicWatchTargets = ConcurrentHashMap<String, DynamicWatchTarget>()
+    private val dynamicWatchSubscriptions = DynamicWatchSubscriptions()
 
     // The debug tool window disposes its panel at the end of a session.
     // Only the EDT reads or writes the paths needed by the next panel.
@@ -339,44 +342,41 @@ class AgentService(private val project: Project) : Disposable {
         stateListeners.remove(listener)
     }
 
-    fun updateDynamicWatchTargets(targets: Collection<DynamicWatchTarget>, bindingEpoch: Long) {
-        val validTargets = targets.filter { it.address >= 0x1000L }
-        val newMap = validTargets.associateBy { it.id }
-        var changed = false
-        val newAddedTargets = mutableListOf<DynamicWatchTarget>()
-        synchronized(dynamicWatchTargets) {
-            if (bindingEpoch != watchBindingEpoch || watchBindingsSuspended) return
-            if (dynamicWatchTargets != newMap) {
-                val removedIds = dynamicWatchTargets.keys - newMap.keys
-                for ((id, target) in newMap) {
-                    if (!dynamicWatchTargets.containsKey(id)) {
-                        newAddedTargets.add(target)
-                    }
-                }
-                dynamicWatchTargets.clear()
-                dynamicWatchTargets.putAll(newMap)
-                removedIds.forEach { watchValues.remove(it) }
-                changed = true
+    fun updateDynamicWatchTargets(owner: Any, targets: Collection<DynamicWatchTarget>, bindingEpoch: Long) {
+        val newReads = synchronized(dynamicWatchTargets) {
+            if (disposed || bindingEpoch != watchBindingEpoch || watchBindingsSuspended) return
+            val merged = dynamicWatchSubscriptions.replace(owner, targets) ?: return
+            if (dynamicWatchTargets == merged) return
+            val newReads = merged.values.filter { target ->
+                val old = dynamicWatchTargets[target.id]
+                old == null || old.size != target.size || old.address != target.address
             }
+            (dynamicWatchTargets.keys - merged.keys).forEach { watchValues.remove(it) }
+            newReads.forEach { watchValues.remove(it.id) }
+            dynamicWatchTargets.keys.retainAll(merged.keys)
+            dynamicWatchTargets.putAll(merged)
+            newReads
         }
-        if (changed) {
-            pushWatchTargetsImmediate()
-            // 极速预取：针对新加入且尚未采样的动态目标，立即发起一次内存读取填充缓存
-            if (engineState == "running" || engineState == "halted") {
-                for (target in newAddedTargets) {
-                    if (!watchValues.containsKey(target.id) && target.address >= 0x1000L) {
-                        readMem(target.address, target.size).whenComplete { bytes, err ->
-                            if (err == null && bytes.isNotEmpty() && bindingEpoch == watchBindingEpoch &&
-                                dynamicWatchTargets[target.id] == target
-                            ) {
-                                watchValues[target.id] = bytes
-                                watchDataListeners.forEach { runCatching { it() } }
-                            }
-                        }
+        pushWatchTargets()
+        if (engineState == "running" || engineState == "halted") {
+            for (target in newReads) {
+                readMem(target.address, target.size).whenComplete { bytes, err ->
+                    if (err == null && bytes.size == target.size && bindingEpoch == watchBindingEpoch &&
+                        dynamicWatchTargets[target.id] == target
+                    ) {
+                        watchValues[target.id] = bytes
+                        watchDataListeners.forEach { runCatching { it() } }
                     }
                 }
             }
         }
+    }
+
+    fun releaseDynamicWatchTargets(owner: Any) = updateDynamicWatchTargets(owner, emptyList(), watchBindingEpoch)
+
+    private fun clearDynamicWatchTargets() = synchronized(dynamicWatchTargets) {
+        dynamicWatchSubscriptions.clear()
+        dynamicWatchTargets.clear()
     }
 
     // ---------- 采样缓冲 ----------
@@ -386,7 +386,7 @@ class AgentService(private val project: Project) : Disposable {
     private val bufLock = Any()
     private val scopeSeries = LinkedHashMap<Long, SampleSeries>()
     private val scopeGapPending = mutableSetOf<Long>()
-    @Volatile private var scopeGeneration = 0L
+    private val scopeTargetState = ScopeTargetState()
     var scopeCapacity: Int = 50000
     private val scopeSampleCounter = AtomicLong(0)
     private val scopeErrorCounter = AtomicLong(0)
@@ -509,7 +509,6 @@ class AgentService(private val project: Project) : Disposable {
         val resp = runCatching { client.requestSync("resume", timeoutMs = 3000) }.getOrNull()
         return resp?.get("ok")?.asBoolean ?: false
     }
-    private val scopePointerRetryPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Volatile var isScopePaused: Boolean = false
     @Volatile var continueScopeHistory: Boolean = true
@@ -601,6 +600,9 @@ class AgentService(private val project: Project) : Disposable {
     // ---------- 推送防抖 ----------
     private val pushExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "embedded-monitor-push").apply { isDaemon = true }
+    }
+    private val scopePointerExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "embedded-monitor-scope-pointers").apply { isDaemon = true }
     }
     private val watchPushPending = java.util.concurrent.atomic.AtomicBoolean(false)
     private val scopePushPending = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -748,6 +750,11 @@ class AgentService(private val project: Project) : Disposable {
     init {
         Disposer.register(this) { closeAgent() }
         startSupervisor()
+        scopePointerExecutor.scheduleWithFixedDelay({
+            runCatching { refreshScopePointers() }.onFailure {
+                if (!disposed) log.warn("刷新示波指针失败", it)
+            }
+        }, 0, 750, java.util.concurrent.TimeUnit.MILLISECONDS)
         subscribeDebugSessions()
         subscribeVfsElfChanges()
     }
@@ -1044,16 +1051,9 @@ class AgentService(private val project: Project) : Disposable {
         }
         logLine("CLion 命中断点（目标已暂停），暂停示波器高频轮询，执行单次快照刷新")
 
-        val client = clientRef.get()
-        if (client != null && agentRunning) {
-            ApplicationManager.getApplication().executeOnPooledThread {
-                // 仅清空示波器高频通道，避免在断点处高频发探针打扰 GDB 读取寄存器/堆栈；保留 watch 监视目标以便快速恢复
-                runCatching {
-                    client.requestSync("set_scope_targets", JsonObject().apply { add("targets", JsonArray()) }, 2000)
-                }
-                // 暂停瞬间对监视列表做单次快照采样读取
-                sampleWatchOnceOnPause()
-            }
+        pushScopeTargets()
+        if (agentRunning) {
+            ApplicationManager.getApplication().executeOnPooledThread { sampleWatchOnceOnPause() }
         }
         // evalOnly 型监视项（复杂 C 表达式）：借 CLion 原生调试器求值
         refreshEvalOnlyItems()
@@ -1155,14 +1155,9 @@ class AgentService(private val project: Project) : Disposable {
                         synchronized(watchItems) {
                             watchItems.forEach { it.halted = true }
                         }
-                        val client = clientRef.get()
-                        if (client != null && agentRunning) {
-                            ApplicationManager.getApplication().executeOnPooledThread {
-                                runCatching {
-                                    client.requestSync("set_scope_targets", JsonObject().apply { add("targets", JsonArray()) }, 2000)
-                                }
-                                sampleWatchOnceOnPause()
-                            }
+                        pushScopeTargets()
+                        if (agentRunning) {
+                            ApplicationManager.getApplication().executeOnPooledThread { sampleWatchOnceOnPause() }
                         }
                         logLine("检测到 CLion 处于断点暂停态，同步挂起示波器高频轮询并执行快照")
                     }
@@ -1807,7 +1802,7 @@ class AgentService(private val project: Project) : Disposable {
                     if (!watchBindingsSuspended) {
                         val currentIds = watchItems.mapTo(HashSet()) { it.id }
                         ev.values.forEach { (id, bytes) ->
-                            if (id in currentIds || dynamicWatchTargets.containsKey(id)) watchValues[id] = bytes
+                            if (id in currentIds || dynamicWatchTargets[id]?.size == bytes.size) watchValues[id] = bytes
                         }
                     }
                 }
@@ -1818,9 +1813,7 @@ class AgentService(private val project: Project) : Disposable {
                 watchDataListeners.forEach { runCatching { it() } }
             }
             is EngineEvent.ScopeData -> {
-                if (!desiredRunning.get() || watchBindingsSuspended ||
-                    (ev.scopeGeneration != null && ev.scopeGeneration != scopeGeneration)
-                ) return
+                if (!desiredRunning.get() || watchBindingsSuspended || !scopeTargetState.stamp.accepts(ev.scopeGeneration)) return
                 // 自愈机制：持续收到示波数据即证明通信与引擎正常，修复状态机失真错位
                 cancelConnectWatchdog()
                 hasConnectedOnce.set(true)
@@ -1837,11 +1830,10 @@ class AgentService(private val project: Project) : Disposable {
                     engineState = targetState
                 }
                 watchHalted = isDebuggerPaused || isHaltedByDebug
-                if (!isScopePaused && !watchBindingsSuspended) {
+                if (!isScopePaused && !(settings.pausePollingOnBreakpoint && (isDebuggerPaused || isHaltedByDebug))
+                ) {
                     synchronized(bufLock) {
-                        if (watchBindingsSuspended ||
-                            (ev.scopeGeneration != null && ev.scopeGeneration != scopeGeneration)
-                        ) return
+                        if (watchBindingsSuspended || !scopeTargetState.stamp.accepts(ev.scopeGeneration)) return
                         val variables = scopeVariables.filter { it.resolved }
                         // 空档判定周期优先用本批数据自带的采样间隔——配置切换期间的
                         // 在途帧按其真实节拍判定，不按前端当前配置误判
@@ -2093,7 +2085,7 @@ class AgentService(private val project: Project) : Disposable {
             scopeGapPending.addAll(scopeVariables.map { it.channelId })
         }
         watchValues.clear()
-        synchronized(dynamicWatchTargets) { dynamicWatchTargets.clear() }
+        clearDynamicWatchTargets()
         pushWatchTargets()
         pushScopeTargets()
         if (debug != null) {
@@ -2153,13 +2145,22 @@ class AgentService(private val project: Project) : Disposable {
                         future.complete(false)
                         return@execute
                     }
-                    item.id to item.rebind(removeMissing) { expr ->
-                        try {
-                            resolveWatchBlocking(expr, symbols, sourceIndex)
-                        } catch (_: WatchSymbolMissing) {
-                            null
+                    val rebound = try {
+                        item.rebind(removeMissing) { expr ->
+                            try {
+                                resolveWatchBlocking(expr, item.declarationFile, scopeSymbols, incompleteLayouts, sourceIndex)
+                            } catch (_: WatchSymbolMissing) {
+                                null
+                            }
                         }
+                    } catch (e: WatchSymbolUncertain) {
+                        WatchItem.unbound(item.expr, item.autoRefresh, false, item.declarationFile)
+                            .apply {
+                                bindingIssue = e.message
+                                typeName = "待选择声明"
+                            }
                     }
+                    item.id to rebound
                 }
                 synchronized(elfLoadLock) {
                     if (!current() || clientRef.get() !== client) {
@@ -2172,7 +2173,8 @@ class AgentService(private val project: Project) : Disposable {
                         watchItems.replaceAll { item ->
                             checkNotNull(resolved.getValue(item.id)).apply {
                                 autoRefresh = item.autoRefresh
-                                settingsChanged = settingsChanged || evalOnly != item.evalOnly
+                                settingsChanged = settingsChanged || evalOnly != item.evalOnly ||
+                                    declarationFile != item.declarationFile
                             }
                         }
                         if (settingsChanged) persistWatches()
@@ -2181,13 +2183,15 @@ class AgentService(private val project: Project) : Disposable {
                     watchFormatOverrides.clear()
                     synchronized(scopeVariables) {
                         val updates = scopeVariables.filter { it.expression != null }.associate { channel ->
-                            val layout = ScopeTargetResolver.layout(checkNotNull(channel.expression), scopeSymbols, incompleteLayouts)
+                            val layout = ScopeTargetResolver.layout(checkNotNull(channel.expression),
+                                scopeSymbols, incompleteLayouts, channel.declarationFile)
                             val address = (layout as? ScopeTargetResolver.Layout.Found)?.address { null }
                             channel.channelId to ScopeTargetResolver.rebind(channel, layout, removeMissing, address)
                         }
                         publishScopeBindings(updates)
                     }
                     incompleteScopeRoots = incompleteLayouts
+                    elfSymbolsByName = scopeSymbols
                     cachedSourceTypeIndex = sourceIndex
                     elfVariables = symbols
                     elfPath = file.path
@@ -2234,16 +2238,20 @@ class AgentService(private val project: Project) : Disposable {
     // ================= 监视项 =================
 
     /** 检查某表达式是否已存在于实时变量监视列表中。 */
-    fun isWatchItemAdded(expr: String): Boolean {
+    fun isWatchItemAdded(expr: String, declarationFile: String? = null): Boolean {
         val trimmed = expr.trim()
-        return watchItems.any { it.expr == trimmed }
+        return watchItems.any { it.expr == trimmed && !canSelectWatchDeclaration(it, declarationFile) }
     }
+
+    private fun canSelectWatchDeclaration(item: WatchItem, declarationFile: String?): Boolean =
+        declarationFile != null && item.address < 0x1000L &&
+            (item.bindingIssue != null || !ScopeTargetResolver.sameDeclarationFile(item.declarationFile, declarationFile))
 
     /** 添加监视（解析表达式 → agent 解析 → 目标推送）。在后台线程完成，回调在 EDT。
      *  已存在的变量自动拦截不重复添加。ELF 未加载时先自动探测加载。 */
-    fun addWatch(expr: String, autoRefresh: Boolean = true): CompletableFuture<WatchItem> {
+    fun addWatch(expr: String, autoRefresh: Boolean = true, declarationFile: String? = null): CompletableFuture<WatchItem> {
         val trimmed = expr.trim()
-        val existing = watchItems.firstOrNull { it.expr == trimmed }
+        val existing = watchItems.firstOrNull { it.expr == trimmed && !canSelectWatchDeclaration(it, declarationFile) }
         if (existing != null) {
             notify("变量「${existing.expr}」已在实时变量监视列表中", com.intellij.notification.NotificationType.INFORMATION)
             return CompletableFuture.completedFuture(existing)
@@ -2265,8 +2273,9 @@ class AgentService(private val project: Project) : Disposable {
                     )
                 }
                 val item = try {
-                    resolveWatchBlocking(trimmed)
+                    resolveWatchBlocking(trimmed, declarationFile)
                 } catch (e: Exception) {
+                    if (e is WatchSymbolUncertain || declarationFile != null) throw e
                     // ELF 已加载仍无法解析为内存地址（强转/函数调用等复杂 C 表达式）
                     // 且 agent 与 CLion 调试会话均在线：回退为 CLion 求值型监视，
                     // 断点暂停时由 IDE 原生 GDB 求值。ELF 未加载 / agent 掉线等
@@ -2297,13 +2306,20 @@ class AgentService(private val project: Project) : Disposable {
                 item.autoRefresh = autoRefresh
                 synchronized(watchItems) {
                     check(bindingEpoch == watchBindingEpoch && !watchBindingsSuspended) { "固件已切换，请重新添加监视" }
-                    val dup = watchItems.firstOrNull { it.expr == item.expr }
-                    if (dup != null) {
+                    val existingIndex = watchItems.indexOfFirst { it.expr == item.expr }
+                    val dup = watchItems.getOrNull(existingIndex)
+                    if (dup != null && !canSelectWatchDeclaration(dup, declarationFile)) {
                         notify("变量「${dup.expr}」已在实时变量监视列表中", com.intellij.notification.NotificationType.INFORMATION)
                         future.complete(dup)
                         return@executeOnPooledThread
                     }
-                    watchItems.add(item)
+                    if (dup == null) {
+                        watchItems.add(item)
+                    } else {
+                        item.autoRefresh = dup.autoRefresh
+                        watchValues.remove(dup.id)
+                        watchItems[existingIndex] = item
+                    }
                     persistWatches()
                 }
                 pushWatchTargets()
@@ -2342,7 +2358,7 @@ class AgentService(private val project: Project) : Disposable {
         synchronized(watchItems) {
             watchItems.clear()
             watchValues.clear()
-            synchronized(dynamicWatchTargets) { dynamicWatchTargets.clear() }
+            clearDynamicWatchTargets()
             persistWatches()
         }
         pushWatchTargets()
@@ -2371,70 +2387,14 @@ class AgentService(private val project: Project) : Disposable {
         return true
     }
 
-    /** 从已加载的 ELF 全局变量树中递归检索成员/数组元素（避免无谓 IPC 且全面支持嵌套结构体与数组）。 */
-    fun findNodeInElf(expr: String): SymbolNode? =
-        if (watchBindingsSuspended) null else findNodeInElf(expr, elfVariables)
-
-    private fun findNodeInElf(expr: String, variables: List<SymbolNode>): SymbolNode? {
-        val tokens = WatchExpressionParser.splitMemberPath(expr)
-        if (tokens.isEmpty()) return null
-        val rootName = tokens[0]
-        var current = variables.firstOrNull { it.name == rootName } ?: return null
-        for (i in 1 until tokens.size) {
-            val token = tokens[i]
-            val next = current.members.firstOrNull {
-                it.name == token ||
-                    (token.startsWith("[") && token.endsWith("]") && it.name == token.removeSurrounding("[", "]")) ||
-                    (!token.startsWith("[") && it.name == "[$token]")
-            }
-            if (next == null) return null
-            current = next
-        }
-        return current
-    }
-
-    /** 动态解析指针变量当前在目标机中指向的基地址（优先从当前监视值缓存读取，否则若引擎在线则现场读内存）。 */
-    fun resolvePointerAddress(rootNode: SymbolNode): Long? {
-        val ptrItem = watchItems.firstOrNull { it.expr == rootNode.name }
-        if (ptrItem != null) {
-            val bytes = watchValue(ptrItem.id)
-            if (bytes != null && bytes.size >= 4) {
-                val addr = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
-                if (addr >= 0x1000L) return addr
-            }
-        }
-        val client = clientRef.get()
-        if (client != null && rootNode.address >= 0x1000L && engineState in listOf("running", "halted")) {
-            val resp = runCatching {
-                client.requestSync(
-                    "read_mem",
-                    JsonObject().apply {
-                        addProperty("addr", rootNode.address)
-                        addProperty("size", 4)
-                    },
-                    3000,
-                )
-            }.getOrNull()
-            if (resp?.get("ok")?.asBoolean == true) {
-                val res = resp.get("result")
-                if (res != null && res.isJsonArray) {
-                    val arr = res.asJsonArray
-                    if (arr.size() >= 4) {
-                        val bytes = ByteArray(4) { arr[it].asByte }
-                        val addr = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
-                        if (addr >= 0x1000L) return addr
-                    }
-                }
-            }
-        }
-        return null
-    }
-
     private class WatchSymbolMissing(message: String) : IllegalArgumentException(message)
+    private class WatchSymbolUncertain(message: String) : IllegalArgumentException(message)
 
     private fun resolveWatchBlocking(
         expr: String,
-        variables: List<SymbolNode> = elfVariables,
+        declarationFile: String? = null,
+        variables: ElfSymbolsByName = elfSymbolsByName,
+        incompleteRoots: Set<String> = incompleteScopeRoots,
         sourceIndex: SymtabSourceTypeResolver.SourceTypeIndex? = cachedSourceTypeIndex,
     ): WatchItem {
         val parsed = WatchExpressionParser.parse(expr.replace("->", "."))
@@ -2442,10 +2402,16 @@ class AgentService(private val project: Project) : Disposable {
         val client = clientRef.get()
         return when (parsed.kind) {
             WatchExpressionParser.Kind.MEMBER_CHAIN -> {
-                val foundInElf = findNodeInElf(expr, variables)
-                val node = if (foundInElf != null) {
-                    foundInElf
-                } else {
+                val layout = ScopeTargetResolver.layout(expr, variables, incompleteRoots, declarationFile)
+                if (layout is ScopeTargetResolver.Layout.Ambiguous) throw WatchSymbolUncertain(layout.message)
+                if (declarationFile != null && layout == ScopeTargetResolver.Layout.Unknown) {
+                    throw WatchSymbolUncertain("当前 ELF 无法确认「$expr」的原始声明")
+                }
+                if (declarationFile != null && layout == ScopeTargetResolver.Layout.Missing) {
+                    throw WatchSymbolMissing("当前 ELF 中未找到「$expr」的原始声明")
+                }
+                val found = layout as? ScopeTargetResolver.Layout.Found
+                val node = found?.symbol ?: run {
                     val normalized = WatchExpressionParser.normalizeForElf(expr)
                     val resp = client?.requestSync("elf_resolve", JsonObject().apply { addProperty("expr", normalized) }, 15_000)
                         ?: throw IllegalStateException("agent 未启动")
@@ -2454,20 +2420,9 @@ class AgentService(private val project: Project) : Disposable {
                         ?: throw WatchSymbolMissing("未找到符号 '$expr'（ELF 是否已加载？）")
                     sourceIndex?.let { SymtabSourceTypeResolver.enrichNode(rawNode, it) } ?: rawNode
                 }
-                var effectiveAddress = node.address
-                if (node.address < 0x1000L) {
-                    val tokens = WatchExpressionParser.splitMemberPath(expr)
-                    if (tokens.isNotEmpty()) {
-                        val rootName = tokens[0]
-                        val rootNode = variables.firstOrNull { it.name == rootName }
-                        if (rootNode != null && rootNode.isPointer) {
-                            val ptrAddr = resolvePointerAddress(rootNode)
-                            if (ptrAddr != null && ptrAddr >= 0x1000L) {
-                                effectiveAddress = ptrAddr + node.address
-                            }
-                        }
-                    }
-                }
+                val effectiveAddress = if (found != null) {
+                    found.address { address -> client?.let { readPointerAddress(it, address) } } ?: 0L
+                } else node.address
                 WatchItem(
                     id = WatchValueFormatter.nextWatchId(),
                     expr = expr,
@@ -2476,7 +2431,9 @@ class AgentService(private val project: Project) : Disposable {
                     encoding = node.encoding,
                     typeName = node.typeName.ifEmpty { node.name },
                     node = node,
-                )
+                ).apply {
+                    this.declarationFile = declarationFile?.let { found?.declarationFile ?: it }
+                }
             }
             else -> {
                 var size = parsed.size ?: 4
@@ -2500,7 +2457,7 @@ class AgentService(private val project: Project) : Disposable {
                         }
                     }
                     if (typeName.endsWith(" (sym)") || typeName.startsWith("sym (")) {
-                        val enriched = variables.firstOrNull { it.address == parsed.address }
+                        val enriched = variables.values.asSequence().flatten().firstOrNull { it.address == parsed.address }
                         if (enriched != null && !SymtabSourceTypeResolver.isSymtabFallback(enriched)) {
                             typeName = enriched.typeName.ifEmpty { typeName }
                             if (enriched.size > 0) size = enriched.size
@@ -2533,41 +2490,64 @@ class AgentService(private val project: Project) : Disposable {
     fun addScopeVariable(
         name: String, address: Long, size: Int, encoding: String,
         fixedAddress: Boolean = false, formatOverride: Boolean = false,
+        declarationFile: String? = null,
     ): ScopeVariable? {
         if (address < 0x1000L) return null
         val expression = ScopeTargetResolver.binding(name, address, fixedAddress = fixedAddress)
-        val channel = ScopeVariable(
+        val proposed = ScopeVariable(
             name = name,
             address = address,
             size = size,
             format = ValueFormat.fromEncoding(encoding, size),
             colorIndex = colorSeq.getAndIncrement(),
             expression = expression,
-            resolved = expression == null || (elfLoaded && !watchBindingsSuspended),
+            resolved = expression == null,
             channelId = scopeChannelSequence.incrementAndGet(),
             formatOverride = formatOverride,
+            declarationFile = declarationFile,
         )
-        synchronized(scopeVariables) {
-            if (scopeVariables.any { (expression != null && it.expression == expression) ||
-                    (it.resolved && it.address == address) }) return null
-            synchronized(bufLock) {
-                scopeVariables.add(channel)
-                advanceScopeGeneration()
-                scopeVersion++
+        val channel = synchronized(elfLoadLock) {
+            synchronized(scopeVariables) {
+                val existing = expression?.let { expr -> scopeVariables.firstOrNull { it.expression == expr } }
+                if (existing != null &&
+                    (existing.resolved || declarationFile == null || existing.bindingIssue == null)
+                ) return null
+
+                val candidate = existing?.copy(declarationFile = declarationFile, bindingIssue = null) ?: proposed
+                val rebound = if (expression != null && elfLoaded && !watchBindingsSuspended) {
+                    val layout = scopeLayout(candidate)
+                    val target = (layout as? ScopeTargetResolver.Layout.Found)?.address { null }
+                    checkNotNull(ScopeTargetResolver.rebind(candidate, layout, false, target))
+                } else candidate
+                if (existing == null) {
+                    if (scopeVariables.any { it.resolved && it.address == rebound.address }) return null
+                    synchronized(bufLock) {
+                        scopeVariables.add(rebound)
+                        advanceScopeGeneration()
+                        scopeVersion++
+                    }
+                    persistScope()
+                } else {
+                    publishScopeBindings(mapOf(existing.channelId to rebound))
+                }
+                rebound
             }
-            persistScope()
         }
         pushScopeTargets()
         return channel
     }
 
     fun removeScopeVariable(channelId: Long) {
-        synchronized(scopeVariables) { publishScopeBindings(mapOf(channelId to null)) }
+        synchronized(elfLoadLock) {
+            synchronized(scopeVariables) { publishScopeBindings(mapOf(channelId to null)) }
+        }
         pushScopeTargets()
     }
 
     fun clearScopeVariables() {
-        synchronized(scopeVariables) { publishScopeBindings(scopeVariables.associate { it.channelId to null }) }
+        synchronized(elfLoadLock) {
+            synchronized(scopeVariables) { publishScopeBindings(scopeVariables.associate { it.channelId to null }) }
+        }
         pushScopeTargets()
     }
 
@@ -2580,13 +2560,18 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     fun setScopeVariableFormat(channelId: Long, format: ValueFormat?) {
-        synchronized(scopeVariables) {
-            val channel = scopeVariables.firstOrNull { it.channelId == channelId } ?: return
-            if (channel.expression == null && format == null) return
-            if (channel.expression != null && format != null && format.byteSize != channel.size) return
-            // Automatic format will be recomputed from the current ELF on the next target update.
-            val replacement = channel.copy(format = format ?: channel.format, formatOverride = format != null)
-            publishScopeBindings(mapOf(channelId to replacement))
+        synchronized(elfLoadLock) {
+            synchronized(scopeVariables) {
+                val channel = scopeVariables.firstOrNull { it.channelId == channelId } ?: return
+                if (channel.expression == null && format == null) return
+                if (channel.expression != null && format != null && format.byteSize != channel.size) return
+                val requested = channel.copy(format = format ?: channel.format, formatOverride = format != null)
+                val replacement = if (format == null && elfLoaded && !watchBindingsSuspended) {
+                    ScopeTargetResolver.rebind(requested, scopeLayout(requested), false,
+                        channel.address.takeIf { channel.resolved })
+                } else requested
+                publishScopeBindings(mapOf(channelId to replacement))
+            }
         }
         pushScopeTargets()
     }
@@ -2655,19 +2640,17 @@ class AgentService(private val project: Project) : Disposable {
 
     @Volatile var mcuTimeConfig: McuTimeConfig? = null
 
-    fun scopeSnapshot(): ScopeSnapshot {
-        // SampleSeries is safe for concurrent readers. Keep bindings and series from one snapshot.
-        val (channels, copy) = synchronized(bufLock) {
+    fun scopeSnapshot(freezeSamples: Boolean = false): ScopeSnapshot {
+        val (channels, copy, clock) = synchronized(bufLock) {
             val samples = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
-            for ((id, series) in scopeSeries) samples[id] = series
-            scopeVariables.toList() to samples
+            for ((id, series) in scopeSeries) samples[id] = if (freezeSamples) series.freeze() else series
+            Triple(scopeVariables.toList(), samples, mcuTimeConfig)
         }
-        applyMcuTimeAxis(copy)
+        if (clock != null) applyMcuTimeAxis(copy, clock)
         return ScopeSnapshot(channels, copy)
     }
 
-    private fun applyMcuTimeAxis(copy: LinkedHashMap<Long, List<ScopeSample>>) {
-        val config = mcuTimeConfig ?: return
+    private fun applyMcuTimeAxis(copy: LinkedHashMap<Long, List<ScopeSample>>, config: McuTimeConfig) {
         val ticks = copy[config.channelId] ?: return
         val timePoints = ArrayList<Pair<Long, Long>>()
         var offset = 0L
@@ -2868,156 +2851,154 @@ class AgentService(private val project: Project) : Disposable {
 
     // ================= 目标推送（防抖合并，符号树批量添加只产生一次请求） =================
 
-    fun pushWatchTargets() {
-        if (!watchPushPending.compareAndSet(false, true)) return
+    fun pushWatchTargets() = synchronized(elfLoadLock) {
+        if (disposed || !watchPushPending.compareAndSet(false, true)) return@synchronized
         pushExecutor.schedule({
             watchPushPending.set(false)
             doPushWatchTargets()
         }, 100, java.util.concurrent.TimeUnit.MILLISECONDS)
-    }
-
-    /** 立即推送监视目标（无需防抖等待，适用于动态指针目标展开与极速响应）。 */
-    fun pushWatchTargetsImmediate() {
-        watchPushPending.set(false)
-        doPushWatchTargets()
+        Unit
     }
 
     private fun doPushWatchTargets() {
-        val client = clientRef.get() ?: return
-        val epoch = watchBindingEpoch
-        val arr = JsonArray()
-        // 1. 顶层监视项（防御非法低地址）
-        watchItems.forEach { item ->
-            if (item.address >= 0x1000L) {
-                val o = JsonObject()
-                o.addProperty("id", item.id)
-                o.addProperty("addr", item.address)
-                o.addProperty("size", item.size.coerceIn(1, 4096))
-                o.addProperty("autoRefresh", item.autoRefresh)
-                arr.add(o)
-            }
-        }
-        // 2. 展开的动态指针目标（防御非法低地址）
-        synchronized(dynamicWatchTargets) {
-            dynamicWatchTargets.values.forEach { dyn ->
-                if (dyn.address >= 0x1000L) {
-                    val o = JsonObject()
-                    o.addProperty("id", dyn.id)
-                    o.addProperty("addr", dyn.address)
-                    o.addProperty("size", dyn.size.coerceIn(1, 4096))
-                    o.addProperty("autoRefresh", dyn.autoRefresh)
-                    arr.add(o)
+        synchronized(elfLoadLock) {
+            val client = clientRef.get() ?: return
+            if (disposed) return
+            val targets = JsonArray()
+            if (!watchBindingsSuspended) {
+                fun addTarget(id: String, address: Long, size: Int, autoRefresh: Boolean) {
+                    if (address < 0x1000L) return
+                    targets.add(JsonObject().apply {
+                        addProperty("id", id)
+                        addProperty("addr", address)
+                        addProperty("size", size.coerceIn(1, 4096))
+                        addProperty("autoRefresh", autoRefresh)
+                    })
+                }
+                watchItems.forEach { addTarget(it.id, it.address, it.size, it.autoRefresh) }
+                synchronized(dynamicWatchTargets) {
+                    dynamicWatchTargets.values.forEach { addTarget(it.id, it.address, it.size, it.autoRefresh) }
                 }
             }
-        }
-        ApplicationManager.getApplication().executeOnPooledThread {
-            synchronized(elfLoadLock) {
-                if (epoch != watchBindingEpoch || clientRef.get() !== client) return@executeOnPooledThread
-                val targets = if (watchBindingsSuspended) JsonArray() else arr
-                client.request("set_watch_targets", JsonObject().apply { add("targets", targets) }, 5000)
-                    .whenComplete { _, error -> if (error != null) log.warn("set_watch_targets 失败", error) }
-            }
+            client.request("set_watch_targets", JsonObject().apply { add("targets", targets) }, 5000)
+                .whenComplete { reply, error ->
+                    if (error != null) log.warn("set_watch_targets 失败", error)
+                    else if (reply.get("ok")?.asBoolean != true) {
+                        log.warn("set_watch_targets: " + reply.get("error")?.asString)
+                    }
+                }
         }
         val isDebuggerPaused = org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
         if (isDebuggerPaused && settings.pausePollingOnBreakpoint) {
-            ApplicationManager.getApplication().executeOnPooledThread {
-                sampleWatchOnceOnPause()
-            }
+            ApplicationManager.getApplication().executeOnPooledThread { sampleWatchOnceOnPause() }
         }
     }
 
-    fun pushScopeTargets() {
-        if (!scopePushPending.compareAndSet(false, true)) return
+    fun pushScopeTargets() = synchronized(elfLoadLock) {
+        if (disposed || !scopePushPending.compareAndSet(false, true)) return@synchronized
         pushExecutor.schedule({
             scopePushPending.set(false)
             doPushScopeTargets()
         }, 150, java.util.concurrent.TimeUnit.MILLISECONDS)
+        Unit
     }
 
     private fun doPushScopeTargets() {
-        val client = clientRef.get() ?: return
-        val epoch = watchBindingEpoch
-        resolveScopePointers(client, epoch)
-        val isDebuggerPaused = org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
-        if (!watchBindingsSuspended && isDebuggerPaused && settings.pausePollingOnBreakpoint) return
-
-        val (generation, channels) = synchronized(bufLock) {
-            scopeGeneration to scopeVariables.filter { it.resolved }
-        }
-        val arr = JsonArray()
-        if (!watchBindingsSuspended) {
-            for ((address, size) in scopeReadSizes(channels)) {
+        val (arr, response) = synchronized(elfLoadLock) {
+            val client = clientRef.get() ?: return
+            if (disposed) return
+            // Decide when this request is sent. A delayed pause task must observe a later resume.
+            val suppress = watchBindingsSuspended || (settings.pausePollingOnBreakpoint &&
+                org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project))
+            val (generation, targets) = synchronized(bufLock) {
+                if (scopeTargetState.setSuspended(suppress)) {
+                    lastScopeSeqNext = -1L
+                    if (suppress) scopeGapPending.addAll(scopeVariables.map { it.channelId })
+                }
+                scopeTargetState.stamp.generation to if (suppress) emptyMap() else scopeReadSizes(scopeVariables.filter { it.resolved })
+            }
+            val arr = JsonArray()
+            for ((address, size) in targets) {
                 arr.add(JsonObject().apply {
                     addProperty("addr", address)
                     addProperty("size", size)
                 })
             }
-        }
-        val response = synchronized(elfLoadLock) {
-            if (epoch != watchBindingEpoch || generation != scopeGeneration || clientRef.get() !== client) {
-                pushScopeTargets()
-                return
-            }
-            val targets = if (watchBindingsSuspended) JsonArray() else arr
-            client.request("set_scope_targets", JsonObject().apply {
-                add("targets", targets)
+            arr to client.request("set_scope_targets", JsonObject().apply {
+                add("targets", arr)
                 addProperty("generation", generation)
             }, 5000)
         }
-        runCatching { response.get(6, java.util.concurrent.TimeUnit.SECONDS) }
-            .onFailure { log.warn("set_scope_targets 失败", it) }
+        response.whenComplete { reply, error ->
+            if (error != null) log.warn("set_scope_targets 失败", error)
+            else if (reply.get("ok")?.asBoolean != true) {
+                log.warn("set_scope_targets: " + reply.get("error")?.asString)
+            }
+        }
         checkScopeBandwidth(arr)
     }
 
-    /** Read fresh pointer values once the target engine is ready. A null pointer only pauses its channel. */
-    private fun resolveScopePointers(client: AgentClient, epoch: Long) {
-        if (!elfLoaded || watchBindingsSuspended) return
-        val byName = ScopeTargetResolver.indexSymbols(elfVariables)
-        var needsRetry = false
-        for (old in scopeVariables.toList()) {
-            if (epoch != watchBindingEpoch || watchBindingsSuspended) return
-            val expression = old.expression ?: continue
-            val layout = ScopeTargetResolver.layout(expression, byName, incompleteScopeRoots)
-            val live = layout is ScopeTargetResolver.Layout.Found && layout.pointerOffsets.isNotEmpty()
-            if (live && engineState !in listOf("running", "halted")) continue
-            val readPointer: (Long) -> Long? = { pointerAddress ->
-                runCatching {
-                    val result = client.requestSync("read_mem", JsonObject().apply {
-                        addProperty("addr", pointerAddress)
-                        addProperty("size", 4)
-                    }, 2500).getAsJsonArray("result")
-                    if (result.size() != 4) null else {
-                        val bytes = ByteArray(4) { result[it].asByte }
-                        java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
-                    }
-                }.getOrNull()
-            }
-            // Compute the target address outside the lock. Reapply its latest UI settings on commit.
-            val address = (layout as? ScopeTargetResolver.Layout.Found)?.address(readPointer)
-            synchronized(elfLoadLock) {
-                if (epoch != watchBindingEpoch || watchBindingsSuspended || clientRef.get() !== client) return
-                synchronized(scopeVariables) channel@{
-                    val current = scopeVariables.firstOrNull { it.channelId == old.channelId } ?: return@channel
-                    val next = ScopeTargetResolver.rebind(current, layout, removeMissing = false, address = address)
-                        ?: return@channel
-                    needsRetry = needsRetry || (live && address == null && next.size in listOf(1, 2, 4, 8))
-                    if (next !== current) publishScopeBindings(mapOf(current.channelId to next))
+    private fun canRefreshScopePointers(): Boolean =
+        !disposed && elfLoaded && !watchBindingsSuspended && !scopeTargetState.stamp.suspended &&
+            desiredRunning.get() && engineState == "running" && !isHaltedByDebug
+
+    private fun readPointerAddress(client: AgentClient, address: Long): Long? = runCatching {
+        val response = client.requestSync("read_mem", JsonObject().apply {
+            addProperty("addr", address)
+            addProperty("size", 4)
+        }, 2500)
+        if (response.get("ok")?.asBoolean != true) return null
+        val bytes = response.getAsJsonArray("result")
+        if (bytes.size() != 4) return null
+        (0 until 4).fold(0L) { value, index ->
+            value or ((bytes[index].asLong and 0xffL) shl (index * 8))
+        }
+    }.getOrNull()
+
+    private fun scopeLayout(channel: ScopeVariable): ScopeTargetResolver.Layout =
+        ScopeTargetResolver.layout(checkNotNull(channel.expression), elfSymbolsByName, incompleteScopeRoots,
+            channel.declarationFile)
+
+    /** Pointer reads run separately from configuration pushes and share reads of the same pointer. */
+    private fun refreshScopePointers() {
+        if (!canRefreshScopePointers()) return
+        val client = clientRef.get() ?: return
+        val (epoch, channels) = synchronized(elfLoadLock) {
+            if (!canRefreshScopePointers()) return
+            watchBindingEpoch to scopeVariables.mapNotNull { channel ->
+                if (channel.expression == null) return@mapNotNull null
+                val layout = scopeLayout(channel) as? ScopeTargetResolver.Layout.Found ?: return@mapNotNull null
+                if (layout.pointerOffsets.isEmpty() || !layout.isSampleable) {
+                    return@mapNotNull null
                 }
+                channel to layout
             }
         }
-        if (needsRetry && scopePointerRetryPending.compareAndSet(false, true)) {
-            pushExecutor.schedule({
-                scopePointerRetryPending.set(false)
-                // A new firmware may have found an unresolved pointer while this retry was pending.
-                if (!disposed && !watchBindingsSuspended && engineState == "running" &&
-                    scopeVariables.any { !it.resolved }
-                ) pushScopeTargets()
-            }, 750, java.util.concurrent.TimeUnit.MILLISECONDS)
+        if (channels.isEmpty()) return
+        val addresses = ScopeTargetResolver.resolvePointerPass(channels.map { it.second }) { address ->
+            if (epoch == watchBindingEpoch && canRefreshScopePointers()) readPointerAddress(client, address)
+            else null
         }
+        val updated = synchronized(elfLoadLock) {
+            if (epoch != watchBindingEpoch || clientRef.get() !== client || !canRefreshScopePointers()) return
+            synchronized(scopeVariables) {
+                val current = scopeVariables.associateBy { it.channelId }
+                val updates = buildMap {
+                    for ((index, binding) in channels.withIndex()) {
+                        val (old, layout) = binding
+                        val channel = current[old.channelId] ?: continue
+                        if (old.expression != channel.expression || old.declarationFile != channel.declarationFile) continue
+                        put(channel.channelId, ScopeTargetResolver.rebind(channel, layout, false, addresses[index]))
+                    }
+                }
+                publishScopeBindings(updates, persist = false)
+            }
+        }
+        if (updated) pushScopeTargets()
     }
 
     /** The caller holds scopeVariables. Update the bindings and their sample history together. */
-    private fun publishScopeBindings(updates: Map<Long, ScopeVariable?>) {
+    private fun publishScopeBindings(updates: Map<Long, ScopeVariable?>, persist: Boolean = true): Boolean {
         var changed = false
         var targetsChanged = false
         synchronized(bufLock) {
@@ -3044,7 +3025,8 @@ class AgentService(private val project: Project) : Disposable {
             if (targetsChanged) advanceScopeGeneration()
             if (changed) scopeVersion++
         }
-        if (changed) persistScope()
+        if (changed && persist) persistScope()
+        return changed
     }
 
     private fun scopeReadSizes(channels: List<ScopeVariable>): Map<Long, Int> = buildMap {
@@ -3055,7 +3037,7 @@ class AgentService(private val project: Project) : Disposable {
 
     /** The caller holds bufLock. Discard older batches without counting the change as lost IPC. */
     private fun advanceScopeGeneration() {
-        scopeGeneration++
+        scopeTargetState.invalidate()
         lastScopeSeqNext = -1L
     }
 
@@ -3082,15 +3064,14 @@ class AgentService(private val project: Project) : Disposable {
                 })
             }
         }
-        runCatching {
-            val resp = client.requestSync(
-                "check_bandwidth",
-                JsonObject().apply {
-                    add("targets", targets)
-                    addProperty("freq", freq)
-                },
-                5000,
-            )
+        val generation = scopeTargetState.stamp.generation
+        client.request("check_bandwidth", JsonObject().apply {
+            add("targets", targets)
+            addProperty("freq", freq)
+        }, 5000).thenAccept { resp ->
+            if (clientRef.get() !== client || scopeTargetState.stamp.generation != generation ||
+                currentScopeFreqHz != freq
+            ) return@thenAccept
             val o = resp.get("result")?.takeIf { !it.isJsonNull }?.asJsonObject
             val fits = o?.get("fits")?.asBoolean
             if (fits == false && scopeBandwidthWarned.compareAndSet(false, true)) {
@@ -3102,7 +3083,7 @@ class AgentService(private val project: Project) : Disposable {
                     com.intellij.notification.NotificationType.WARNING,
                 )
             }
-        }
+        }.exceptionally { null }
     }
 
     // ================= 持久化同步 =================
@@ -3110,7 +3091,7 @@ class AgentService(private val project: Project) : Disposable {
     private fun persistWatches() {
         settings.update { s ->
             s.watchItems = watchItems.map {
-                org.embedded.monitor.settings.PersistedWatchItem(it.expr, it.autoRefresh, it.evalOnly)
+                org.embedded.monitor.settings.PersistedWatchItem(it.expr, it.autoRefresh, it.evalOnly, it.declarationFile.orEmpty())
             }.toMutableList()
         }
     }
@@ -3122,7 +3103,7 @@ class AgentService(private val project: Project) : Disposable {
                     it.name, it.address, it.size,
                     encodingOf(it.format), it.format.name, it.colorIndex, it.visible,
                     it.customColor?.rgb ?: -1,
-                    it.expression ?: "", it.expression == null, it.formatOverride,
+                    it.expression ?: "", it.expression == null, it.formatOverride, it.declarationFile.orEmpty(),
                 )
             }.toMutableList()
         }
@@ -3144,6 +3125,7 @@ class AgentService(private val project: Project) : Disposable {
         // 监督/推送调度器若不关闭，项目关闭后仍会周期性访问已 dispose 的 project
         supervisor.shutdownNow()
         pushExecutor.shutdownNow()
+        scopePointerExecutor.shutdownNow()
         elfLoadExecutor.shutdownNow()
     }
 }

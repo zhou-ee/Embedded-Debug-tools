@@ -493,7 +493,8 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
         val autoRefreshNote = if (data.autoRefresh) "运行时自动刷新 (${freq}Hz)" else "仅暂停时刷新"
         val effectiveAddr = if (treeNode.physicalAddress >= 0x1000L) treeNode.physicalAddress else treeNode.address
         panel.toolTipText = if (suspended) "${data.fullPath} · 等待固件符号同步"
-            else "${data.fullPath}: ${treeNode.typeName} @ 0x%08X (${treeNode.size} B) · $autoRefreshNote"
+            else data.entry.bindingIssue
+                ?: "${data.fullPath}: ${treeNode.typeName} @ 0x%08X (${treeNode.size} B) · $autoRefreshNote"
                 .format(Locale.ROOT, effectiveAddr)
 
         return panel
@@ -511,6 +512,7 @@ class LiveWatchPanel(
 
     private val service = AgentService.getInstance(project)
     private val settings get() = EmbeddedMonitorSettings.getInstance(project)
+    private val dynamicTargetOwner = Any()
 
     var watchRefreshFreq: Int = runCatching {
         EmbeddedMonitorSettings.snapWatchFreq(EmbeddedMonitorSettings.getInstance(project).watchRefreshFreq)
@@ -641,6 +643,11 @@ class LiveWatchPanel(
 
         service.addWatchDataListener(watchDataListener)
         uiTimer.start()
+        addHierarchyListener { event ->
+            if (event.changeFlags and java.awt.event.HierarchyEvent.SHOWING_CHANGED.toLong() != 0L && !isShowing) {
+                service.releaseDynamicWatchTargets(dynamicTargetOwner)
+            }
+        }
         // 首次打开：自动探测 ELF 并拉起 agent
         ApplicationManager.getApplication().executeOnPooledThread {
             service.autoDetectElf()
@@ -1068,6 +1075,7 @@ class LiveWatchPanel(
         val dynamicTargets = mutableListOf<AgentService.DynamicWatchTarget>()
         for (i in 0 until parent.childCount) {
             val child = parent.getChildAt(i) as? LiveWatchTreeNode ?: continue
+            if (!service.hasCurrentWatchItem(child.data.entry)) continue
             val topBytes = service.watchValue(child.data.entryId)
             LiveWatchTreeUpdater.updateChildBytesRecursively(
                 node = child,
@@ -1081,7 +1089,9 @@ class LiveWatchPanel(
                 onNodeChanged = { treeModel.nodeChanged(it) },
             )
         }
-        service.updateDynamicWatchTargets(dynamicTargets.map { it.copy(id = "$epoch:${it.id}") }, epoch)
+        if (isShowing) {
+            service.updateDynamicWatchTargets(dynamicTargetOwner, dynamicTargets.map { it.copy(id = "$epoch:${it.id}") }, epoch)
+        }
     }
 
     private fun startMonitoring() {
@@ -1406,7 +1416,8 @@ class LiveWatchPanel(
                     val label = treeNode.data.fullPath
                     val formatOverride = service.watchFormatOverride(label)
                     val effectiveEnc = WatchValueFormatter.effectiveEncoding(treeNode.data.node, formatOverride)
-                    val added = service.addScopeVariable(label, physicalAddr, treeNode.size, effectiveEnc, formatOverride = formatOverride != null)
+                    val added = service.addScopeVariable(label, physicalAddr, treeNode.size, effectiveEnc,
+                        formatOverride = formatOverride != null, declarationFile = binding.entry.declarationFile)
                     if (added == null) {
                         service.notify("该地址已在示波通道列表中", com.intellij.notification.NotificationType.INFORMATION)
                     } else {
@@ -1569,5 +1580,6 @@ class LiveWatchPanel(
     override fun dispose() {
         service.removeWatchDataListener(watchDataListener)
         uiTimer.stop()
+        service.releaseDynamicWatchTargets(dynamicTargetOwner)
     }
 }

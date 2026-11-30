@@ -59,6 +59,11 @@ class SymbolPickDialog(
                 if (wrapper.node.members.isNotEmpty()) {
                     append(" (${wrapper.node.members.size})", SimpleTextAttributes.GRAY_ITALIC_ATTRIBUTES)
                 }
+                if (treeNode.parent === root) {
+                    val source = wrapper.node.declFile
+                        ?: "0x%08X".format(java.util.Locale.ROOT, wrapper.node.address)
+                    append(" · $source", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                }
                 if (wrapper.isAdded) {
                     append("  [已添加]", SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, JBColor(0x2E7D32, 0x81C784)))
                 }
@@ -88,20 +93,22 @@ class SymbolPickDialog(
 
         val selected = if (q.isEmpty()) vars else vars.filter { matches(it, q) }
 
-        fun addMembers(parentTreeNode: DefaultMutableTreeNode, node: SymbolNode, prefix: String) {
+        fun addMembers(parentTreeNode: DefaultMutableTreeNode, node: SymbolNode, parent: Selection) {
             for (m in node.members) {
-                val fullExpr = if (prefix.isEmpty()) m.name
-                    else if (m.name.startsWith("[")) "$prefix${m.name}"
-                    else "$prefix.${m.name}"
-                val childTreeNode = DefaultMutableTreeNode(SymbolNodeWrapper(m, fullExpr))
-                addMembers(childTreeNode, m, fullExpr)
+                val separator = if (m.name.startsWith("[")) "" else "."
+                val selection = parent.copy(expr = "${parent.expr}$separator${m.name}")
+                val childTreeNode = DefaultMutableTreeNode(SymbolNodeWrapper(m, selection))
+                addMembers(childTreeNode, m, selection)
                 parentTreeNode.add(childTreeNode)
             }
         }
 
+        val rootsByName = vars.groupBy { it.name }
         for (v in selected) {
-            val node = DefaultMutableTreeNode(SymbolNodeWrapper(v, v.name))
-            addMembers(node, v, v.name)
+            val hasNamesakes = rootsByName.getValue(v.name).distinctBy { it.address }.size > 1
+            val selection = Selection(v.name, v.declFile.takeIf { hasNamesakes })
+            val node = DefaultMutableTreeNode(SymbolNodeWrapper(v, selection))
+            addMembers(node, v, selection)
             root.add(node)
         }
         (tree.model as DefaultTreeModel).reload()
@@ -122,7 +129,7 @@ class SymbolPickDialog(
     }
 
     override fun doOKAction() {
-        val exprs = LinkedHashSet<String>()
+        val exprs = LinkedHashSet<Selection>()
         val sel = tree.selectionPaths
         if (sel != null) {
             for (path in sel) collectExpr(path, exprs)
@@ -132,7 +139,11 @@ class SymbolPickDialog(
                 if (path != null) collectExpr(path, exprs)
             }
         }
-        val (alreadyAdded, newExprs) = exprs.partition { service.isWatchItemAdded(it) }
+        if (exprs.size != exprs.map { it.expr }.distinct().size) {
+            setErrorText("同名变量请一次只选择一个源文件中的声明")
+            return
+        }
+        val (alreadyAdded, newExprs) = exprs.partition { service.isWatchItemAdded(it.expr, it.declarationFile) }
         if (newExprs.isEmpty() && alreadyAdded.isNotEmpty()) {
             service.notify("所选的 ${alreadyAdded.size} 个变量均已在监视列表中", com.intellij.notification.NotificationType.INFORMATION)
             super.doOKAction()
@@ -140,16 +151,18 @@ class SymbolPickDialog(
         }
         // addWatch 异步执行：挂 whenComplete 汇总失败项并通知——此前 future 被丢弃，
         // 全部失败也无任何反馈（甚至照常提示"添加了 N 个"）
-        val futures = newExprs.map { expr -> expr to service.addWatch(expr) }
+        val futures = newExprs.map { it.expr to service.addWatch(it.expr, declarationFile = it.declarationFile) }
         if (futures.isNotEmpty()) {
             java.util.concurrent.CompletableFuture.allOf(*futures.map { it.second }.toTypedArray())
                 .whenComplete { _, _ ->
                     val failed = futures.filter { it.second.isCompletedExceptionally }
                     if (failed.isNotEmpty()) {
-                        val preview = failed.take(5).joinToString("、") { it.first } +
+                        val preview = failed.take(5).joinToString("、") { (expr, result) ->
+                            "$expr (${runCatching { result.join() }.exceptionOrNull()?.cause?.message ?: "解析失败"})"
+                        } +
                             if (failed.size > 5) " 等 ${failed.size} 项" else ""
                         service.notify(
-                            "有 ${failed.size} 个变量添加失败（ELF 未加载 / agent 掉线 / 符号不可读）：$preview",
+                            "有 ${failed.size} 个变量添加失败：$preview",
                             com.intellij.notification.NotificationType.WARNING,
                         )
                     }
@@ -161,14 +174,16 @@ class SymbolPickDialog(
         super.doOKAction()
     }
 
-    private fun collectExpr(path: TreePath, out: MutableCollection<String>) {
+    private fun collectExpr(path: TreePath, out: MutableCollection<Selection>) {
         val node = path.lastPathComponent as? DefaultMutableTreeNode ?: return
         val w = node.userObject as? SymbolNodeWrapper ?: return
-        out.add(w.expr)
+        out.add(w.selection)
     }
 
-    private inner class SymbolNodeWrapper(val node: SymbolNode, val expr: String) {
-        val isAdded: Boolean get() = service.isWatchItemAdded(expr)
+    private data class Selection(val expr: String, val declarationFile: String?)
+
+    private inner class SymbolNodeWrapper(val node: SymbolNode, val selection: Selection) {
+        val isAdded: Boolean get() = service.isWatchItemAdded(selection.expr, selection.declarationFile)
 
         override fun toString(): String = buildString {
             append(node.name)

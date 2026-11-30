@@ -12,6 +12,7 @@ data class PersistedWatchItem(
     var autoRefresh: Boolean = true,
     /** CLion 求值型监视（无法解析为地址的 C 表达式，断点暂停时由 IDE 调试器求值） */
     var evalOnly: Boolean = false,
+    var declarationFile: String = "",
 )
 
 /** 示波通道持久化。 */
@@ -28,6 +29,7 @@ data class PersistedScopeChannel(
     /** 旧配置缺省 false，可按通道名称迁移为符号绑定。 */
     var fixedAddress: Boolean = false,
     var formatOverride: Boolean = false,
+    var declarationFile: String = "",
 )
 
 /**

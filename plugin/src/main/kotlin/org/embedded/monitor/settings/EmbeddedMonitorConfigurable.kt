@@ -142,6 +142,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         val snappedWatchFreq = EmbeddedMonitorSettings.snapWatchFreq(selectedWatchFreq)
         val oldElfOverride = settings.elfOverride
         val oldElfAuto = settings.elfAuto
+        val oldPausePolling = settings.pausePollingOnBreakpoint
         val newElfOverride = elfOverrideField.text.trim()
         val newElfAuto = elfAutoCheck.isSelected
         settings.update { s ->
@@ -165,6 +166,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         val svc = runCatching { org.embedded.monitor.agent.AgentService.getInstance(project) }.getOrNull()
         svc?.setWatchFreq(snappedWatchFreq.toDouble())
         svc?.setScopeFreq(freqSpinner.value as Double)
+        if (oldPausePolling != pauseOnBpCheck.isSelected) svc?.pushScopeTargets()
         if (svc != null && (newElfOverride != oldElfOverride || newElfAuto != oldElfAuto)) {
             if (newElfOverride.isNotBlank()) {
                 val f = java.io.File(newElfOverride)

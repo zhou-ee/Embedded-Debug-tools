@@ -587,6 +587,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 String.format(Locale.ROOT, "0x%08X", variable.address) else "待定位"
             toolTipText = "<html><b>${variable.name}</b> ($visStr)<br/>" +
                 "地址: $addrStr (${variable.size}B, ${variable.format})<br/>" +
+                (variable.bindingIssue?.let { "$it<br/>" } ?: "") +
                 "末值: $valStr<br/>" +
                 "<hr/>" +
                 "• 左键单击：切换显示/隐藏<br/>" +
@@ -971,7 +972,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 return@whenComplete
             }
             ApplicationManager.getApplication().invokeLater {
-                val added = service.addScopeVariable(item.expr, item.address, item.size, item.encoding)
+                val added = service.addScopeVariable(item.expr, item.address, item.size, item.encoding,
+                    declarationFile = item.declarationFile)
                 if (added == null) {
                     service.notify("该地址已在通道列表中。", com.intellij.notification.NotificationType.INFORMATION)
                 } else {
@@ -1022,11 +1024,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     }
 
     private fun exportCsv() {
-        // 快照克隆必须挪出 EDT：scopeSnapshot() 在版本变化时对全通道整份克隆
-        // （50k×通道数），与 refreshWaveform 的 snapshotInFlight 池化处理同理。
-        // 流程：pooled 取快照 → EDT 弹文件框 → pooled 写文件
         ApplicationManager.getApplication().executeOnPooledThread {
-            val (vars, snapshot) = service.scopeSnapshot()
+            val (vars, snapshot) = service.scopeSnapshot(freezeSamples = true)
             if (vars.isEmpty() || snapshot.isEmpty()) {
                 com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
                     Messages.showInfoMessage(project, "暂无数据可导出。", "导出 CSV")
@@ -1051,15 +1050,13 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     ) {
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
-                val span = service.scopeBufferSpanSec()
-                val rate = service.scopeBufferRateHz()
                 val rows = java.io.File(path).bufferedWriter(Charsets.UTF_8).use { writer ->
                     org.embedded.monitor.core.ScopeCsv.write(writer, vars, snapshot)
                 }
                 ApplicationManager.getApplication().invokeLater {
                     Messages.showInfoMessage(
                         project,
-                        String.format(Locale.ROOT, "已导出 %d 行数据（覆盖 %.2fs，约 %.0f Hz）到：\n%s", rows, span, rate, path),
+                        "已导出 $rows 行数据到：\n$path",
                         "导出 CSV",
                     )
                 }

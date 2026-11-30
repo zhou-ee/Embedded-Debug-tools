@@ -10,6 +10,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ScopeTargetResolverTest {
+    private fun symbols(vararg nodes: SymbolNode) = ScopeTargetResolver.indexSymbols(nodes.toList())
+
     @Test
     fun reloadUsesCurrentGlobalAndAbsoluteMemberAddresses() {
         val old = SymbolNode("state", address = 0x20000100, size = 16,
@@ -22,13 +24,45 @@ class ScopeTargetResolverTest {
     }
 
     @Test
-    fun sameNamedStaticVariablesUseFirstElfMatch() {
-        val first = SymbolNode("counter", address = 0x20000100, size = 4)
-        val second = first.copy(address = 0x20000200)
-        val variables = listOf(first, second)
-        val resolved = ScopeTargetResolver.resolve("counter", variables) { error("not a pointer") }
+    fun sameNamedStaticsRequireDeclarationAndKeepIdentityAcrossLinkOrderChanges() {
+        val first = SymbolNode("counter", address = 0x20000100, size = 4, declFile = "app/drive.c")
+        val second = first.copy(address = 0x20000200, declFile = "app/actuator.c")
+        val old = ScopeVariable("counter", first.address, 4, expression = "counter", channelId = 42)
+        val conflict = ScopeTargetResolver.layout("counter", symbols(first, second))
+        assertTrue(conflict is ScopeTargetResolver.Layout.Ambiguous)
+        val pending = ScopeTargetResolver.rebind(old, conflict, true, null)!!
+        assertFalse(pending.resolved)
+        assertNotNull(pending.bindingIssue)
 
-        assertEquals(first.address, resolved?.address)
+        val relocated = first.copy(address = 0x20000300)
+        val current = ScopeTargetResolver.layout("counter", symbols(second, relocated),
+            declarationFile = "app\\drive.c") as ScopeTargetResolver.Layout.Found
+        val selected = pending.copy(declarationFile = "app/drive.c")
+        val rebound = ScopeTargetResolver.rebind(selected, current, true, current.address { null })!!
+        assertTrue(rebound.resolved)
+        assertEquals(relocated.address, rebound.address)
+        assertEquals("app/drive.c", rebound.declarationFile)
+        assertEquals(old.channelId, rebound.channelId)
+
+        assertEquals(ScopeTargetResolver.Layout.Missing,
+            ScopeTargetResolver.layout("counter", symbols(second), declarationFile = rebound.declarationFile))
+        assertEquals(ScopeTargetResolver.Layout.Unknown,
+            ScopeTargetResolver.layout("counter", symbols(second.copy(declFile = null)),
+                declarationFile = rebound.declarationFile))
+    }
+
+    @Test
+    fun uniqueNamesRemainUsableWhenReleaseBuildOnlyHasTheSymbolTable() {
+        val old = ScopeVariable("counter", 0x20000100, 4, expression = "counter")
+        val debug = SymbolNode("counter", address = 0x20000100, size = 4, declFile = "app/drive.c")
+        val release = debug.copy(address = 0x20000200, declFile = null)
+        val first = ScopeTargetResolver.layout("counter", symbols(debug)) as ScopeTargetResolver.Layout.Found
+        val bound = ScopeTargetResolver.rebind(old, first, true, first.address { null })!!
+        val second = ScopeTargetResolver.layout("counter", symbols(release)) as ScopeTargetResolver.Layout.Found
+        val rebound = ScopeTargetResolver.rebind(bound, second, true, second.address { null })!!
+        assertNull(bound.declarationFile)
+        assertTrue(rebound.resolved)
+        assertEquals(release.address, rebound.address)
     }
 
     @Test
@@ -47,6 +81,25 @@ class ScopeTargetResolverTest {
         pointer = 0x20000600L
         assertEquals(0x2000064cL, resolve()?.address)
         assertEquals(listOf(0x20000100L, 0x20000100L), reads)
+    }
+
+    @Test
+    fun runningPointerPassReadsEachSharedPointerOnceAndDoesNotReuseEarlierValues() {
+        val first = SymbolNode("first", address = 4, size = 4)
+        val second = first.copy(name = "second", address = 12)
+        val ptr = SymbolNode("ptr", address = 0x20000080, size = 4, isPointer = true, members = listOf(first, second))
+        val layouts = listOf("ptr.first", "ptr.second").map {
+            ScopeTargetResolver.layout(it, symbols(ptr)) as ScopeTargetResolver.Layout.Found
+        }
+        for (base in listOf(0x20000100L, 0x20000200L, null, 0x20000300L)) {
+            val reads = mutableListOf<Long>()
+            val targets = ScopeTargetResolver.resolvePointerPass(layouts) { address ->
+                reads.add(address)
+                base
+            }
+            assertEquals(listOf(ptr.address), reads)
+            assertEquals(listOf(base?.plus(first.address), base?.plus(second.address)), targets)
+        }
     }
 
     @Test
@@ -89,7 +142,7 @@ class ScopeTargetResolverTest {
             colorIndex = 6, visible = false, customColor = java.awt.Color.CYAN,
             expression = "velocity", channelId = 42)
         val symbol = SymbolNode("velocity", address = 0x20000a00, size = 4, encoding = "float")
-        val layout = ScopeTargetResolver.layout("velocity", mapOf(symbol.name to symbol))
+        val layout = ScopeTargetResolver.layout("velocity", symbols(symbol))
         val updated = ScopeTargetResolver.rebind(old, layout, removeMissing = true, address = symbol.address)!!
 
         assertEquals(42L, updated.channelId)
@@ -104,7 +157,7 @@ class ScopeTargetResolverTest {
         assertEquals(ValueFormat.I32, preserved.format)
         assertTrue(preserved.formatOverride)
         val wide = symbol.copy(size = 8)
-        val wideLayout = ScopeTargetResolver.layout(wide.name, mapOf(wide.name to wide))
+        val wideLayout = ScopeTargetResolver.layout(wide.name, symbols(wide))
         val widened = ScopeTargetResolver.rebind(manual, wideLayout, true, wide.address)!!
         assertEquals(ValueFormat.F64, widened.format)
         assertFalse(widened.formatOverride)
@@ -114,7 +167,7 @@ class ScopeTargetResolverTest {
     fun removesConfirmedMissingChannelsAndPreservesUnavailableLayoutsAndFixedAddresses() {
         val channel = ScopeVariable("state.value", 0x20000100, 4, expression = "state.value", channelId = 3)
         val root = SymbolNode("state", address = 0x20000200, size = 8)
-        val nodes = mapOf(root.name to root)
+        val nodes = symbols(root)
         val missing = ScopeTargetResolver.layout("state.value", nodes)
         assertNull(ScopeTargetResolver.rebind(channel, missing, true, null))
         assertFalse(ScopeTargetResolver.rebind(channel, missing, false, null)!!.resolved)
@@ -133,7 +186,7 @@ class ScopeTargetResolverTest {
         val channel = ScopeVariable("ptr.value", 0x20000100, 4, expression = "ptr.value", channelId = 3)
         val value = SymbolNode("value", address = 4, size = 4)
         val ptr = SymbolNode("ptr", address = 0x20000200, size = 4, isPointer = true, members = listOf(value))
-        val layout = ScopeTargetResolver.layout("ptr.value", mapOf("ptr" to ptr)) as ScopeTargetResolver.Layout.Found
+        val layout = ScopeTargetResolver.layout("ptr.value", symbols(ptr)) as ScopeTargetResolver.Layout.Found
         val pending = ScopeTargetResolver.rebind(channel, layout, true, layout.address { 0 })!!
         assertFalse(pending.resolved)
         val rebound = ScopeTargetResolver.rebind(pending, layout, true, layout.address { 0x20000600 })!!

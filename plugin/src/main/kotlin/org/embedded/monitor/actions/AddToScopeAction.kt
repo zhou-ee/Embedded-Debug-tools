@@ -40,7 +40,7 @@ class AddToScopeAction : AnAction() {
                 return@whenComplete
             }
             val added = AgentService.getInstance(project)
-                .addScopeVariable(item.expr, item.address, item.size, item.encoding)
+                .addScopeVariable(item.expr, item.address, item.size, item.encoding, declarationFile = item.declarationFile)
             if (added == null) {
                 // 地址已是示波通道：回收本次为解析地址而添加的 watch，避免列表残留
                 AgentService.getInstance(project).removeWatch(item.id)

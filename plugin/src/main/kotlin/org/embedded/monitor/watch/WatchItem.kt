@@ -21,6 +21,8 @@ data class WatchItem(
     @Transient var halted: Boolean = false,
 ) {
     var node: SymbolNode? = null
+    var declarationFile: String? = null
+    var bindingIssue: String? = null
 
     /** CLion 求值型监视：无法解析为内存地址的 C 表达式（强转/函数调用等），
      *  由 CLion 原生调试器（XDebuggerEvaluator，即 IDE 自己的 GDB）在断点暂停时求值。
@@ -56,11 +58,11 @@ data class WatchItem(
             return unbound(expr, autoRefresh, evalOnly = true)
         }
         return resolve(expr)?.apply { autoRefresh = this@WatchItem.autoRefresh }
-            ?: if (removeMissing) null else unbound(expr, autoRefresh, evalOnly)
+            ?: if (removeMissing) null else unbound(expr, autoRefresh, evalOnly, declarationFile)
     }
 
     companion object {
-        internal fun unbound(expr: String, autoRefresh: Boolean, evalOnly: Boolean): WatchItem =
+        internal fun unbound(expr: String, autoRefresh: Boolean, evalOnly: Boolean, declarationFile: String? = null): WatchItem =
             WatchItem(
                 id = WatchValueFormatter.nextWatchId(),
                 expr = expr,
@@ -69,7 +71,10 @@ data class WatchItem(
                 encoding = if (evalOnly) "eval" else "unsigned",
                 typeName = if (evalOnly) "CLion eval" else "未定位",
                 autoRefresh = autoRefresh,
-            ).apply { this.evalOnly = evalOnly }
+            ).apply {
+                this.evalOnly = evalOnly
+                this.declarationFile = declarationFile
+            }
     }
 
     override fun equals(other: Any?): Boolean = other is WatchItem && other.id == id
