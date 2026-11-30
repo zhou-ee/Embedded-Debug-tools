@@ -55,18 +55,15 @@ impl StreamConfig {
                 && payload[6] == 4
                 && payload[7] == 0 =>
             {
-                Some(
-                    payload[8..]
-                        .chunks_exact(4)
-                        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
-                        .collect(),
-                )
+                let (entries, _) = payload[8..].as_chunks::<4>();
+                Some(entries.iter().copied().map(u32::from_le_bytes).collect())
             }
             2 if payload.len() == 12 + 8 * channel_count && payload[6] == 8 && payload[7] == 0 => {
                 generation = Some(u32::from_le_bytes(payload[8..12].try_into().unwrap()));
                 sizes.clear();
                 let mut addresses = Vec::with_capacity(channel_count);
-                for entry in payload[12..].chunks_exact(8) {
+                let (entries, _) = payload[12..].as_chunks::<8>();
+                for entry in entries {
                     let addr = u32::from_le_bytes(entry[..4].try_into().unwrap());
                     let size = u32::from_le_bytes(entry[4..].try_into().unwrap());
                     if addr == 0
