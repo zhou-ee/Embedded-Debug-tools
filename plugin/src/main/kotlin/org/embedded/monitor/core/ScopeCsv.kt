@@ -10,11 +10,14 @@ object ScopeCsv {
         val sample get() = series[index]
     }
 
-    fun write(writer: Writer, variables: List<ScopeVariable>, snapshot: Map<Long, List<ScopeSample>>): Int {
+    fun write(writer: Writer, variables: List<ScopeVariable>, snapshot: Map<Long, List<ScopeSample>>): Int =
+        write(writer, variables, snapshot, null)
+
+    internal fun write(writer: Writer, variables: List<ScopeVariable>, snapshot: Map<Long, List<ScopeSample>>, xAxis: ScopeXAxis?): Int {
         fun quoted(value: String): String =
             if (value.any { it == ',' || it == '"' || it == '\n' || it == '\r' })
                 "\"${value.replace("\"", "\"\"")}\"" else value
-        writer.write((listOf("time") + variables.map { quoted(it.name) }).joinToString(",") + "\n")
+        writer.write((listOf(quoted(xAxis?.channel?.name ?: "time")) + variables.map { quoted(it.name) }).joinToString(",") + "\n")
         val cursors = PriorityQueue<Cursor>(compareBy { it.sample.timestampNanos })
         variables.forEachIndexed { i, variable ->
             snapshot[variable.channelId]?.takeIf { it.isNotEmpty() }?.let { cursors.add(Cursor(i, it)) }
@@ -30,7 +33,8 @@ object ScopeCsv {
                 cursor.index++
                 if (cursor.index < cursor.series.size) cursors.add(cursor)
             }
-            writer.write(BigDecimal.valueOf(timestamp, 9).toPlainString())
+            val x = if (xAxis == null) BigDecimal.valueOf(timestamp, 9).toPlainString() else xAxis.valueAt(timestamp) ?: continue
+            writer.write(x)
             writer.write("," + cells.joinToString(",") + "\n")
             rows++
         }

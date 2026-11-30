@@ -20,9 +20,9 @@ enum class ValueFormat {
     fun decode(bytes: ByteArray): Float = SampleDecoder.decode(this, bytes)
 
     val isInteger: Boolean get() = this != F32 && this != F64
+    internal val isUnsigned: Boolean get() = this == U8 || this == U16 || this == U32 || this == U64
 
-    /** Raw unsigned bits, independent of whether the waveform displays a signed integer. */
-    internal fun counterBits(bytes: ByteArray): Long {
+    internal fun rawBits(bytes: ByteArray): Long {
         var bits = 0L
         for (index in 0 until minOf(bytes.size, byteSize)) {
             bits = bits or ((bytes[index].toLong() and 0xff) shl (index * 8))
@@ -100,7 +100,7 @@ enum class ValueFormat {
 
 internal object SampleDecoder {
     fun decode(format: ValueFormat, bytes: ByteArray): Float {
-        if (format.isInteger) return format.integerAsFloat(format.counterBits(bytes))
+        if (format.isInteger) return format.integerAsFloat(format.rawBits(bytes))
         val safeBytes = if (bytes.size < format.byteSize) {
             val padded = ByteArray(format.byteSize)
             System.arraycopy(bytes, 0, padded, 0, bytes.size)

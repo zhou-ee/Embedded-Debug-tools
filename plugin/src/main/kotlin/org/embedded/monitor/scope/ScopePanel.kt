@@ -19,7 +19,6 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import org.embedded.monitor.agent.AgentService
 import org.embedded.monitor.core.ScopePalette
-import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ScopeWaveformPanel
 import org.embedded.monitor.core.ValueFormat
@@ -212,17 +211,11 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         font = JBFont.label().deriveFont(10.5f)
         toolTipText = "曲线显示策略：连线（缺样维持）/ 散点 / 阶梯 / 平滑"
     }
-    /** 时间轴来源：主机时间 或 某下位机 tick 通道（值×单位 = 时间戳） */
-    private val timeAxisCombo = JComboBox(arrayOf("时间轴: 主机")).apply {
+    private val timeAxisCombo = JComboBox(arrayOf("主机时间")).apply {
         preferredSize = Dimension(JBUI.scale(110), JBUI.scale(22))
         font = JBFont.label().deriveFont(10.5f)
-        toolTipText = "选择下位机 tick 变量作为时间轴（绘图与 CSV 导出共用）。" +
-                "整数计数从首个样本起算，并自动处理计数器回绕。"
-    }
-    private val timeUnitCombo = JComboBox(arrayOf("ms", "µs", "s")).apply {
-        preferredSize = Dimension(JBUI.scale(64), JBUI.scale(22))
-        font = JBFont.label().deriveFont(10.5f)
-        toolTipText = "tick 变量的时间单位"
+        toolTipText = "选择横轴来源：主机时间或变量原值。无符号整数按位宽展开回绕。"
+        accessibleContext.accessibleName = "横轴来源"
     }
     /** 时间轴变量下拉的项签名（地址集合变化才重建，避免 250ms 重建闪烁） */
     private var timeAxisChannels: List<Pair<Long, String>> = emptyList()
@@ -343,10 +336,6 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             if (timeAxisSelecting) return@addActionListener
             applyTimeAxisSelection()
         }
-        timeUnitCombo.addActionListener {
-            if (timeAxisSelecting) return@addActionListener
-            applyTimeAxisSelection()
-        }
 
         scopeFrequency.addRateChangeListener { rate ->
             settings.update { it.scopeFreqHz = rate }
@@ -440,9 +429,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar2.add(uartBaudCombo)
         bar2.add(JBLabel("显示").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar2.add(displayModeCombo)
-        bar2.add(JBLabel("时间轴").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+        bar2.add(JBLabel("横轴").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar2.add(timeAxisCombo)
-        bar2.add(timeUnitCombo)
 
         return root
     }
@@ -563,7 +551,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                             // 点击右侧小 × 移除该变量
                             service.removeScopeVariable(variable.channelId)
                             refreshChannelChips()
-                        } else {
+                        } else if (variable.channelId != service.scopeXAxisChannelId) {
                             // 点击变量标签快速切换显示/隐藏
                             val newVal = !variable.visible
                             service.setScopeVariableVisible(variable.channelId, newVal)
@@ -581,7 +569,12 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
         fun updateTooltip() {
             val valStr = lastValue?.let { formatValue(it) } ?: "-"
-            val visStr = if (variable.visible) "已显示" else "已隐藏"
+            val isXAxis = variable.channelId == service.scopeXAxisChannelId
+            val visStr = when {
+                isXAxis -> "横轴"
+                variable.visible -> "已显示"
+                else -> "已隐藏"
+            }
             val addrStr = if (variable.resolved && !service.watchBindingsSuspended)
                 String.format(Locale.ROOT, "0x%08X", variable.address) else "待定位"
             toolTipText = "<html><b>${variable.name}</b> ($visStr)<br/>" +
@@ -589,7 +582,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 (variable.bindingIssue?.let { "$it<br/>" } ?: "") +
                 "末值: $valStr<br/>" +
                 "<hr/>" +
-                "• 左键单击：切换显示/隐藏<br/>" +
+                (if (isXAxis) "" else "• 左键单击：切换显示/隐藏<br/>") +
                 "• 右击：更改颜色 / 调节 Y 轴 / 数据格式<br/>" +
                 "• 点击右侧 ×：移除该通道</html>"
         }
@@ -604,6 +597,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
 
         private fun buildText(): String {
+            if (variable.channelId == service.scopeXAxisChannelId) return "X · ${variable.name}"
             val valStr = lastValue?.let { ": " + formatValue(it) } ?: ""
             return "${variable.name}$valStr"
         }
@@ -771,6 +765,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         val toggleText = if (variable.visible) "隐藏该通道波形" else "显示该通道波形"
         val toggleIcon = if (variable.visible) AllIcons.Actions.Show else AllIcons.Actions.CheckMulticaret
         menu.add(JMenuItem(toggleText, toggleIcon).apply {
+            isEnabled = variable.channelId != service.scopeXAxisChannelId
             addActionListener {
                 val newVal = !variable.visible
                 service.setScopeVariableVisible(variable.channelId, newVal)
@@ -994,17 +989,18 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     private fun promptSetTimePerDiv() {
         val current = waveform.timePerDivision()
+        val unit = if (service.scopeXAxisChannelId == null) "时间（秒）" else "数值"
         val input = Messages.showInputDialog(
             project,
-            String.format(Locale.ROOT, "X 轴每格时间（秒），当前 %.3fs：", current),
+            String.format(Locale.ROOT, "X 轴每格%s，当前 %.6g", unit, current),
             "设置 X 单位长度", null,
         )?.trim() ?: return
-        val seconds = input.toDoubleOrNull()
-        if (seconds == null || seconds <= 0) {
-            Messages.showErrorDialog(project, "请输入正数（秒）。", "设置 X 单位长度")
+        val value = input.toDoubleOrNull()
+        if (value == null || !value.isFinite() || value <= 0) {
+            Messages.showErrorDialog(project, "请输入有限的正数。", "设置 X 单位长度")
             return
         }
-        waveform.setTimePerDivision(seconds)
+        waveform.setTimePerDivision(value)
     }
 
     private fun promptSetValuePerDiv() {
@@ -1024,7 +1020,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     private fun exportCsv() {
         ApplicationManager.getApplication().executeOnPooledThread {
-            val (vars, snapshot) = service.scopeSnapshot(freezeSamples = true)
+            val frame = service.scopeSnapshot(freezeSamples = true)
+            val (vars, snapshot) = frame
             if (vars.isEmpty() || snapshot.isEmpty()) {
                 com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
                     Messages.showInfoMessage(project, "暂无数据可导出。", "导出 CSV")
@@ -1037,20 +1034,19 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 chooser.selectedFile = java.io.File("scope_data.csv")
                 if (chooser.showSaveDialog(this) != javax.swing.JFileChooser.APPROVE_OPTION) return@invokeLaterIfNeeded
                 val path = chooser.selectedFile.path.let { if (it.endsWith(".csv", true)) it else "$it.csv" }
-                writeCsvPooled(vars, snapshot, path)
+                writeCsvPooled(frame, path)
             }
         }
     }
 
     private fun writeCsvPooled(
-        vars: List<ScopeVariable>,
-        snapshot: Map<Long, List<ScopeSample>>,
+        frame: AgentService.ScopeSnapshot,
         path: String,
     ) {
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
                 val rows = java.io.File(path).bufferedWriter(Charsets.UTF_8).use { writer ->
-                    org.embedded.monitor.core.ScopeCsv.write(writer, vars, snapshot)
+                    org.embedded.monitor.core.ScopeCsv.write(writer, frame.channels, frame.samples, frame.xAxis)
                 }
                 ApplicationManager.getApplication().invokeLater {
                     Messages.showInfoMessage(
@@ -1072,21 +1068,14 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private val snapshotInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private fun applyTimeAxisSelection() {
-        val idx = timeAxisCombo.selectedIndex
-        val unitNanos = when (timeUnitCombo.selectedIndex) {
-            0 -> 1_000_000L     // ms
-            1 -> 1_000L         // µs
-            else -> 1_000_000_000L // s
-        }
-        service.mcuTimeConfig = timeAxisChannels.getOrNull(idx - 1)?.let { (id, _) ->
-            org.embedded.monitor.agent.AgentService.McuTimeConfig(id, unitNanos)
-        }
+        service.scopeXAxisChannelId = timeAxisChannels.getOrNull(timeAxisCombo.selectedIndex - 1)?.first
         waveform.clear()
+        refreshChannelChips()
     }
 
     /** Keep the selected time base attached to the channel when its address moves. */
     private fun refreshTimeAxisItems() {
-        val selected = timeAxisChannels.getOrNull(timeAxisCombo.selectedIndex - 1)?.first
+        val selected = service.scopeXAxisChannelId
         val next = service.scopeVariables.map { channel ->
             val address = if (channel.resolved) "0x%08x".format(channel.address) else "待定位"
             channel.channelId to "${channel.name}@$address"
@@ -1097,13 +1086,12 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         timeAxisSelecting = true
         try {
             timeAxisCombo.removeAllItems()
-            timeAxisCombo.addItem("时间轴: 主机")
+            timeAxisCombo.addItem("主机时间")
             next.forEach { timeAxisCombo.addItem(it.second) }
             timeAxisCombo.selectedIndex = selectedIndex
         } finally {
             timeAxisSelecting = false
         }
-        if (selected != null && selectedIndex == 0) applyTimeAxisSelection()
     }
 
     private fun refreshWaveform() {
@@ -1114,9 +1102,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         if (snapshotInFlight.compareAndSet(false, true)) {
             com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
                 try {
-                    val (vars, snap) = service.scopeSnapshot()
+                    val (vars, snap, axis) = service.scopeSnapshot()
                     com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
-                        waveform.setFrame(snap, vars)
+                        if (axis?.channel?.channelId == service.scopeXAxisChannelId) waveform.setFrame(snap, vars, axis)
                     }
                 } finally {
                     snapshotInFlight.set(false)

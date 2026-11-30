@@ -44,7 +44,8 @@ data class ScopeSample(
     val timestampNanos: Long,
     val value: Float,
     val gapBefore: Boolean = false,
-    /** Integer clock position measured from the first counter sample in this series. */
-    val elapsedTicks: Long = -1,
-    val counterGapNanos: Long = 0,
+    val rawBits: Long? = null,
+    val unsignedWraps: Long = 0,
+    /** Set on a chart snapshot that uses a variable as its horizontal axis. */
+    val plotX: Double = Double.NaN,
 )

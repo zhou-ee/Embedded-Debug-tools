@@ -12,7 +12,7 @@ import org.embedded.monitor.cmake.DebugFirmwareElf
 import org.embedded.monitor.cmake.ElfAutoResolver
 import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.SampleSeries
-import org.embedded.monitor.core.ScopeMcuTime
+import org.embedded.monitor.core.ScopeXAxis
 import org.embedded.monitor.core.ScopeSamples
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ValueFormat
@@ -2683,25 +2683,25 @@ class AgentService(private val project: Project) : Disposable {
         lastScopeSeqNext = -1L
     }
 
-    /** Use a scope channel as the MCU time base. unitNanos is the duration of one tick. */
-    data class McuTimeConfig(val channelId: Long, val unitNanos: Long)
-    data class ScopeSnapshot(val channels: List<ScopeVariable>, val samples: Map<Long, List<ScopeSample>>)
+    internal data class ScopeSnapshot(
+        val channels: List<ScopeVariable>,
+        val samples: Map<Long, List<ScopeSample>>,
+        val xAxis: ScopeXAxis?,
+    )
 
-    @Volatile var mcuTimeConfig: McuTimeConfig? = null
+    @Volatile internal var scopeXAxisChannelId: Long? = null
 
-    fun scopeSnapshot(freezeSamples: Boolean = false): ScopeSnapshot {
-        val (channels, copy, clock) = synchronized(bufLock) {
-            val clock = mcuTimeConfig
+    internal fun scopeSnapshot(freezeSamples: Boolean = false): ScopeSnapshot {
+        val (channels, copy, xChannel) = synchronized(bufLock) {
+            val channels = scopeVariables.toList()
+            val xChannel = channels.firstOrNull { it.channelId == scopeXAxisChannelId }
             val samples = LinkedHashMap<Long, List<ScopeSample>>(scopeSeries.size)
-            for ((id, series) in scopeSeries) samples[id] = if (freezeSamples || clock != null) series.freeze() else series
-            Triple(scopeVariables.toList(), samples, clock)
+            for ((id, series) in scopeSeries) samples[id] = if (freezeSamples || xChannel != null) series.freeze() else series
+            Triple(channels, samples, xChannel)
         }
-        if (clock != null) {
-            channels.firstOrNull { it.channelId == clock.channelId }?.let {
-                ScopeMcuTime.apply(copy, it, clock.unitNanos)
-            }
-        }
-        return ScopeSnapshot(channels, copy)
+        if (xChannel == null) return ScopeSnapshot(channels, copy, null)
+        val xAxis = ScopeXAxis.project(copy, xChannel)
+        return ScopeSnapshot(channels.filter { it.channelId != xChannel.channelId }, copy, xAxis)
     }
 
     /** 单通道快照：只克隆该通道序列。轻量查询（如"自适应通道范围"）专用，
@@ -3035,7 +3035,7 @@ class AgentService(private val project: Project) : Disposable {
                 }
                 if (next == null) {
                     scopeGapPending.remove(id)
-                    if (mcuTimeConfig?.channelId == id) mcuTimeConfig = null
+                    if (scopeXAxisChannelId == id) scopeXAxisChannelId = null
                     scopeVariables.remove(previous)
                 } else {
                     if (previous.address != next.address || previous.resolved != next.resolved) scopeGapPending.add(id)

@@ -16,6 +16,8 @@ import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.event.MouseWheelEvent
 import java.awt.geom.Path2D
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.util.Locale
 import javax.swing.BorderFactory
 import javax.swing.JMenuItem
@@ -55,6 +57,8 @@ data class HoverState(
 class ScopeWaveformPanel : JPanel() {
     private var variables: List<ScopeVariable> = emptyList()
     private var data: Map<Long, List<ScopeSample>> = emptyMap()
+    private var variableXAxis: ScopeXAxis? = null
+    private var variableSpan: Double? = null
 
     /** 曲线显示策略：连线（缺样维持）/ 散点 / 阶梯（step-after）/ 平滑（二次中点）。 */
     enum class DisplayMode(val label: String) {
@@ -179,14 +183,16 @@ class ScopeWaveformPanel : JPanel() {
 
                 // X 轴拖拽：平移绝对时间窗口，并立即退出跟随模式（防止波形随实时数据持续跑动）
                 if (abs(dx) > 0 && plotW > 0) {
-                    val dt = (dx.toDouble() / plotW) * timeSpanSec
+                    val span = horizontalSpan()
+                    val dt = (dx.toDouble() / plotW) * span
                     if (followLatest) {
+                        viewEndSec = timeRange().second
+                        if (variableXAxis != null) variableSpan = span
                         followLatest = false
-                        viewEndSec = latestTimeSec()
                         onFollowChange?.invoke(false)
                     }
                     viewEndSec -= dt
-                    val minEnd = earliestTimeSec() + timeSpanSec * 0.05
+                    val minEnd = earliestTimeSec() + span * 0.05
                     val maxEnd = latestTimeSec()
                     viewEndSec = viewEndSec.coerceIn(minEnd, max(minEnd, maxEnd))
                 }
@@ -259,11 +265,10 @@ class ScopeWaveformPanel : JPanel() {
                     val (t0, t1) = timeRange()
                     val frac = if (plotW > 0) ((e.x - marginLeft).toDouble() / plotW).coerceIn(0.0, 1.0) else 0.5
                     val pivotT = t0 + frac * (t1 - t0)
-                    val newSpan = (timeSpanSec * factor).coerceIn(0.005, 3600.0)
-                    timeSpanSec = newSpan
+                    val newSpan = setHorizontalSpan(horizontalSpan() * factor)
                     if (!followLatest) {
                         viewEndSec = pivotT + (1.0 - frac) * newSpan
-                        val minEnd = earliestTimeSec() + timeSpanSec * 0.05
+                        val minEnd = earliestTimeSec() + newSpan * 0.05
                         val maxEnd = latestTimeSec()
                         viewEndSec = viewEndSec.coerceIn(minEnd, max(minEnd, maxEnd))
                     }
@@ -302,10 +307,27 @@ class ScopeWaveformPanel : JPanel() {
         }
     }
 
-    fun setFrame(data: Map<Long, List<ScopeSample>>, variables: List<ScopeVariable>) {
+    fun setFrame(data: Map<Long, List<ScopeSample>>, variables: List<ScopeVariable>) = setFrame(data, variables, null)
+
+    internal fun setFrame(data: Map<Long, List<ScopeSample>>, variables: List<ScopeVariable>, xAxis: ScopeXAxis?) {
+        val previous = variableXAxis
+        val axisChanged = previous?.channel?.channelId != xAxis?.channel?.channelId ||
+            previous?.channel?.format != xAxis?.channel?.format
+        if (axisChanged) {
+            variableSpan = null
+            pinnedCursorTimeSec = null
+        } else if (previous != null && xAxis != null && previous.origin != xAxis.origin) {
+            val shift = (previous.origin - xAxis.origin).toDouble()
+            if (shift.isFinite()) {
+                viewEndSec += shift
+                pinnedCursorTimeSec = pinnedCursorTimeSec?.plus(shift)
+            }
+        }
+        variableXAxis = xAxis
         this.data = data
         this.variables = variables
-        recomputeTimeExtremes()
+        if (xAxis == null) recomputeTimeExtremes()
+        if (axisChanged) resetView()
         if (!isPaused) {
             needsRepaint = true
         }
@@ -314,6 +336,8 @@ class ScopeWaveformPanel : JPanel() {
     fun clear() {
         data = emptyMap()
         variables = emptyList()
+        variableXAxis = null
+        variableSpan = null
         cachedLatestNanos = Long.MIN_VALUE
         cachedEarliestNanos = Long.MAX_VALUE
         viewEndSec = 0.0
@@ -332,6 +356,10 @@ class ScopeWaveformPanel : JPanel() {
     }
 
     fun setFollowLatest(follow: Boolean) {
+        if (!follow && followLatest && variableXAxis != null) {
+            viewEndSec = timeRange().second
+            variableSpan = horizontalSpan()
+        }
         followLatest = follow
         if (follow) {
             viewEndSec = latestTimeSec()
@@ -363,6 +391,7 @@ class ScopeWaveformPanel : JPanel() {
 
     fun resetView() {
         followLatest = true
+        variableSpan = null
         autoRange = true
         autoRangeNeedsImmediateFit = true
         autoRangeShrinkHoldDeadline = 0L
@@ -379,15 +408,27 @@ class ScopeWaveformPanel : JPanel() {
         currentRateHz = rate
     }
 
-    /** 当前 X 轴每格时间（秒）。 */
-    fun timePerDivision(): Double = timeSpanSec / V_DIVS
+    /** Current horizontal units per division (seconds on the host time axis). */
+    fun timePerDivision(): Double = horizontalSpan() / V_DIVS
 
-    /** 设置 X 轴每格时间（秒）。 */
-    fun setTimePerDivision(seconds: Double) {
-        if (seconds > 0) {
-            timeSpanSec = (seconds * V_DIVS).coerceIn(0.005, 3600.0)
-        }
+    fun setTimePerDivision(value: Double) {
+        if (value.isFinite() && value > 0) setHorizontalSpan(value * V_DIVS)
         needsRepaint = true
+    }
+
+    private fun horizontalSpan(): Double {
+        val axis = variableXAxis ?: return timeSpanSec
+        return variableSpan ?: if (axis.max > axis.min) ((axis.max - axis.min) * 1.06).coerceAtMost(Double.MAX_VALUE) else 1.0
+    }
+
+    private fun setHorizontalSpan(span: Double): Double {
+        val axis = variableXAxis
+        if (axis == null) {
+            timeSpanSec = span.coerceIn(0.005, 3600.0)
+            return timeSpanSec
+        }
+        val minimum = Math.ulp(max(abs(axis.min), abs(axis.max))) * 16
+        return span.coerceIn(minimum, Double.MAX_VALUE).also { variableSpan = it }
     }
 
     /** 当前 Y 轴每格数值。 */
@@ -441,7 +482,7 @@ class ScopeWaveformPanel : JPanel() {
         } else null
 
         if (clickT != null) {
-            menu.add(JMenuItem(String.format(Locale.ROOT, "在此放置标记游标 A (t=%.4fs)", clickT)).apply {
+            menu.add(JMenuItem("在此放置标记游标 A (${formatPosition(clickT)})").apply {
                 addActionListener {
                     pinnedCursorTimeSec = clickT
                     needsRepaint = true
@@ -458,7 +499,8 @@ class ScopeWaveformPanel : JPanel() {
         }
         menu.addSeparator()
 
-        menu.add(JMenuItem("设置 X 单位长度（每格时间）...").apply {
+        val horizontalUnit = if (variableXAxis == null) "时间" else "数值"
+        menu.add(JMenuItem("设置 X 单位长度（每格$horizontalUnit）...").apply {
             addActionListener { onRequestSetTimePerDiv?.invoke() }
         })
         menu.add(JMenuItem("设置 Y 单位长度（每格数值）...").apply {
@@ -514,6 +556,7 @@ class ScopeWaveformPanel : JPanel() {
 
     /** 数据集中的最新时间戳（秒）。 */
     fun latestTimeSec(): Double {
+        variableXAxis?.let { return it.max }
         val latest = cachedLatestNanos
         if (latest == Long.MIN_VALUE) return 0.0
         return (latest / 1e9).coerceAtLeast(0.0)
@@ -521,6 +564,7 @@ class ScopeWaveformPanel : JPanel() {
 
     /** 数据集中的最早时间戳（秒）。 */
     fun earliestTimeSec(): Double {
+        variableXAxis?.let { return it.min }
         val earliest = cachedEarliestNanos
         if (earliest == Long.MAX_VALUE) return 0.0
         return earliest / 1e9
@@ -538,8 +582,13 @@ class ScopeWaveformPanel : JPanel() {
      * - followLatest=false 时：右边缘为手动拖拽定位的绝对 viewEndSec，不会随着新采样数据注入而持续前进。
      */
     fun timeRange(): Pair<Double, Double> {
-        val end = if (followLatest) latestTimeSec() else viewEndSec
-        return Pair(end - timeSpanSec, end)
+        val span = horizontalSpan()
+        val end = if (followLatest) {
+            val axis = variableXAxis
+            if (axis != null && variableSpan == null) axis.max + (span - (axis.max - axis.min)).coerceAtLeast(0.0) / 2
+            else latestTimeSec()
+        } else viewEndSec
+        return Pair(end - span, end)
     }
 
     /** 二分查找：第一个 timestampNanos >= threshold 的索引。 */
@@ -553,8 +602,19 @@ class ScopeWaveformPanel : JPanel() {
         return lo
     }
 
-    private fun sampleValueAt(series: List<ScopeSample>, tSec: Double): Float? =
-        ScopeSamples.valueAt(series, (tSec * 1e9).toLong())
+    private fun sampleValueAt(series: List<ScopeSample>, x: Double): Float? {
+        if (variableXAxis == null) return ScopeSamples.valueAt(series, (x * 1e9).toLong())
+        var nearest: Float? = null
+        var distance = horizontalSpan() * (6.0 / max(1, plotW()))
+        for (sample in series) {
+            val dx = abs(sample.plotX - x)
+            if (dx <= distance && sample.value.isFinite()) {
+                nearest = sample.value
+                distance = dx
+            }
+        }
+        return nearest
+    }
 
     /**
      * 计算规范 1-2-5 分度步进的 Y 轴 [min, max] 视窗范围（共 H_DIVS = 8 格）：
@@ -637,6 +697,7 @@ class ScopeWaveformPanel : JPanel() {
      * 彻底解决正弦波等周期波形滚动时 Y 轴不断跳动颤抖的问题。
      */
     private fun computeAutoRange(t0: Double, t1: Double) {
+        val variableAxis = variableXAxis != null
         val t0Nanos = (t0 * 1e9).toLong()
         val t1Nanos = ((t1 + 1e-9) * 1e9).toLong()
         var minVal = Double.POSITIVE_INFINITY
@@ -646,13 +707,15 @@ class ScopeWaveformPanel : JPanel() {
             if (!v.visible) continue
             val series = data[v.channelId] ?: continue
             if (series.isEmpty()) continue
-            val startIdx = lowerBound(series, t0Nanos)
-            val endIdx = lowerBound(series, t1Nanos)
+            val startIdx = if (variableAxis) 0 else lowerBound(series, t0Nanos)
+            val endIdx = if (variableAxis) series.size else lowerBound(series, t1Nanos)
             if (startIdx >= endIdx) continue
 
             // 完整遍历可见窗口内的有效采样点，杜绝抽样步长跳步造成的波峰漏判与数值抖动
             for (i in startIdx until endIdx) {
-                val valF = series[i].value
+                val sample = series[i]
+                if (variableAxis && (sample.plotX < t0 || sample.plotX > t1)) continue
+                val valF = sample.value
                 if (!valF.isNaN()) {
                     val d = valF.toDouble()
                     if (d < minVal) minVal = d
@@ -732,6 +795,25 @@ class ScopeWaveformPanel : JPanel() {
         }
     }
 
+    private fun formatPosition(x: Double, decimals: Int = 4): String {
+        val axis = variableXAxis ?: return String.format(Locale.ROOT, "%.${decimals}fs", x)
+        return if (x.isFinite()) formatVariablePosition(axis.absolute(x)) else ""
+    }
+
+    private fun formatDelta(dx: Double): String {
+        if (variableXAxis == null) return String.format(Locale.ROOT, "%+.4fs", dx)
+        if (!dx.isFinite()) return ""
+        return (if (dx >= 0) "+" else "") + formatVariablePosition(BigDecimal.valueOf(dx))
+    }
+
+    private fun formatVariablePosition(position: BigDecimal): String {
+        val step = horizontalSpan() / V_DIVS
+        val scale = (ceil(-log10(step)).toInt().coerceIn(-1, 323) + 1)
+        val rounded = position.setScale(scale, RoundingMode.HALF_UP).stripTrailingZeros()
+        return if (rounded.scale() > 12 || rounded.precision() - rounded.scale() > 25) rounded.toString()
+            else rounded.toPlainString()
+    }
+
     override fun paintComponent(g: Graphics) {
         super.paintComponent(g)
         val g2 = g.create() as Graphics2D
@@ -755,7 +837,7 @@ class ScopeWaveformPanel : JPanel() {
 
             val ref = referenceSeries()
             val total = ref?.size ?: 0
-            if (total < 2) {
+            if (total < if (variableXAxis == null) 2 else 1) {
                 drawEmptyState(g2, dark, textColor, plotW, plotH)
                 return
             }
@@ -766,7 +848,7 @@ class ScopeWaveformPanel : JPanel() {
                 computeAutoRange(t0, t1)
             }
             val rangeY = if (abs(yMax - yMin) < 1e-9) 1.0 else yMax - yMin
-            val dt = if (abs(t1 - t0) < 1e-9) 1.0 else (t1 - t0)
+            val dt = if (variableXAxis == null) (t1 - t0).coerceAtLeast(1e-9) else horizontalSpan()
 
             fun xOf(t: Double): Double =
                 marginLeft + ((t - t0) / dt) * plotW
@@ -796,9 +878,9 @@ class ScopeWaveformPanel : JPanel() {
             // --- X 网格与自适应时间小数位数 ---
             val stepSec = (t1 - t0) / V_DIVS
             val decimals = max(1, min(6, ceil(-log10(max(stepSec, 1e-9))).toInt() + 1))
-            val timeFormat = "%.${decimals}fs"
 
             g2.font = monoFont(Font.PLAIN, 9f)
+            var labelEnd = Double.NEGATIVE_INFINITY
             for (i in 0..V_DIVS) {
                 val xPos = marginLeft + (i * plotW / V_DIVS.toDouble())
                 if (showGrid) {
@@ -813,7 +895,12 @@ class ScopeWaveformPanel : JPanel() {
                 }
                 val tVal = t0 + i * stepSec
                 g2.color = textColor
-                drawCentered(g2, String.format(Locale.ROOT, timeFormat, tVal), xPos.toInt(), height - marginBottom + 14)
+                val text = formatPosition(tVal, decimals)
+                val halfWidth = g2.fontMetrics.stringWidth(text) / 2.0
+                if (variableXAxis == null || xPos - halfWidth >= labelEnd + 8.0) {
+                    drawCentered(g2, text, xPos.toInt(), height - marginBottom + 14)
+                    labelEnd = xPos + halfWidth
+                }
             }
 
             // --- 零刻度线 ---
@@ -835,8 +922,11 @@ class ScopeWaveformPanel : JPanel() {
             val visibleVars = variables.filter { it.visible && it.resolved }
             for (variable in visibleVars) {
                 val series = data[variable.channelId] ?: continue
-                if (series.size < 2) continue
-                drawCurve(g2, series, t0, t1, plotW, plotH, dark, variable, ::xOf, ::yOf)
+                if (variableXAxis != null) {
+                    drawVariableCurve(g2, series, variable, dark, ::xOf, ::yOf)
+                } else if (series.size >= 2) {
+                    drawCurve(g2, series, t0, t1, plotW, plotH, dark, variable, ::xOf, ::yOf)
+                }
             }
             g2.clip = null
 
@@ -858,6 +948,47 @@ class ScopeWaveformPanel : JPanel() {
         } finally {
             g2.dispose()
         }
+    }
+
+    private fun drawVariableCurve(
+        g: Graphics2D, series: List<ScopeSample>, variable: ScopeVariable, dark: Boolean,
+        xOf: (Double) -> Double, yOf: (Double) -> Double,
+    ) {
+        val color = ScopePalette.colorForVar(variable)
+        g.color = if (dark) color else color.darker()
+        g.stroke = BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+        val path = Path2D.Double()
+        var previousX = Double.NaN
+        var previousY = 0.0
+        var points = 0
+        fun finishSegment() {
+            if (points == 1) g.fillOval(previousX.toInt() - 1, previousY.toInt() - 1, 3, 3)
+            if (points > 1 && displayMode == DisplayMode.SMOOTH) path.lineTo(previousX, previousY)
+            points = 0
+        }
+        for (sample in series) {
+            if (sample.gapBefore || !sample.value.isFinite()) finishSegment()
+            if (!sample.value.isFinite()) continue
+            val x = xOf(sample.plotX).coerceIn(-1e6, width + 1e6)
+            val y = yOf(sample.value.toDouble()).coerceIn(-5000.0, height + 5000.0)
+            if (displayMode == DisplayMode.SCATTER) {
+                if (x in 0.0..width.toDouble()) g.fillOval(x.toInt() - 2, y.toInt() - 2, 4, 4)
+                continue
+            }
+            if (points == 0) path.moveTo(x, y) else when (displayMode) {
+                DisplayMode.STEP -> {
+                    path.lineTo(x, previousY)
+                    path.lineTo(x, y)
+                }
+                DisplayMode.SMOOTH -> path.quadTo(previousX, previousY, (previousX + x) / 2, (previousY + y) / 2)
+                else -> path.lineTo(x, y)
+            }
+            previousX = x
+            previousY = y
+            points++
+        }
+        finishSegment()
+        g.draw(path)
     }
 
     private fun drawCurve(
@@ -1019,7 +1150,7 @@ class ScopeWaveformPanel : JPanel() {
 
         // 标签 A
         g2.font = labelFont(Font.BOLD, 10f)
-        val pillText = String.format(Locale.ROOT, "Cursor A: %.4fs", tA)
+        val pillText = "Cursor A: ${formatPosition(tA)}"
         val fm = g2.fontMetrics
         val pw = fm.stringWidth(pillText) + 8
         val minX = marginLeft
@@ -1083,9 +1214,11 @@ class ScopeWaveformPanel : JPanel() {
         if (tA != null) {
             val dt = tHover - tA
             val freq = if (abs(dt) > 1e-9) 1.0 / abs(dt) else 0.0
-            lines.add(TipLine("Cursor A: " + String.format(Locale.ROOT, "%.4fs", tA), Color(0x00, 0xE5, 0xFF)))
-            lines.add(TipLine("Cursor B: " + String.format(Locale.ROOT, "%.4fs", tHover), Color(0xFF, 0xCB, 0x6B)))
-            lines.add(TipLine(String.format(Locale.ROOT, "dt = %+.4fs  (f = %.1f Hz)", dt, freq), Color(0xFF, 0xFF, 0x80)))
+            lines.add(TipLine("Cursor A: ${formatPosition(tA)}", Color(0x00, 0xE5, 0xFF)))
+            lines.add(TipLine("Cursor B: ${formatPosition(tHover)}", Color(0xFF, 0xCB, 0x6B)))
+            val distance = if (variableXAxis != null) "ΔX = ${formatDelta(dt)}"
+                else String.format(Locale.ROOT, "dt = %+.4fs  (f = %.1f Hz)", dt, freq)
+            lines.add(TipLine(distance, Color(0xFF, 0xFF, 0x80)))
             for (v in visibleVars) {
                 val series = data[v.channelId] ?: continue
                 val valB = sampleValueAt(series, tHover)
@@ -1096,7 +1229,8 @@ class ScopeWaveformPanel : JPanel() {
                 lines.add(TipLine("${v.name}: $valStr$deltaStr", color))
             }
         } else {
-            lines.add(TipLine("t = " + String.format(Locale.ROOT, "%.4fs", tHover), if (dark) Color(0xD0, 0xD7, 0xDE) else Color(0x33, 0x3D, 0x47)))
+            val name = variableXAxis?.channel?.name ?: "t"
+            lines.add(TipLine("$name = ${formatPosition(tHover)}", if (dark) Color(0xD0, 0xD7, 0xDE) else Color(0x33, 0x3D, 0x47)))
             for (v in visibleVars) {
                 val series = data[v.channelId] ?: continue
                 val valB = sampleValueAt(series, tHover)
@@ -1233,8 +1367,8 @@ class ScopeWaveformPanel : JPanel() {
         val (t0, t1) = timeRange()
         val tHover = t0 + ((x - marginLeft).toDouble() / plotW) * (t1 - t0)
 
-        val timeText = String.format(Locale.ROOT, "%.4fs", tHover)
-        val deltaText = String.format(Locale.ROOT, "%+.4fs", tHover - t0)
+        val timeText = formatPosition(tHover)
+        val deltaText = formatDelta(tHover - t0)
 
         val values = mutableListOf<Pair<String, Float>>()
         val deltas = mutableListOf<Pair<String, Float>>()
@@ -1253,9 +1387,10 @@ class ScopeWaveformPanel : JPanel() {
         }
 
         val cursorAMeasuring = tA != null
-        val cursorATimeText = if (tA != null) String.format(Locale.ROOT, "%.4fs", tA) else ""
-        val deltaSecText = if (tA != null) String.format(Locale.ROOT, "%+.4fs", tHover - tA) else ""
-        val freqText = if (tA != null && abs(tHover - tA) > 1e-9) String.format(Locale.ROOT, "%.1f Hz", 1.0 / abs(tHover - tA)) else ""
+        val cursorATimeText = if (tA != null) formatPosition(tA) else ""
+        val deltaSecText = if (tA != null) formatDelta(tHover - tA) else ""
+        val freqText = if (variableXAxis == null && tA != null && abs(tHover - tA) > 1e-9)
+            String.format(Locale.ROOT, "%.1f Hz", 1.0 / abs(tHover - tA)) else ""
 
         return HoverState(
             timeText = timeText,
