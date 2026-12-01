@@ -15,6 +15,17 @@ internal data class ScopeMcpDebugPause(
     val observedAtEpochMs: Long,
     val lastScopeSampleNs: Long?,
     val debugSessionName: String?,
+    val debugSessionKey: String? = null,
+    val context: ScopeMcpContext? = null,
+)
+
+internal data class ScopeMcpFirmware(val path: String, val sha256: String)
+
+internal data class ScopeMcpContext(
+    val project: String,
+    val projectPath: String?,
+    val firmware: ScopeMcpFirmware?,
+    val debugSessionKey: String?,
 )
 
 internal data class ScopeMcpCrossing(
@@ -92,8 +103,12 @@ private fun JsonElement?.stringOrNull() = (this as? JsonPrimitive)?.takeIf { it.
 
 internal data class ScopeMcpIncident(
     val pause: ScopeMcpDebugPause,
-    val lastSampleMinusTriggerNs: Long,
+    val lastSampleMinusTriggerNs: Long?,
     val clientSuppliedResults: Map<String, JsonObject>,
+    val debuggerSessionId: String? = null,
+    val collected: Map<String, ScopeMcpSnapshotSection>? = null,
+    val scopeReferenceNs: Long? = null,
+    val lastSampleMinusReferenceNs: Long? = null,
 )
 
 internal object ScopeMcpIncidents {
@@ -102,17 +117,34 @@ internal object ScopeMcpIncidents {
         "xdebug_get_registers", "xdebug_get_fault_status", "xdebug_read_svd_registers", "xdebug_read_freertos_objects",
     )
 
-    fun attach(frame: ScopeMcpFrame, pause: ScopeMcpDebugPause, tool: String, result: JsonObject): ScopeMcpFrame {
-        require(tool in allowedTools) { "Use a supported read-only CLion debugger tool for paused evidence." }
-        val crossing = requireNotNull(frame.crossing) { "Paused evidence requires a threshold capture." }
+    fun verify(frame: ScopeMcpFrame, pause: ScopeMcpDebugPause): Long {
+        val bounds = requireNotNull(frame.captureBounds) { "Paused evidence requires a saved scope capture." }
+        val reference = frame.crossing?.point?.timeNs ?: bounds.toNs
         val pauseSample = requireNotNull(pause.lastScopeSampleNs) { "The pause has no sample on the scope timeline." }
-        require(pause.streamId == crossing.streamId && pauseSample >= crossing.point.timeNs) {
-            "The pause must be on the same waveform stream and at or after the trigger sample."
+        require(pause.streamId == (frame.sourceStreamId ?: frame.crossing?.streamId) && pauseSample >= reference) {
+            "The pause must be on the same waveform stream and at or after the capture reference sample."
+        }
+        frame.context?.let { source ->
+            val current = requireNotNull(pause.context) { "The current pause has no project identity." }
+            require(source == current && (source.debugSessionKey == null || source.debugSessionKey == pause.debugSessionKey)) {
+                "The waveform and the pause belong to different projects, firmware builds or debug sessions."
+            }
         }
         require(frame.incident?.pause?.pauseId?.let { it == pause.pauseId } != false) {
             "This capture already contains evidence from a different pause."
         }
+        return pauseSample - reference
+    }
+
+    fun attach(frame: ScopeMcpFrame, pause: ScopeMcpDebugPause, tool: String, result: JsonObject, debuggerSessionId: String?): ScopeMcpFrame {
+        require(tool in allowedTools) { "Use a supported read-only CLion debugger tool for paused evidence." }
+        val offset = verify(frame, pause)
+        if (debuggerSessionId != null) {
+            val resultId = result.get("sessionId")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+            require(resultId == debuggerSessionId) { "The debugger result belongs to a different or unidentified session." }
+        }
         val evidence = frame.incident?.clientSuppliedResults.orEmpty() + (tool to result)
-        return frame.copy(incident = ScopeMcpIncident(pause, pauseSample - crossing.point.timeNs, evidence))
+        return frame.copy(incident = ScopeMcpIncident(pause, offset.takeIf { frame.crossing != null }, evidence,
+            debuggerSessionId, frame.incident?.collected, pause.lastScopeSampleNs?.minus(offset), offset))
     }
 }

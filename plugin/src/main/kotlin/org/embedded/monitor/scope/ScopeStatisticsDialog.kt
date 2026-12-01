@@ -6,6 +6,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.components.JBTextArea
 import com.intellij.ui.table.JBTable
 import com.intellij.util.ui.JBUI
 import org.embedded.monitor.core.ScopeSample
@@ -22,14 +23,17 @@ import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.ListSelectionModel
+import javax.swing.JTabbedPane
 import javax.swing.table.DefaultTableModel
 
 internal class ScopeStatisticsDialog(
-    project: Project,
+    private val project: Project,
     private val rows: List<ScopeMcpReadChannel>,
     private val variables: Map<String, ScopeVariable>,
     private val sampleBounds: ScopeMcpBounds,
     private val channels: Map<String, ScopeMcpChannel>,
+    private val replayTitle: String? = null,
+    private val recordDetails: String? = null,
 ) : DialogWrapper(project) {
     private val plot = ScopeWaveformPanel().apply { displayMode = ScopeWaveformPanel.DisplayMode.SCATTER }
     private val model = object : DefaultTableModel(arrayOf("通道", "有效点", "最小", "最大", "均值", "标准差", "漂移 / 秒"), 0) {
@@ -46,7 +50,7 @@ internal class ScopeStatisticsDialog(
     private val lagLabel = JBLabel("选择两个通道可估算延迟")
 
     init {
-        title = "示波统计与预览"
+        title = replayTitle ?: "示波统计与预览"
         setOKButtonText("关闭")
         for (row in rows) {
             val stats = checkNotNull(row.statistics)
@@ -67,17 +71,36 @@ internal class ScopeStatisticsDialog(
 
     override fun createActions() = arrayOf(okAction)
 
-    override fun createCenterPanel(): JComponent = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
+    override fun createCenterPanel(): JComponent {
+        val waveform = waveformPanel()
+        val details = recordDetails ?: return waveform
+        return JTabbedPane().apply {
+            addTab("波形", waveform)
+            addTab("记录与现场", diagnosticText(details))
+        }
+    }
+
+    private fun waveformPanel(): JComponent = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
         preferredSize = Dimension(JBUI.scale(700), JBUI.scale(470))
         val span = (sampleBounds.toNs - sampleBounds.fromNs) / 1e9
         add(JPanel(BorderLayout(0, JBUI.scale(4))).apply {
-            add(JBLabel(String.format(Locale.ROOT, "采样窗口 %.3f 秒 · 预览显示各时间桶的实际极值点", span)), BorderLayout.NORTH)
+            val description = if (replayTitle == null) "采样窗口 %.3f 秒 · 预览显示各时间桶的实际极值点" else "录制时长 %.3f 秒 · 选择通道回看采样"
+            add(JBLabel(String.format(Locale.ROOT, description, span)), BorderLayout.NORTH)
             add(JBScrollPane(table).apply { preferredSize = Dimension(0, JBUI.scale(135)) }, BorderLayout.CENTER)
         }, BorderLayout.NORTH)
         add(plot, BorderLayout.CENTER)
         add(JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
             add(lagButton, BorderLayout.WEST)
             add(lagLabel, BorderLayout.CENTER)
+            if (replayTitle != null) add(JButton("频谱").apply {
+                val available = rows.map { channels.getValue(it.id) }.filter { !it.xAxis && it.samples.isNotEmpty() }
+                isEnabled = available.isNotEmpty()
+                toolTipText = "分析诊断记录中的原始采样"
+                addActionListener {
+                    val selected = rows.getOrNull(table.selectedRow)?.id
+                    ScopeSpectrumDialog(project, available.sortedBy { it.id != selected }, replayTitle).show()
+                }
+            }, BorderLayout.EAST)
         }, BorderLayout.SOUTH)
     }
 
@@ -107,7 +130,9 @@ internal class ScopeStatisticsDialog(
 
     private fun draw(row: ScopeMcpReadChannel) {
         val variable = variables.getValue(row.id)
-        val points = checkNotNull(row.preview).mapNotNull { point ->
+        val points = if (replayTitle != null) channels.getValue(row.id).samples.map {
+            it.copy(timestampNanos = it.timestampNanos - sampleBounds.fromNs)
+        } else checkNotNull(row.preview).mapNotNull { point ->
             val value = point.value?.toString()?.toFloatOrNull()?.takeIf(Float::isFinite) ?: return@mapNotNull null
             ScopeSample(point.timeNs - sampleBounds.fromNs, value)
         }
@@ -125,3 +150,10 @@ internal class ScopeStatisticsDialog(
         else -> value.toString()
     }
 }
+
+internal fun diagnosticText(value: String): JComponent = JBScrollPane(JBTextArea(value).apply {
+    isEditable = false
+    rows = 20
+    columns = 72
+    caretPosition = 0
+})

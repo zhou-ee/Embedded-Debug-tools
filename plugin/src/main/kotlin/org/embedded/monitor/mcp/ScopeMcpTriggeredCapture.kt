@@ -28,6 +28,7 @@ internal class ScopeMcpTriggeredCapture(
     private val exportCsv: Boolean,
 ) {
     private val streamId = initial.id
+    private val context = initial.context
     private val channels = ScopeMcpData.selectChannels(initial, ids).map { it.copy(samples = emptyList()) }
     private val triggerChannel = requireNotNull(channels.firstOrNull { it.id == request.channelId }) {
         "The trigger channel must be in channelIds."
@@ -101,7 +102,8 @@ internal class ScopeMcpTriggeredCapture(
         val bounds = ScopeMcpBounds(captureFromNs, captureThroughNs)
         val captured = ScopeMcpData.freezeCapture(latestFrame,
             channels.map { it.copy(samples = retained.getValue(it.id)) }, bounds).copy(
-            crossing = crossing, quality = quality.report(ScopeMcpLossObservation.between(crossingFrame, latestFrame)),
+            crossing = crossing, triggerRequest = request,
+            quality = quality.report(ScopeMcpLossObservation.between(crossingFrame, latestFrame)),
         )
         retained.values.forEach { it.clear() }
         publish(captured)
@@ -200,6 +202,7 @@ internal class ScopeMcpTriggeredCapture(
 
     private fun requireSampling(frame: ScopeMcpFrame) {
         require(frame.id == streamId) { "The scope stream changed after the trigger was armed." }
+        require(frame.context == context) { "The project, firmware or debugger session changed after the trigger was armed." }
         require((frame.state == "running" || frame.state == "halted") && !frame.paused) {
             "Scope sampling is paused or disconnected."
         }

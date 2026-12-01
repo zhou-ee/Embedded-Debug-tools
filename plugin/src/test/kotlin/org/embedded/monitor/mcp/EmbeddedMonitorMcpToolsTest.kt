@@ -26,6 +26,7 @@ import org.embedded.monitor.agent.AgentService
 import org.embedded.monitor.agent.EngineEvent
 import org.embedded.monitor.agent.ScopeRawSample
 import org.embedded.monitor.core.ValueFormat
+import org.embedded.monitor.settings.EmbeddedMonitorSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -111,6 +112,65 @@ class EmbeddedMonitorMcpToolsTest {
     }
 
     @Test
+    fun pausedSnapshotReadsOnlyTheResolvedSessionAndKeepsSuccessfulSections() {
+        val native = McpToolsProvider.EP.extensionList.flatMap { it.getTools() }.associateBy { it.descriptor.name }
+        val requests = mutableListOf<Pair<String, JsonObject>>()
+        fun tool(name: String, response: String) = object : McpTool by native.getValue(name) {
+            override suspend fun call(args: JsonObject): McpToolCallResult {
+                requests += name to args
+                val json = kotlinx.serialization.json.Json.parseToJsonElement(response).jsonObject
+                return McpToolCallResult.text(response, json)
+            }
+        }
+        val status = "xdebug_get_debugger_status"
+        val stack = "xdebug_get_stack"
+        val registers = "xdebug_get_registers"
+        val adapter = McpDebugSnapshot(mapOf(
+            status to tool(status, """{"sessions":[{"name":"debug","state":"paused","sessionId":"session-1"},{"name":"other","state":"paused","sessionId":"session-2"}]}"""),
+            stack to tool(stack, """{"sessionId":"session-1","frames":[]}"""),
+            registers to tool(registers, """{"sessionId":"session-2","registers":[]}"""),
+        ))
+        val pause = ScopeMcpDebugPause("pause", "live", 10, 12, "debug")
+        val snapshot = runBlocking { adapter.collect(projectRule.project, pause, emptyList()) { } }
+        assertEquals("session-1", snapshot.debuggerSessionId)
+        assertEquals("ok", snapshot.sections.getValue("stack").state)
+        assertEquals("error", snapshot.sections.getValue("registers").state)
+        assertEquals("unavailable", snapshot.sections.getValue("freertos").state)
+        assertEquals("skipped", snapshot.sections.getValue("svd").state)
+        assertEquals(listOf(status, stack, registers), requests.map { it.first })
+        assertTrue(requests.drop(1).all { it.second["sessionId"]?.jsonPrimitive?.content == "session-1" })
+
+        val svd = "xdebug_read_svd_registers"
+        val temporarySvd = Files.createTempFile("snapshot-registers-", ".svd")
+        Files.writeString(temporarySvd, """
+            <device><name>Test</name><size>32</size><peripherals><peripheral>
+              <name>DEVICE</name><baseAddress>0x40000000</baseAddress><registers>
+                <register><name>DATA</name><addressOffset>0</addressOffset></register>
+                <register><name>STATUS</name><addressOffset>4</addressOffset><readAction>clear</readAction></register>
+              </registers>
+            </peripheral></peripherals></device>
+        """.trimIndent())
+        val settings = EmbeddedMonitorSettings.getInstance(projectRule.project)
+        val previousSvd = settings.svdPath
+        try {
+            settings.update { it.svdPath = temporarySvd.toString() }
+            requests.clear()
+            val withSvd = McpDebugSnapshot(mapOf(
+                status to tool(status, """{"sessions":[{"name":"debug","state":"paused","sessionId":"session-1"}]}"""),
+                svd to tool(svd, """{"sessionId":"session-1","registers":[]}"""),
+            ))
+            val response = runBlocking {
+                withSvd.collect(projectRule.project, pause, listOf("DEVICE.DATA", "DEVICE.STATUS")) { }
+            }
+            assertEquals("partial", response.sections.getValue("svd").state)
+            assertEquals(listOf(JsonPrimitive("DEVICE.DATA")), requests.last().second.getValue("registers").jsonArray)
+        } finally {
+            settings.update { it.svdPath = previousSvd }
+            Files.deleteIfExists(temporarySvd)
+        }
+    }
+
+    @Test
     fun triggerKeepsWaveformAndAssociatesOnlyTheCurrentDebugPause() {
         val tools = discoverTools()
         val service = AgentService.getInstance(projectRule.project)
@@ -140,6 +200,7 @@ class EmbeddedMonitorMcpToolsTest {
         desired.set(true)
         val originalState = state.get(service)
         state.set(service, "running")
+        var archive: Path? = null
         try {
             sample(1000, 20) // Arming while already above the threshold must not trigger.
             val stream = callJson(statusTool).getValue("streamId").jsonPrimitive.content
@@ -198,9 +259,27 @@ class EmbeddedMonitorMcpToolsTest {
             val saved = callJson(statusTool, buildJsonObject { put("captureId", captureId) })
             assertEquals("0x08000400", saved.getValue("incident").jsonObject.getValue("clientSuppliedResults").jsonObject
                 .getValue("xdebug_get_registers").jsonObject.getValue("pc").jsonPrimitive.content)
+            val persisted = callJson(captureTool, buildJsonObject {
+                put("saveRecord", buildJsonObject {
+                    put("captureId", captureId)
+                    put("title", "Captured waveform")
+                })
+            })
+            archive = Path.of(persisted.getValue("path").jsonPrimitive.content)
+            val recordId = persisted.getValue("record").jsonObject.getValue("recordId").jsonPrimitive.content
             pauseEvent("onDebugSessionBeforeResume")
             assertTrue(runCatching { callJson(captureTool, attachArgs) }.exceptionOrNull() is McpExpectedError)
+            access.setEnabled(false)
+            access.setEnabled(true)
+            val reopened = callJson("embedded_scope_read", buildJsonObject {
+                put("viewId", recordId)
+                put("channelIds", ids)
+                put("rawLimit", 10)
+            })
+            assertEquals(samples.getValue("points"),
+                reopened.getValue("channels").jsonArray.single().jsonObject.getValue("points"))
         } finally {
+            archive?.let { Files.deleteIfExists(it) }
             pauseEvent("clearScopeMcpPause")
             state.set(service, originalState)
             desired.set(false)

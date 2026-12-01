@@ -28,6 +28,8 @@ import org.embedded.monitor.core.ValueFormat
 import org.embedded.monitor.mcp.ScopeMcpBounds
 import org.embedded.monitor.mcp.ScopeMcpData
 import org.embedded.monitor.mcp.ScopeMcpRange
+import org.embedded.monitor.mcp.EmbeddedMonitorMcpAccess
+import org.embedded.monitor.mcp.ScopeDiagnostics
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
 import org.embedded.monitor.settings.ScopeFrequencyField
 import java.awt.BasicStroke
@@ -98,6 +100,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private val clearButton = JButton("")
     private val exportButton = JButton("")
     private val statisticsButton = JButton("统计")
+    private val spectrumButton = JButton("频谱")
+    private val diagnosticsButton = JButton("记录")
     private val actualRateLabel = JBLabel("0 Hz")
     private val droppedLabel = JBLabel("")
 
@@ -328,6 +332,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         gridButton.addActionListener { waveform.setGrid(gridButton.isSelected) }
         exportButton.addActionListener { exportCsv() }
         statisticsButton.addActionListener { showStatistics() }
+        spectrumButton.addActionListener { showSpectrum() }
+        diagnosticsButton.addActionListener { showDiagnosticActions() }
         displayModeCombo.addActionListener {
             waveform.setDisplayMode(when (displayModeCombo.selectedIndex) {
                 1 -> ScopeWaveformPanel.DisplayMode.SCATTER
@@ -414,6 +420,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         exportButton.preferredSize = btnDim
         statisticsButton.toolTipText = "查看最近 2 秒的通道统计与保峰预览"
         statisticsButton.accessibleContext.accessibleName = "示波统计与预览"
+        spectrumButton.toolTipText = "对可见通道的原始采样执行 FFT"
+        spectrumButton.accessibleContext.accessibleName = "FFT 频谱分析"
+        diagnosticsButton.toolTipText = "保存、打开或对比本地诊断记录"
+        diagnosticsButton.accessibleContext.accessibleName = "示波诊断记录"
 
         actualRateLabel.font = JBFont.label().deriveFont(10.5f)
         droppedLabel.font = JBFont.label().deriveFont(10.5f)
@@ -436,6 +446,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar.add(separator())
         bar.add(exportButton)
         bar.add(statisticsButton)
+        bar.add(spectrumButton)
+        bar.add(diagnosticsButton)
 
         bar2.add(JBLabel("数据源").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar2.add(scopeSourceCombo)
@@ -1051,6 +1063,58 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         waveform.setValuePerDivision(value, lane)
     }
 
+    private fun showDiagnosticActions() {
+        JPopupMenu().apply {
+            add(JMenuItem("打开诊断记录…").apply { addActionListener { openDiagnosticRecords() } })
+            add(JMenuItem("保存最近一次 MCP 抓取…").apply { addActionListener { saveDiagnosticRecord(latestCapture = true) } })
+            add(JMenuItem("保存最近 2 秒波形…").apply { addActionListener { saveDiagnosticRecord(latestCapture = false) } })
+            show(diagnosticsButton, 0, diagnosticsButton.height)
+        }
+    }
+
+    private fun openDiagnosticRecords() {
+        val store = ScopeDiagnostics.getInstance(project).store
+        runDiagnosticWork(store::list) { records ->
+            if (records.isEmpty()) Messages.showInfoMessage(project, "这个项目还没有保存的诊断记录。", "诊断记录")
+            else ScopeDiagnosticDialog(project, store, records).show()
+        }
+    }
+
+    private fun saveDiagnosticRecord(latestCapture: Boolean) {
+        val input = Messages.showInputDialog(project, "输入诊断记录名称", "保存诊断记录", null) ?: return
+        val title = input.trim().takeIf { it.isNotEmpty() }
+        val visibleIds = if (latestCapture) emptySet() else
+            service.scopeVariables.filter { it.visible && it.resolved }.mapTo(linkedSetOf()) { it.channelId.toString() }
+        val store = ScopeDiagnostics.getInstance(project).store
+        runDiagnosticWork({
+            val frame = if (latestCapture) {
+                requireNotNull(EmbeddedMonitorMcpAccess.getInstance(project).latestCapture()) { "没有可保存的 MCP 抓取。" }
+            } else {
+                val live = service.scopeMcpFrame(visibleIds)
+                val ids = live.channels.filter { it.latestNs != null }.map { it.id }
+                require(ids.isNotEmpty()) { "可见通道暂无可保存的采样数据。" }
+                require(ids.size <= ScopeMcpData.MAX_CHANNELS) { "请选择最多 ${ScopeMcpData.MAX_CHANNELS} 个可见通道。" }
+                ScopeMcpData.capture(live, ids, ScopeMcpRange(null, null))
+            }
+            store.save(frame, title)
+        }) { saved ->
+            Messages.showInfoMessage(project, "已保存「${saved.record.title}」。可在「记录」菜单打开。", "保存诊断记录")
+        }
+    }
+
+    private fun <T> runDiagnosticWork(work: () -> T, show: (T) -> Unit) {
+        val app = ApplicationManager.getApplication()
+        diagnosticsButton.isEnabled = false
+        app.executeOnPooledThread {
+            val result = runCatching(work)
+            app.invokeLater {
+                if (disposed || project.isDisposed) return@invokeLater
+                diagnosticsButton.isEnabled = true
+                result.fold(show) { Messages.showErrorDialog(project, it.message ?: "无法访问本地诊断记录。", "诊断记录") }
+            }
+        }
+    }
+
     private fun showStatistics() {
         val variables = service.scopeVariables.filter { it.visible && it.resolved }.associateBy { it.channelId.toString() }
         val app = ApplicationManager.getApplication()
@@ -1082,6 +1146,15 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 app.invokeLater { if (!disposed) statisticsButton.isEnabled = true }
             }
         }
+    }
+
+    private fun showSpectrum() {
+        val snapshot = waveform.spectrumSnapshot()
+        if (snapshot.channels.isEmpty()) {
+            Messages.showInfoMessage(project, "可见通道在选定区间内暂无采样数据。", "频谱分析")
+            return
+        }
+        ScopeSpectrumDialog(project, snapshot.channels, if (snapshot.withinTimeWindow) "当前时间窗" else "保留采样").show()
     }
 
     private fun exportCsv() {

@@ -176,14 +176,28 @@ Scope queries use the acquisition timeline in nanoseconds. A channel used as the
 
 1. Start sampling in EmbeddedScope. Arm a threshold capture with `embedded_scope_capture`, `streamId`, `channelIds`, and a `trigger` object such as `{"channelId":"1","threshold":10,"edge":"RISING","beforeMs":1000,"afterMs":1000,"waitSeconds":30}`. Use a channel ID from status. Falling and either-edge triggers are also available. Set `exportCsv=true` to save the waveform locally.
 2. Use `embedded_scope_status(recordingId)` to get the resulting `captureId`, timing, and any partial-window reason. Read the waveform with `embedded_scope_read`.
-3. After the debugger pauses, get the current `debugPause` from live scope status. Read stacks, CPU registers, or SVD registers through the native tools. CLion 2026.3 also provides `xdebug_read_freertos_objects`. While the same pause remains active, call `embedded_scope_capture` with only `attachSnapshot`. Supply the `captureId`, `pauseId`, native tool name in `tool`, and its JSON object in `result`.
-4. Use `embedded_scope_status(captureId)` to retrieve the attached results. The reported offset compares the trigger sample with the latest scope sample received at the CLion pause event. Client-supplied evidence is stored by native tool name and capped at 32,768 characters per result.
+3. Pause the debugger manually and get `debugPause` from live scope status. Call `embedded_scope_capture` with only `collectSnapshot`, for example `{"pauseId":"…","captureId":"…","svdRegisters":["GPIOA.MODER"]}`. This reads the stack, CPU registers, FreeRTOS objects when available, and selected SVD registers. Each section reports its own status. SVD reads use the project's description and skip registers with read side effects. Omit `captureId` to inspect a pause by itself.
+4. Use `embedded_scope_status(captureId)` to retrieve the results. The project, scope stream, current debugger pause and loaded ELF hash are checked before association. The offset compares the trigger or capture end with the latest scope sample received at the pause. Use `includeDebuggerCapabilities=true` on live status to inspect which native reads are exposed on the connection.
+
+Use `attachSnapshot` for evidence already returned to the client. Captures bound to a debugger session require the native result's `sessionId`.
+
+#### Local diagnostic records
+
+The scope **Records** menu saves the most recent two seconds of visible waveforms or the latest completed MCP capture. Open a record to review waveforms and statistics alongside its firmware identity, quality report and paused evidence. Select two records to compare same-name, same-format channels, call stacks, register fields and uniquely named FreeRTOS objects. Debugger section status is included when a snapshot is incomplete.
+
+Use `embedded_scope_capture(saveRecord={"captureId":"…","title":"…"})` to persist a capture through MCP. Use `embedded_scope_status(listRecords=true)` to find records for the project. Pass `recordId` for details and optionally `compareRecordId` to compare records. The record ID also works as the `viewId` in `embedded_scope_read`. The local ZIP preserves raw sample bits, nanosecond timestamps, gaps, trigger settings, paused evidence and a CSV. Records remain available after reopening the project.
 
 #### Statistics and preview
 
 Use **Statistics** in the scope toolbar for a snapshot of the latest two seconds of visible channels. Select a channel for its preview, or select two to estimate their delay in table order. MCP clients can request `includeStatistics=true` for mean, population standard deviation, and linear drift per second. Set `previewBuckets` to return the actual minimum and maximum in each time bucket, with gap flags. Statistics and previews cover the requested range independently of raw point pagination.
 
 Use `lagMaxSamples` with two ordered channels for a correlation-based lag estimate. A positive value means the second channel follows the first. The result includes the contiguous interval used, overlap, and correlation. These statistics use double precision, while raw 64-bit integers and preview extrema retain exact decimal values.
+
+#### FFT spectrum
+
+Click **Spectrum (频谱)** in the scope toolbar to analyze a snapshot of the visible time range, or click it in diagnostic replay to analyze the saved samples. When the horizontal axis is a variable, the live spectrum uses the retained samples and their timestamps. Choose a channel, a Hann or rectangular window, and an automatic or explicit FFT size. The chart shows single-sided amplitudes in the channel's original units and lists up to five peaks with their frequencies in Hz. DC is hidden by default.
+
+The reported sample rate and bin spacing come from the analyzed interval. A gap or missing value splits the interval. Small variations in timestamp spacing are corrected by linear resampling within a continuous segment, which can attenuate high-frequency amplitudes. FFT requires at least 32 consecutive samples. Automatic sizing uses the largest supported power of two within the longest eligible segment.
 
 #### MCP debugger permissions
 

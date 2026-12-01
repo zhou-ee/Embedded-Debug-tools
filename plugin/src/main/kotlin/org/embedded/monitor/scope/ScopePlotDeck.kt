@@ -9,6 +9,8 @@ import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ScopeWaveformPanel
 import org.embedded.monitor.core.ScopeXAxis
+import org.embedded.monitor.mcp.ScopeMcpChannel
+import org.embedded.monitor.mcp.ScopeMcpRange
 import java.awt.BorderLayout
 import java.awt.Dimension
 import java.awt.GridLayout
@@ -17,10 +19,12 @@ import javax.swing.JPanel
 import javax.swing.JToggleButton
 import javax.swing.JViewport
 import javax.swing.Scrollable
+import kotlin.math.ceil
 
 /** A single overlaid chart or stacked charts with one horizontal viewport and separate Y axes. */
 internal class ScopePlotDeck : JPanel(BorderLayout()) {
     private data class Pane(val plot: ScopeWaveformPanel, val row: JPanel)
+    data class SpectrumSnapshot(val channels: List<ScopeMcpChannel>, val withinTimeWindow: Boolean)
 
     private val panes = mutableMapOf<Int, Pane>()
     private val rows = StackedPlots()
@@ -220,6 +224,21 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
 
     private fun target(lane: Int? = null): ScopeWaveformPanel =
         pane(if (split) lane ?: active else 0).plot
+
+    fun spectrumSnapshot(): SpectrumSnapshot {
+        val bounds = if (axis != null) null else target().timeRange().let { (from, to) ->
+            (from * 1e9).toLong().coerceAtLeast(0L) to ceil(to * 1e9).toLong().coerceAtLeast(0L)
+        }
+        val snapshot = channels.filter { it.visible && it.resolved && it.channelId != axis?.channel?.channelId }.mapNotNull { channel ->
+            val samples = data[channel.channelId] ?: return@mapNotNull null
+            val points = if (bounds == null) samples else ScopeMcpRange(bounds.first, bounds.second)
+                .select(samples, bounds.first, bounds.second)
+            if (points.isEmpty()) return@mapNotNull null
+            ScopeMcpChannel(channel.channelId.toString(), channel.name, channel.format, false, true,
+                points.first().timestampNanos, points.last().timestampNanos, points)
+        }
+        return SpectrumSnapshot(snapshot, bounds != null)
+    }
 
     fun setFollowLatest(follow: Boolean) = target().setFollowLatest(follow)
     fun setAutoRange(auto: Boolean, lane: Int? = null) = target(lane).setAutoRange(auto)

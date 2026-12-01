@@ -37,6 +37,9 @@ internal data class ScopeMcpFrame(
     val crossing: ScopeMcpCrossing? = null,
     val incident: ScopeMcpIncident? = null,
     val debugPause: ScopeMcpDebugPause? = null,
+    val sourceStreamId: String? = null,
+    val context: ScopeMcpContext? = null,
+    val triggerRequest: ScopeMcpTriggerRequest? = null,
 ) {
     fun status() = ScopeMcpStatus(
         id, state, paused, selectedSource, configuredRateHz,
@@ -47,6 +50,9 @@ internal data class ScopeMcpFrame(
         crossing = crossing,
         incident = incident,
         debugPause = debugPause,
+        sourceStreamId = sourceStreamId,
+        context = context,
+        triggerRequest = triggerRequest,
     )
 }
 
@@ -68,6 +74,11 @@ internal data class ScopeMcpStatus(
     val crossing: ScopeMcpCrossing? = null,
     val incident: ScopeMcpIncident? = null,
     val debugPause: ScopeMcpDebugPause? = null,
+    val sourceStreamId: String? = null,
+    val context: ScopeMcpContext? = null,
+    val debuggerCapabilities: Map<String, Boolean>? = null,
+    val pluginVersion: String? = null,
+    val triggerRequest: ScopeMcpTriggerRequest? = null,
 )
 
 internal data class ScopeMcpChannelInfo(
@@ -134,6 +145,7 @@ internal object ScopeMcpData {
             },
             captureBounds = bounds,
             debugPause = null,
+            sourceStreamId = frame.sourceStreamId ?: frame.id,
         )
     }
 

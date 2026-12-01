@@ -196,14 +196,28 @@ python package.py
 
 1. 在示波器中开始采样，然后调用 `embedded_scope_capture`，传入 `streamId`、`channelIds` 和 `trigger`。例如 `"trigger": {"channelId":"1","threshold":10,"edge":"RISING","beforeMs":1000,"afterMs":1000,"waitSeconds":30}`。通道 ID 从状态查询取得。支持上升沿、下降沿和任意方向，设 `exportCsv=true` 可同时导出。
 2. 用 `embedded_scope_status(recordingId)` 查询触发和结果。返回的 `captureId` 可用于读取触发前后的波形。若先暂停调试或采集提前结束，任务可返回已采到的区间和中断原因。
-3. 在 CLion 暂停后查询 `debugPause`，对对应原生调试会话读取调用栈、CPU 寄存器或 SVD 外设寄存器。CLion 2026.3 还可通过 `xdebug_read_freertos_objects` 读取 FreeRTOS 对象。暂停仍有效时，在 `embedded_scope_capture` 单独传入 `attachSnapshot`，其中包含 `captureId`、`pauseId`、原生工具名 `tool` 和该工具的 JSON 对象 `result`。
-4. 用 `embedded_scope_status(captureId)` 查看关联结果。时间差以暂停事件到达插件时最后收到的采样点为参照。客户端提供的现场结果按工具名保存，每项最多 32,768 个字符。
+3. 手动暂停 CLion 调试后查询 `debugPause`。在 `embedded_scope_capture` 单独传入 `collectSnapshot`，例如 `{"pauseId":"…","captureId":"…","svdRegisters":["GPIOA.MODER"]}`。一次读取调用栈、CPU 寄存器、当前 CLion 支持的 FreeRTOS 对象和选定的 SVD 寄存器。每项返回独立状态。SVD 使用工程已有的描述文件，有读取副作用的寄存器会跳过。省略 `captureId` 可单独读取现场。
+4. 用 `embedded_scope_status(captureId)` 查看关联结果。插件复核工程、采样流、暂停和调试会话，已绑定的 ELF 按加载时的 SHA-256 核对。记录的时差是触发点（或普通抓取的结束时间）到暂停时最后收到采样点之间的差。可用 `includeDebuggerCapabilities=true` 查看当前 MCP 连接开放的原生读取工具。
+
+原有 `attachSnapshot` 仍可附加客户端已取得的结果，已绑定调试会话时需提供原生结果中的 `sessionId`。
+
+#### 本地诊断记录
+
+在示波器的 **记录** 菜单可以保存最近 2 秒波形或最近一次完成的 MCP 抓取。打开记录后可回看波形和统计，在「记录与现场」页查看固件标识、采样质量及暂停快照。选择两条记录可对比同名同类型通道的统计、调用栈、寄存器字段，以及可唯一按名称匹配的 FreeRTOS 对象。快照读取不完整时，对比结果会标明对应部分的状态。
+
+MCP 可用 `embedded_scope_capture(saveRecord={"captureId":"…","title":"…"})` 保存抓取，再用 `embedded_scope_status(listRecords=true)` 列出所在工程的记录。用 `recordId` 查看元数据，搭配 `compareRecordId` 对比两份记录，或将 `recordId` 作为 `embedded_scope_read` 的 `viewId` 读取原始点。每个本地 ZIP 保存原始采样位、纳秒时间戳、缺口、触发条件和关联现场，并附带 CSV。关闭工程或 CLion 后仍可打开。
 
 #### 统计与预览
 
 示波器工具栏的 **统计** 打开最近 2 秒的可见通道统计。选择通道查看保峰预览。多选两个通道后可以估算表中第二个通道相对第一个通道的延迟。MCP 客户端可在 `embedded_scope_read` 指定 `includeStatistics=true` 和 `previewBuckets=64`，对所选时间窗计算均值、总体标准差和线性漂移斜率，并返回每桶实际最小和最大点。统计与预览覆盖所选时间窗，原始点分页可单独使用。
 
 两个通道可以用 `lagMaxSamples` 估算相对延迟。结果给出相关系数、实际比较的连续区间和重叠点数，正延迟表示第二个通道滞后。均值、漂移和延迟按双精度计算，原始 64 位整数和预览极值保留精确十进制值。
+
+#### FFT 频谱分析
+
+点击示波器工具栏的 **频谱** 分析当前可见时间窗，或在诊断记录回放中分析已保存的采样。横轴设为变量时，实时入口使用保留的采样及其时间戳。可选择通道、Hann 或矩形窗，以及自动或指定 FFT 点数。频谱横轴为 Hz，纵轴为通道原单位的单边幅值，下方列出最多五个峰值。默认隐藏直流分量。
+
+采样率及频率分辨率由实际分析区间计算。缺样和时间断点会分隔采样段，轻微的间隔波动会在段内做线性重采样，可能衰减高频幅值。FFT 至少需要 32 个连续采样点。自动模式在最长有效段内使用支持的最大 2 次幂点数。
 
 #### MCP 调试授权
 

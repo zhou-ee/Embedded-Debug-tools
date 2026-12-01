@@ -3,9 +3,11 @@ package org.embedded.monitor.scope
 import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ScopeWaveformPanel
+import org.embedded.monitor.core.ScopeXAxis
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.awt.Container
 import java.awt.event.InputEvent
@@ -14,6 +16,31 @@ import javax.swing.JScrollPane
 import javax.swing.SwingUtilities
 
 class ScopePlotDeckTest {
+    @Test
+    fun fftSnapshotUsesDisplayedTimeWindowAndOriginalTimestampsInVariableAxisMode() = SwingUtilities.invokeAndWait {
+        val deck = ScopePlotDeck()
+        val signal = ScopeVariable("signal", 0x20000000, 4)
+        val x = ScopeVariable("position", 0x20000004, 4)
+        val hidden = ScopeVariable("hidden", 0x20000008, 4, visible = false)
+        val samples = List(50) { index -> ScopeSample(index * 200_000_000L, index.toFloat(), rawBits = index.toLong()) }
+        try {
+            deck.setFrame(mapOf(signal.channelId to samples, hidden.channelId to samples), listOf(signal, hidden), null)
+            deck.setTimePerDivision(0.2)
+            val snapshot = deck.spectrumSnapshot()
+            assertTrue(snapshot.withinTimeWindow)
+            assertEquals(samples.takeLast(11), snapshot.channels.single().samples)
+
+            val sources = mutableMapOf(signal.channelId to samples, x.channelId to samples)
+            val axis = ScopeXAxis.project(sources, x)
+            deck.setFrame(sources, listOf(signal, x), axis)
+            val variableAxis = deck.spectrumSnapshot()
+            assertFalse(variableAxis.withinTimeWindow)
+            assertEquals(samples.map { it.timestampNanos }, variableAxis.channels.single().samples.map { it.timestampNanos })
+        } finally {
+            deck.stopRepaintTimer()
+        }
+    }
+
     @Test
     fun splitChartsShareHostRangeAndPinWhileKeepingIndependentYAxes() = SwingUtilities.invokeAndWait {
         val deck = ScopePlotDeck()

@@ -6,6 +6,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** Shared cursor for timed captures. The slowest channel determines which rows can be finalized. */
 internal class ScopeMcpCaptureWindow(initial: ScopeMcpFrame, private val ids: List<String>, seconds: Int) {
     private val streamId = initial.id
+    private val context = initial.context
     val channels = ScopeMcpData.selectChannels(initial, ids).map { it.copy(samples = emptyList()) }
     val bounds: ScopeMcpBounds
     var coveredThroughNs: Long
@@ -26,6 +27,7 @@ internal class ScopeMcpCaptureWindow(initial: ScopeMcpFrame, private val ids: Li
 
     fun consume(frame: ScopeMcpFrame, append: (List<ScopeMcpChannel>) -> Unit) {
         require(frame.id == streamId) { "The scope stream changed during capture. Restart with the current stream ID." }
+        require(frame.context == context) { "The project, firmware or debugger session changed during capture." }
         requireSampling(frame)
         if (complete) return
         val selected = ScopeMcpData.selectChannels(frame, ids)

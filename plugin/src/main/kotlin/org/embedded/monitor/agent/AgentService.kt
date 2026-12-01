@@ -20,6 +20,8 @@ import org.embedded.monitor.mcp.ScopeMcpChannel
 import org.embedded.monitor.mcp.ScopeMcpData
 import org.embedded.monitor.mcp.ScopeMcpFrame
 import org.embedded.monitor.mcp.ScopeMcpDebugPause
+import org.embedded.monitor.mcp.ScopeMcpContext
+import org.embedded.monitor.mcp.ScopeMcpFirmware
 import org.embedded.monitor.mcp.WatchMcpFrame
 import org.embedded.monitor.mcp.WatchMcpValue
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
@@ -395,6 +397,8 @@ class AgentService(private val project: Project) : Disposable {
     private val scopeMcpRunId = UUID.randomUUID().toString()
     private var scopeMcpEpoch = 0L
     private var scopeMcpPause: Pair<com.intellij.xdebugger.XDebugSession, ScopeMcpDebugPause>? = null
+    private val scopeDebugKeys = java.util.IdentityHashMap<com.intellij.xdebugger.XDebugSession, String>()
+    @Volatile private var scopeMcpFirmware: ScopeMcpFirmware? = null
     private var scopeMcpFirstNanos: Long? = null
     private var scopeMcpNominalPeriodNs: Long? = null
     private var scopeMcpSawSequence = false
@@ -1177,6 +1181,7 @@ class AgentService(private val project: Project) : Disposable {
 
     private fun onDebugSessionStopped(session: com.intellij.xdebugger.XDebugSession) {
         clearScopeMcpPause(session)
+        synchronized(bufLock) { scopeDebugKeys.remove(session) }
         attachedSessions.remove(session)
         val remaining = runCatching {
             com.intellij.xdebugger.XDebuggerManager.getInstance(project)
@@ -2282,6 +2287,16 @@ class AgentService(private val project: Project) : Disposable {
                 val p = JsonObject().apply { addProperty("path", file.path) }
                 val resp = client.requestSync("elf_load", p, timeoutMs = 60_000)
                 check(resp.get("ok")?.asBoolean == true) { resp.get("error")?.asString ?: "elf_load 失败" }
+                val firmware = ScopeMcpFirmware(file.path, file.inputStream().use { input ->
+                    val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        digest.update(buffer, 0, count)
+                    }
+                    java.util.HexFormat.of().formatHex(digest.digest())
+                })
                 val indexedAttributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
                 check(sameElfFile(attributes, indexedAttributes)) { "加载期间 ELF 已被重新构建，请重新加载或调试" }
                 val variables = resp.getAsJsonObject("result")?.getAsJsonArray("variables")
@@ -2350,6 +2365,7 @@ class AgentService(private val project: Project) : Disposable {
                     elfVariables = symbols
                     elfPath = file.path
                     elfMtime = attributes.lastModifiedTime().toMillis()
+                    scopeMcpFirmware = firmware
                     elfSource = source
                     elfLoaded = true
                     watchBindingsSuspended = false
@@ -2946,11 +2962,21 @@ class AgentService(private val project: Project) : Disposable {
      * acquisition lock. Searching, statistics and serialization run after the lock is released. */
     private fun scopeMcpStreamId() = "live-$scopeMcpRunId-$scopeMcpEpoch"
 
+    private fun scopeMcpSessionKey(session: com.intellij.xdebugger.XDebugSession): String =
+        scopeDebugKeys.getOrPut(session) { java.util.UUID.randomUUID().toString() }
+
+    private fun scopeMcpContext() = ScopeMcpContext(project.name, project.basePath,
+        scopeMcpFirmware?.takeIf { elfLoaded && !watchBindingsSuspended },
+        debugElfProcess?.session?.takeUnless { it.isStopped }?.let(::scopeMcpSessionKey))
+
     private fun markScopeMcpPause(session: com.intellij.xdebugger.XDebugSession) = synchronized(bufLock) {
+        if (debugElfProcess?.session?.let { it !== session } == true) return@synchronized
         scopeMcpPause = session to ScopeMcpDebugPause(
             java.util.UUID.randomUUID().toString(), scopeMcpStreamId(), System.currentTimeMillis(),
             lastEmittedTimestampNanos.takeIf { scopeMcpFirstNanos != null && !watchBindingsSuspended },
             session.sessionName,
+            scopeMcpSessionKey(session),
+            scopeMcpContext(),
         )
     }
 
@@ -2960,7 +2986,13 @@ class AgentService(private val project: Project) : Disposable {
 
     private fun activeScopeMcpPause(): ScopeMcpDebugPause? {
         val (session, pause) = scopeMcpPause ?: return null
-        return pause.takeIf { pause.streamId == scopeMcpStreamId() && (session.isPaused || session.isSuspended) }
+        if (!session.isPaused && !session.isSuspended || debugElfProcess?.session?.let { it !== session } == true) return null
+        val context = scopeMcpContext()
+        if (pause.streamId == scopeMcpStreamId() && pause.context == context) return pause
+        val updated = pause.copy(pauseId = java.util.UUID.randomUUID().toString(), streamId = scopeMcpStreamId(),
+            lastScopeSampleNs = null, context = context)
+        scopeMcpPause = session to updated
+        return updated
     }
 
     internal fun <T> withScopeMcpPause(pauseId: String, action: (ScopeMcpDebugPause) -> T): T = synchronized(bufLock) {
@@ -2968,6 +3000,13 @@ class AgentService(private val project: Project) : Disposable {
             "The requested CLion pause is no longer active. Get the current debugPause from embedded_scope_status."
         }
         action(pause)
+    }
+
+    internal fun isScopeMcpPauseSessionUnique(pauseId: String): Boolean {
+        val paused = synchronized(bufLock) { scopeMcpPause?.takeIf { activeScopeMcpPause()?.pauseId == pauseId }?.first }
+            ?: return false
+        val sessions = com.intellij.xdebugger.XDebuggerManager.getInstance(project).debugSessions
+        return sessions.any { it === paused } && sessions.count { it.sessionName == paused.sessionName } == 1
     }
 
     internal fun scopeMcpFrame(ids: Set<String>? = null): ScopeMcpFrame = synchronized(bufLock) {
@@ -2989,7 +3028,7 @@ class AgentService(private val project: Project) : Disposable {
         ScopeMcpFrame(scopeMcpStreamId(), engineState, isScopePaused, settings.scopeSource,
             currentScopeFreqHz, scopeDroppedCounter.get(), scopeTransportLostCounter.get(), edtScopeTargetDrops,
             channels, epochStartNs = firstNs, nominalPeriodNs = scopeMcpNominalPeriodNs,
-            transportSequenceObserved = scopeMcpSawSequence, debugPause = activeScopeMcpPause())
+            transportSequenceObserved = scopeMcpSawSequence, debugPause = activeScopeMcpPause(), context = scopeMcpContext())
     }
 
     /** Install an immutable frame only if no invalidation can race its delivery to the panel. */

@@ -10,11 +10,15 @@ import com.intellij.mcpserver.annotations.McpToolHintValue.TRUE
 import com.intellij.mcpserver.annotations.McpToolHints
 import com.intellij.mcpserver.mcpFail
 import com.intellij.mcpserver.project
+import com.intellij.ide.plugins.cl.PluginAwareClassLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import org.embedded.monitor.agent.AgentService
 import java.io.IOException
@@ -29,12 +33,27 @@ class EmbeddedMonitorMcpTools : McpToolset {
         recordingId: String? = null,
         @McpDescription("Optional saved capture ID. Return its trigger and attached evidence, when available.")
         captureId: String? = null,
+        @McpDescription("Return a persisted diagnostic record from this project.")
+        recordId: String? = null,
+        @McpDescription("With recordId as the baseline, compare against this second diagnostic record.")
+        compareRecordId: String? = null,
+        @McpDescription("List up to 100 saved diagnostic records for this project.")
+        listRecords: Boolean = false,
+        @McpDescription("Include which native debugger snapshot tools are exposed on this connection.")
+        includeDebuggerCapabilities: Boolean = false,
     ): McpToolCallResult = query { agent, access ->
-        require(recordingId == null || captureId == null) { "Use either recordingId or captureId." }
+        require(listOfNotNull(recordingId, captureId, recordId, true.takeIf { listRecords }).size <= 1 &&
+            (compareRecordId == null || recordId != null)) { "Choose one status selector. compareRecordId requires recordId." }
         when {
             recordingId != null -> access.recordingStatus(recordingId)
             captureId != null -> access.capture(captureId).status()
-            else -> agent.scopeMcpFrame().status().copy(recordings = access.listRecordings())
+            recordId != null -> diagnostics { store -> compareRecordId?.let { store.compare(recordId, it) } ?: store.details(recordId) }
+            listRecords -> diagnostics { store -> mapOf("records" to store.list()) }
+            else -> agent.scopeMcpFrame().status().copy(
+                recordings = access.listRecordings(),
+                debuggerCapabilities = if (includeDebuggerCapabilities) McpDebugSnapshot.current().capabilities() else null,
+                pluginVersion = (javaClass.classLoader as? PluginAwareClassLoader)?.pluginDescriptor?.version,
+            )
         }
     }
 
@@ -62,18 +81,61 @@ class EmbeddedMonitorMcpTools : McpToolset {
         trigger: JsonObject? = null,
         @McpDescription("Attach a client-collected read-only CLion debugger result to a trigger capture while paused. Supply an object containing captureId, current pauseId, native tool name in tool, and its JSON result object in result. Use this argument alone.")
         attachSnapshot: JsonObject? = null,
+        @McpDescription("Collect native stack, CPU registers and FreeRTOS from a manually paused debugger. Supply pauseId, optional captureId, and optional svdRegisters (up to 16 qualified names such as GPIOA.MODER). Use this argument alone.")
+        collectSnapshot: JsonObject? = null,
+        @McpDescription("Persist a completed capture in this project's diagnostic records. Supply captureId and optional title. Use this argument alone.")
+        saveRecord: JsonObject? = null,
     ): McpToolCallResult = query { agent, access ->
         val captureOptions = streamId != null || channelIds != null || durationSeconds != null ||
             fromNs != null || toNs != null || background || exportCsv || trigger != null
+        val actions = listOfNotNull(cancelRecordingId, attachSnapshot, collectSnapshot, saveRecord)
+        require(actions.size <= 1 && (actions.isEmpty() || !captureOptions)) { "Use a single capture action." }
         if (cancelRecordingId != null) {
-            require(!captureOptions && attachSnapshot == null) { "Supply only cancelRecordingId to cancel." }
             return@query access.cancelRecording(cancelRecordingId)
         }
+        if (saveRecord != null) {
+            require(saveRecord.keys.all { it == "captureId" || it == "title" }) { "saveRecord accepts captureId and title." }
+            val frame = access.capture(requireNotNull(saveRecord.string("captureId")) { "captureId is required." })
+            return@query diagnostics { it.save(frame, saveRecord.string("title")) }
+        }
+        if (collectSnapshot != null) {
+            require(collectSnapshot.keys.all { it in setOf("pauseId", "captureId", "svdRegisters") }) {
+                "collectSnapshot accepts pauseId, captureId and svdRegisters."
+            }
+            val pauseId = requireNotNull(collectSnapshot.string("pauseId")) { "pauseId is required." }
+            val capture = collectSnapshot.string("captureId")
+            val registers = collectSnapshot["svdRegisters"]?.let { input ->
+                val array = requireNotNull(input as? JsonArray) { "svdRegisters must be an array." }
+                require(array.size in 1..16) { "Select 1–16 SVD registers." }
+                array.map {
+                    val name = (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull
+                    requireNotNull(name?.takeIf { it.length in 3..120 && '.' in it && it.none(Char::isISOControl) }) {
+                        "Use fully-qualified SVD register names such as GPIOA.MODER."
+                    }
+                }.distinct()
+            }.orEmpty()
+            fun ensureCurrent() {
+                access.requireEnabled()
+                agent.withScopeMcpPause(pauseId) { }
+                require(agent.isScopeMcpPauseSessionUnique(pauseId)) { "The paused debugger session is unavailable or its name is ambiguous." }
+            }
+            val paused = agent.withScopeMcpPause(pauseId) { it }
+            capture?.let { ScopeMcpIncidents.verify(access.capture(it), paused) }
+            val snapshot = McpDebugSnapshot.current().collect(currentCoroutineContext().project, paused, registers, ::ensureCurrent)
+            return@query agent.withScopeMcpPause(pauseId) {
+                if (capture == null) snapshot else access.attachCollectedSnapshot(capture, snapshot)
+            }
+        }
         if (attachSnapshot != null) {
-            require(!captureOptions) { "Supply only attachSnapshot to associate paused evidence." }
             val evidence = ScopeMcpSnapshotRequest.read(attachSnapshot)
+            val paused = agent.withScopeMcpPause(evidence.pauseId) { it }
+            ScopeMcpIncidents.verify(access.capture(evidence.captureId), paused)
+            val debuggerId = if (paused.context?.debugSessionKey != null || evidence.result.has("sessionId")) {
+                require(agent.isScopeMcpPauseSessionUnique(evidence.pauseId)) { "The paused debugger session is unavailable or its name is ambiguous." }
+                McpDebugSnapshot.current().resolveSession(paused)
+            } else null
             return@query agent.withScopeMcpPause(evidence.pauseId) { pause ->
-                access.attachSnapshot(evidence.captureId, pause, evidence.tool, evidence.result)
+                access.attachSnapshot(evidence.captureId, pause, evidence.tool, evidence.result, debuggerId)
             }
         }
         require(durationSeconds == null || (fromNs == null && toNs == null)) {
@@ -118,7 +180,7 @@ class EmbeddedMonitorMcpTools : McpToolset {
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
     @McpDescription("Read the current retained scope data or an immutable capture. Returns exact extrema, missing and gap counts, and optionally bounded raw points. For incremental reads, reuse nextAfterNs with the same channels and view ID. Check retentionClipped and requestedEndReached for incomplete intervals. For full-resolution analysis, use exportCsv on embedded_scope_capture instead of paging raw points. I64/U64 values are decimal strings.")
     suspend fun scopeRead(
-        @McpDescription("Live streamId from embedded_scope_status or saved streamId from embedded_scope_capture.")
+        @McpDescription("Live streamId, in-memory capture ID, or persisted diagnostic recordId.")
         viewId: String,
         @McpDescription("One to eight channel IDs. Keep the same selection when continuing with afterNs.")
         channelIds: List<String>,
@@ -137,7 +199,11 @@ class EmbeddedMonitorMcpTools : McpToolset {
         @McpDescription("Estimate positive-correlation delay of the second channel relative to the first, with a search radius of 1–128 samples. Requires exactly two ordered channels.")
         lagMaxSamples: Int? = null,
     ): McpToolCallResult = query { agent, access ->
-        val frame = if (viewId.startsWith("capture-")) access.capture(viewId) else liveFrame(agent, viewId, channelIds)
+        val frame = when {
+            viewId.startsWith("record-") -> diagnostics { it.replay(viewId) }
+            viewId.startsWith("capture-") -> access.capture(viewId)
+            else -> liveFrame(agent, viewId, channelIds)
+        }
         ScopeMcpData.read(frame, channelIds, ScopeMcpRange(fromNs, toNs, afterNs), rawLimit,
             includeStatistics, previewBuckets, lagMaxSamples)
     }
@@ -177,6 +243,22 @@ class EmbeddedMonitorMcpTools : McpToolset {
             }
         }
     }
+
+    private suspend fun <T> diagnostics(action: (ScopeDiagnosticStore) -> T): T {
+        val store = ScopeDiagnostics.getInstance(currentCoroutineContext().project).store
+        return withContext(Dispatchers.IO) {
+            try {
+                action(store)
+            } catch (_: IOException) {
+                mcpFail("Could not read or write the local diagnostic record.")
+            }
+        }
+    }
+
+    private fun JsonObject.string(key: String): String? = if (key !in this) null else
+        requireNotNull((this[key] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.takeIf { it.isNotBlank() }) {
+            "$key must be a non-empty string."
+        }
 
     private companion object {
         val gson = GsonBuilder().serializeNulls().create()

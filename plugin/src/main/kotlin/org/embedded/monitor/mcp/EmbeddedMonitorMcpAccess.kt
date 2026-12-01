@@ -59,10 +59,24 @@ internal class EmbeddedMonitorMcpAccess(project: Project) : Disposable {
     }
 
     @Synchronized
-    fun attachSnapshot(id: String, pause: ScopeMcpDebugPause, tool: String, result: JsonObject): ScopeMcpIncident {
-        val updated = ScopeMcpIncidents.attach(capture(id), pause, tool, result)
+    fun latestCapture(): ScopeMcpFrame? = captures.values.lastOrNull()
+
+    @Synchronized
+    fun attachSnapshot(id: String, pause: ScopeMcpDebugPause, tool: String, result: JsonObject, debuggerSessionId: String?): ScopeMcpIncident {
+        val updated = ScopeMcpIncidents.attach(capture(id), pause, tool, result, debuggerSessionId)
         captures[id] = updated
         return checkNotNull(updated.incident)
+    }
+
+    @Synchronized
+    fun attachCollectedSnapshot(id: String, snapshot: ScopeMcpDebuggerSnapshot): ScopeMcpDebuggerSnapshot {
+        val frame = capture(id)
+        val offset = ScopeMcpIncidents.verify(frame, snapshot.pause)
+        val incident = ScopeMcpIncident(snapshot.pause, offset.takeIf { frame.crossing != null },
+            frame.incident?.clientSuppliedResults.orEmpty(), snapshot.debuggerSessionId, snapshot.sections,
+            snapshot.pause.lastScopeSampleNs?.minus(offset), offset)
+        captures[id] = frame.copy(incident = incident)
+        return snapshot.copy(incident = incident)
     }
 
     @Synchronized
