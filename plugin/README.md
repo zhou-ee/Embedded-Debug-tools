@@ -74,6 +74,8 @@ python ../package.py
 
 本地试运行：`gradlew runIde`（沙箱 CLion，从 Marketplace 安装 zip 亦可）。
 
+默认使用 CLion 2026.2.2 SDK 构建。用 `gradlew test "-Pclion.home=<CLion 安装目录>"` 可针对本机 CLion 运行测试。用 `gradlew verifyPlugin "-Pclion.verify.home=<CLion 安装目录>"` 可将同一构建产物同时与 2026.2.2 和本机版本核对。
+
 ### 3. Agent 路径
 
 插件按序自动探测 agent：设置路径 → 环境变量 `EMBEDDED_CLION_AGENT` →

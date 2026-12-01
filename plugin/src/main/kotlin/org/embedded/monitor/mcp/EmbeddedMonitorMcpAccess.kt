@@ -1,17 +1,31 @@
 package org.embedded.monitor.mcp
 
+import com.google.gson.JsonObject
 import com.intellij.ide.util.PropertiesComponent
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Service(Service.Level.PROJECT)
-internal class EmbeddedMonitorMcpAccess(project: Project) {
+internal class EmbeddedMonitorMcpAccess(project: Project) : Disposable {
     private val properties = PropertiesComponent.getInstance(project)
     private var enabled = properties.getBoolean(ACCESS_PROPERTY, DEFAULT_ENABLED)
     private val captures = LinkedHashMap<String, ScopeMcpFrame>()
     private val timedCaptureRunning = AtomicBoolean()
+    private val recordingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recordings = LinkedHashMap<String, ScopeMcpRecording>()
+    private val triggers = LinkedHashMap<String, ScopeMcpTriggeredCapture>()
+    private var activeRecording: ScopeMcpRecording? = null
+    private var activeTrigger: ScopeMcpTriggeredCapture? = null
 
     @Synchronized
     fun isEnabled(): Boolean = enabled
@@ -20,7 +34,7 @@ internal class EmbeddedMonitorMcpAccess(project: Project) {
     fun setEnabled(value: Boolean) {
         if (value == enabled) return
         enabled = value
-        if (!value) captures.clear()
+        if (!value) clearCaptures()
         properties.setValue(ACCESS_PROPERTY, value, DEFAULT_ENABLED)
     }
 
@@ -44,8 +58,92 @@ internal class EmbeddedMonitorMcpAccess(project: Project) {
         }
     }
 
+    @Synchronized
+    fun attachSnapshot(id: String, pause: ScopeMcpDebugPause, tool: String, result: JsonObject): ScopeMcpIncident {
+        val updated = ScopeMcpIncidents.attach(capture(id), pause, tool, result)
+        captures[id] = updated
+        return checkNotNull(updated.incident)
+    }
+
+    @Synchronized
+    fun startRecording(
+        initial: ScopeMcpFrame, ids: List<String>, seconds: Int, snapshot: () -> ScopeMcpFrame,
+    ): ScopeMcpRecordingStatus {
+        requireEnabled()
+        requireCaptureSlot()
+        val recording = ScopeMcpRecording(initial, ids, seconds)
+        if (recordings.size >= MAX_CAPTURES) recordings.remove(recordings.keys.first())
+        val started = recording.status
+        recordings[started.recordingId] = recording
+        activeRecording = recording
+        recordingScope.launch { recording.record(snapshot) }.invokeOnCompletion { error ->
+            if (error != null) {
+                if (error !is CancellationException) LOG.warn("Background scope recording failed", error)
+                recording.fail("Background recording ended unexpectedly.")
+            }
+        }
+        return started
+    }
+
+    @Synchronized
+    fun listRecordings(): List<ScopeMcpRecordingOverview> {
+        requireEnabled()
+        val rows = recordings.values.toList().asReversed().map {
+            val status = it.status
+            ScopeMcpRecordingOverview(status.recordingId, status.state)
+        }
+        return triggers.values.toList().asReversed().map {
+            val status = it.status
+            ScopeMcpRecordingOverview(status.recordingId, status.state)
+        } + rows
+    }
+
+    @Synchronized
+    fun recordingStatus(id: String): Any = if (id.startsWith("trigger-")) trigger(id).status else recording(id).status
+
+    @Synchronized
+    fun cancelRecording(id: String): Any = if (id.startsWith("trigger-")) trigger(id).cancel() else recording(id).cancel()
+
+    @Synchronized
+    fun armTrigger(
+        initial: ScopeMcpFrame, ids: List<String>, request: ScopeMcpTriggerRequest,
+        exportCsv: Boolean, snapshot: () -> ScopeMcpFrame,
+    ): ScopeMcpTriggerStatus {
+        requireEnabled()
+        requireCaptureSlot()
+        val trigger = ScopeMcpTriggeredCapture(initial, ids, request, exportCsv)
+        val started = trigger.status
+        if (triggers.size >= MAX_CAPTURES) triggers.remove(triggers.keys.first())
+        triggers[started.recordingId] = trigger
+        activeTrigger = trigger
+        recordingScope.launch {
+            trigger.record(snapshot) { capture ->
+                synchronized(this@EmbeddedMonitorMcpAccess) {
+                    if (!enabled || triggers[started.recordingId] !== trigger) throw CancellationException("Trigger access revoked")
+                    keep(capture)
+                }
+            }
+        }.invokeOnCompletion { error ->
+            if (error != null) {
+                if (error !is CancellationException) LOG.warn("Background scope trigger failed", error)
+                trigger.fail()
+            }
+        }
+        return started
+    }
+
+    private fun trigger(id: String): ScopeMcpTriggeredCapture {
+        requireEnabled()
+        return requireNotNull(triggers[id]) { "Trigger is unavailable. Use embedded_scope_status to list recent recordings." }
+    }
+
+    private fun recording(id: String): ScopeMcpRecording {
+        requireEnabled()
+        return requireNotNull(recordings[id]) { "Recording is unavailable. Use embedded_scope_status to list recent recordings." }
+    }
+
     suspend fun collectTimedCapture(block: suspend () -> ScopeMcpFrame): ScopeMcpFrame {
-        require(timedCaptureRunning.compareAndSet(false, true)) { "A timed scope capture is already running in this project." }
+        acquireCapture()
         try {
             return block()
         } finally {
@@ -53,7 +151,36 @@ internal class EmbeddedMonitorMcpAccess(project: Project) {
         }
     }
 
+    @Synchronized
+    private fun acquireCapture() {
+        requireEnabled()
+        requireCaptureSlot()
+        timedCaptureRunning.set(true)
+    }
+
+    private fun requireCaptureSlot() {
+        require(!timedCaptureRunning.get() && activeRecording?.active != true && activeTrigger?.active != true) {
+            "A timed scope capture is already running in this project."
+        }
+    }
+
+    private fun clearCaptures() {
+        captures.clear()
+        activeRecording?.cancel()
+        recordings.clear()
+        activeTrigger?.cancel()
+        triggers.clear()
+    }
+
+    @Synchronized
+    override fun dispose() {
+        enabled = false
+        clearCaptures()
+        recordingScope.cancel()
+    }
+
     companion object {
+        private val LOG = Logger.getInstance(EmbeddedMonitorMcpAccess::class.java)
         private const val ACCESS_PROPERTY = "embedded.monitor.mcp.read.enabled"
         private const val DEFAULT_ENABLED = true
         private const val MAX_CAPTURES = 3

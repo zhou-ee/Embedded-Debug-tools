@@ -183,12 +183,33 @@ python package.py
 
 | 工具 | 用途 |
 | --- | --- |
-| `embedded_scope_status` | 查询当前数据流 ID、通道 ID、保留时间范围和累计丢样计数。 |
+| `embedded_scope_status` | 查询当前数据流 ID、通道 ID、保留时间范围、累计丢样计数和最近的后台录制。传入 `recordingId` 查看进度、CSV 和质量报告。 |
 | `embedded_scope_read` | 查询极值、时间和缺样情况，可附带原始点。实时分析用 `nextAfterNs` 作下一次请求的 `afterNs`。指定了结束时间时，检查 `requestedEndReached` 确认是否已经采到该时间。 |
-| `embedded_scope_capture` | 固定已保留的区间，或等待 1–30 秒的新数据。每个项目在内存中保存最近三段，每段最多八个通道、每通道 32,000 点。可选导出完整 CSV，MCP 返回文件路径、点数和摘要。 |
+| `embedded_scope_capture` | 固定历史区间或同步抓取 1–30 秒。设 `background=true` 可录制 1–300 秒并立即返回 `recordingId`，设 `cancelRecordingId` 可取消。后台录制逐批写入 CSV。 |
 | `embedded_watch_read` | 读取实时监视中已缓存的标量。暂停、断开或关闭自动刷新时，缓存值可能是旧值。 |
 
-CSV 写到运行 CLion 的计算机的临时目录，保留示波采样时间线的原始纳秒时间戳，并标注缺口和无符号回绕。连续观测时，客户端也可以分批查询增量。采集启停和目标调试继续在 IDE 中控制。
+后台录制期间，客户端可以断开并重新连接。只要 CLion 工程和示波数据流仍在运行，录制就会继续。手动取消或数据流中断时，已完整写入的行仍可获取。工程保留最近三个后台任务的状态。同步抓取和历史快照每通道最多 32,000 点。CSV 位于运行 CLion 的计算机的临时目录，保留原始纳秒时间戳、缺口和无符号回绕。
+
+质量报告逐通道给出有效点、缺值、非有限值、实测采样率、最大间隔和前 16 个缺口的位置。录制期间的链路计数按插件观察时刻取差值，计数覆盖整个示波引擎。历史区间可以核对样本质量，链路计数差值仍为空。
+
+#### 波形触发与暂停现场
+
+1. 在示波器中开始采样，然后调用 `embedded_scope_capture`，传入 `streamId`、`channelIds` 和 `trigger`。例如 `"trigger": {"channelId":"1","threshold":10,"edge":"RISING","beforeMs":1000,"afterMs":1000,"waitSeconds":30}`。通道 ID 从状态查询取得。支持上升沿、下降沿和任意方向，设 `exportCsv=true` 可同时导出。
+2. 用 `embedded_scope_status(recordingId)` 查询触发和结果。返回的 `captureId` 可用于读取触发前后的波形。若先暂停调试或采集提前结束，任务可返回已采到的区间和中断原因。
+3. 在 CLion 暂停后查询 `debugPause`，对对应原生调试会话读取调用栈、CPU 寄存器或 SVD 外设寄存器。CLion 2026.3 还可通过 `xdebug_read_freertos_objects` 读取 FreeRTOS 对象。暂停仍有效时，在 `embedded_scope_capture` 单独传入 `attachSnapshot`，其中包含 `captureId`、`pauseId`、原生工具名 `tool` 和该工具的 JSON 对象 `result`。
+4. 用 `embedded_scope_status(captureId)` 查看关联结果。时间差以暂停事件到达插件时最后收到的采样点为参照。客户端提供的现场结果按工具名保存，每项最多 32,768 个字符。
+
+#### 统计与预览
+
+示波器工具栏的 **统计** 打开最近 2 秒的可见通道统计。选择通道查看保峰预览。多选两个通道后可以估算表中第二个通道相对第一个通道的延迟。MCP 客户端可在 `embedded_scope_read` 指定 `includeStatistics=true` 和 `previewBuckets=64`，对所选时间窗计算均值、总体标准差和线性漂移斜率，并返回每桶实际最小和最大点。统计与预览覆盖所选时间窗，原始点分页可单独使用。
+
+两个通道可以用 `lagMaxSamples` 估算相对延迟。结果给出相关系数、实际比较的连续区间和重叠点数，正延迟表示第二个通道滞后。均值、漂移和延迟按双精度计算，原始 64 位整数和预览极值保留精确十进制值。
+
+#### MCP 调试授权
+
+**设置 → 工具 → Embedded Monitor** 提供启动调试、执行控制和断点、写入变量和求值三个独立开关，默认关闭，适用于同一 CLion 实例中的所有工程。它们过滤相应的 CLion 原生 `xdebug_*` 工具。若客户端也配置了工具白名单或逐次确认，仍会应用客户端的规则。CLion 原生设置可进一步限制工具。 [CLion 原生调试工具](https://www.jetbrains.com/help/clion/agentic-debugging.html)
+
+CLion 2026.3 的进程附加归入启动调试授权，批量断点、断点静音和数据断点的修改归入执行控制和断点授权。
 
 ---
 

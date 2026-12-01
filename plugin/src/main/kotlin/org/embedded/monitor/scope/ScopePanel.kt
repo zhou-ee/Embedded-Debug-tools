@@ -25,6 +25,9 @@ import org.embedded.monitor.core.ScopeWaveformPanel
 import org.embedded.monitor.core.ScopeXAxis
 import org.embedded.monitor.core.SCOPE_LANE_COUNT
 import org.embedded.monitor.core.ValueFormat
+import org.embedded.monitor.mcp.ScopeMcpBounds
+import org.embedded.monitor.mcp.ScopeMcpData
+import org.embedded.monitor.mcp.ScopeMcpRange
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
 import org.embedded.monitor.settings.ScopeFrequencyField
 import java.awt.BasicStroke
@@ -94,6 +97,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private val stopButton = JButton("")
     private val clearButton = JButton("")
     private val exportButton = JButton("")
+    private val statisticsButton = JButton("统计")
     private val actualRateLabel = JBLabel("0 Hz")
     private val droppedLabel = JBLabel("")
 
@@ -323,6 +327,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         autoRangeButton.addActionListener { waveform.setAutoRange(autoRangeButton.isSelected) }
         gridButton.addActionListener { waveform.setGrid(gridButton.isSelected) }
         exportButton.addActionListener { exportCsv() }
+        statisticsButton.addActionListener { showStatistics() }
         displayModeCombo.addActionListener {
             waveform.setDisplayMode(when (displayModeCombo.selectedIndex) {
                 1 -> ScopeWaveformPanel.DisplayMode.SCATTER
@@ -407,6 +412,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         exportButton.icon = AllIcons.ToolbarDecorator.Export
         exportButton.toolTipText = "导出 CSV"
         exportButton.preferredSize = btnDim
+        statisticsButton.toolTipText = "查看最近 2 秒的通道统计与保峰预览"
+        statisticsButton.accessibleContext.accessibleName = "示波统计与预览"
 
         actualRateLabel.font = JBFont.label().deriveFont(10.5f)
         droppedLabel.font = JBFont.label().deriveFont(10.5f)
@@ -428,6 +435,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar.add(separator())
         bar.add(separator())
         bar.add(exportButton)
+        bar.add(statisticsButton)
 
         bar2.add(JBLabel("数据源").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar2.add(scopeSourceCombo)
@@ -1041,6 +1049,39 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             return
         }
         waveform.setValuePerDivision(value, lane)
+    }
+
+    private fun showStatistics() {
+        val variables = service.scopeVariables.filter { it.visible && it.resolved }.associateBy { it.channelId.toString() }
+        val app = ApplicationManager.getApplication()
+        statisticsButton.isEnabled = false
+        app.executeOnPooledThread {
+            try {
+                val frame = service.scopeMcpFrame(variables.keys)
+                val channels = frame.channels.filter { it.resolved && !it.xAxis && it.latestNs != null }
+                val latest = channels.mapNotNull { it.latestNs }.maxOrNull()
+                val bounds = latest?.let {
+                    ScopeMcpBounds(maxOf(it - 2_000_000_000L, channels.mapNotNull { c -> c.oldestNs }.min()), it)
+                }
+                val rows = if (bounds == null) emptyList() else channels.chunked(ScopeMcpData.MAX_CHANNELS).flatMap { batch ->
+                    ScopeMcpData.read(frame, batch.map { it.id }, ScopeMcpRange(bounds.fromNs, bounds.toNs), rawLimit = null,
+                        includeStatistics = true, previewBuckets = 64).channels
+                }
+                val selectedChannels = if (bounds == null) emptyMap() else {
+                    val range = ScopeMcpRange(bounds.fromNs, bounds.toNs)
+                    channels.associate { channel ->
+                        channel.id to channel.copy(samples = range.select(channel.samples, bounds.fromNs, bounds.toNs).toList())
+                    }
+                }
+                app.invokeLater {
+                    if (disposed || project.isDisposed) return@invokeLater
+                    if (bounds == null) Messages.showInfoMessage(project, "可见通道暂无采样数据。", "示波统计与预览")
+                    else ScopeStatisticsDialog(project, rows, variables, bounds, selectedChannels).show()
+                }
+            } finally {
+                app.invokeLater { if (!disposed) statisticsButton.isEnabled = true }
+            }
+        }
     }
 
     private fun exportCsv() {

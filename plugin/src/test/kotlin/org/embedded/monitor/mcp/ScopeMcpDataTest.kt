@@ -1,5 +1,6 @@
 package org.embedded.monitor.mcp
 
+import kotlinx.coroutines.runBlocking
 import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.SampleSeries
 import org.embedded.monitor.core.ValueFormat
@@ -105,6 +106,59 @@ class ScopeMcpDataTest {
             assertEquals(30_000, channel.samples.size)
             assertTrue(channel.samples.withIndex().all { (index, point) -> point.timestampNanos == (index + 1) * period })
         }
+        for (report in checkNotNull(saved.quality).channels) {
+            assertEquals(30_000, report.validSamples)
+            assertEquals(1000.0, checkNotNull(report.observedRateHz), 1e-9)
+            assertEquals(period, report.maxIntervalNs)
+            assertEquals(0, report.gapCount)
+        }
+    }
+
+    @Test
+    fun `background cursor streams 60 seconds across a short rolling buffer`() {
+        val period = 1_000_000L
+        val ring = SampleSeries(chunkSize = 128)
+        fun snapshot(): ScopeMcpFrame {
+            val points = ring.freeze()
+            return frame(ScopeMcpChannel("1", "counter", ValueFormat.I32, false, true, points.first().timestampNanos,
+                points.last().timestampNanos, points, ring.evictedThroughNs))
+        }
+        ring.append(sample(0, 0), capacity = 1024)
+        val capture = ScopeMcpCaptureWindow(snapshot(), listOf("1"), seconds = 60)
+        val csv = StringWriter()
+        val writer = ScopeMcpCsv.Stream(csv, capture.channels)
+        repeat(60_000) { i ->
+            ring.append(sample((i + 1) * period, i.toLong()), capacity = 1024)
+            if ((i + 1) % 200 == 0) capture.consume(snapshot(), writer::append)
+        }
+        assertTrue(capture.complete)
+        assertEquals(60_000, writer.rowCount)
+        val rows = csv.toString().lineSequence().filter { it.isNotEmpty() }.drop(1).toList()
+        assertTrue(rows.withIndex().all { (i, row) -> row.substringBefore(',').toLong() == (i + 1) * period })
+    }
+
+    @Test
+    fun `quality reports timestamp gaps and invalid values separately from engine counters`() {
+        val first = frame(channel("1", ValueFormat.F32, sample(0, 0))).copy(
+            missingChannelSamples = 10, transportLostSamples = 3, transportSequenceObserved = true, targetDroppedFrames = 8,
+        )
+        val second = first.copy(missingChannelSamples = 12, transportLostSamples = 4, targetDroppedFrames = 0)
+        val quality = ScopeMcpQualityAccumulator(first.channels)
+        val channel = first.channels.single()
+        quality.append(listOf(channel.copy(samples = listOf(sample(1_000_000, 0), sample(2_000_001, null)))), 1_000_000)
+        quality.append(listOf(channel.copy(samples = listOf(sample(4_000_000, Float.NaN.toRawBits().toLong())))), 1_000_000)
+        val report = quality.report(ScopeMcpLossObservation.between(first, second))
+        val local = report.channels.single()
+        assertEquals(1, local.validSamples)
+        assertEquals(1, local.missingValues)
+        assertEquals(1, local.nonFiniteValues)
+        assertEquals(1_999_999L, local.maxIntervalNs)
+        assertEquals(listOf(ScopeMcpGap(2_000_001, 4_000_000)), local.firstGaps)
+        val delta = checkNotNull(report.observedCounterDeltas)
+        assertEquals(2L, delta.engineMissingChannelSamples)
+        assertEquals(1L, delta.transportLostSamples)
+        assertNull(delta.targetDroppedFrames)
+        assertNull(ScopeMcpLossObservation.between(first, second.copy(transportSequenceObserved = false))?.transportLostSamples)
     }
 
     @Test
@@ -134,6 +188,62 @@ class ScopeMcpDataTest {
             ),
             csv.toString().trimEnd().lines(),
         )
+    }
+
+    @Test
+    fun `statistics cover the full interval and peak preview carries omitted discontinuities`() {
+        val channel = channel("1", ValueFormat.I32,
+            sample(0, 0), sample(1_000_000_000, 10), sample(1_500_000_000, null), sample(2_000_000_000, 20))
+        val read = ScopeMcpData.read(frame(channel), listOf("1"), ScopeMcpRange(0, 2_000_000_000),
+            rawLimit = 1, includeStatistics = true, previewBuckets = 1).channels.single()
+        val stats = checkNotNull(read.statistics)
+        assertEquals(1, read.summary.points)
+        assertEquals(3, stats.finitePoints)
+        assertEquals(10.0, checkNotNull(stats.mean), 1e-12)
+        assertEquals(kotlin.math.sqrt(200.0 / 3), checkNotNull(stats.populationStdDev), 1e-12)
+        assertEquals(10.0, checkNotNull(stats.driftPerSecond), 1e-12)
+        assertEquals(listOf(0, 20), read.preview?.map { it.value })
+        assertTrue(checkNotNull(read.preview).last().gapBefore)
+
+        val unsigned = channel("2", ValueFormat.U64, sample(0, -2), sample(1, -1), sample(2, -3))
+        val preview = ScopeMcpAnalysis.preview(unsigned, ScopeMcpBounds(0, 2), 1)
+        assertEquals(listOf("18446744073709551615", "18446744073709551613"), preview.map { it.value })
+    }
+
+    @Test
+    fun `lag detects a known three sample delay and declines a constant signal`() {
+        val random = kotlin.random.Random(77)
+        val source = List(64) { random.nextInt(-1000, 1001).toLong() }
+        val reference = channel("1", ValueFormat.I32, *source.mapIndexed { i, v -> sample(i * 1_000_000L, v) }.toTypedArray())
+        val delayed = channel("2", ValueFormat.I32, *source.indices.map { i ->
+            sample(i * 1_000_000L, source.getOrNull(i - 3), gap = i == 4)
+        }.toTypedArray())
+        val lag = ScopeMcpAnalysis.lag(reference, delayed, maxLagSamples = 8)
+        assertEquals(3_000_000L, lag.lagNs)
+        assertEquals(1.0, checkNotNull(lag.correlation), 1e-10)
+        assertEquals(4_000_000L, lag.fromNs)
+        val constant = delayed.copy(samples = delayed.samples.map { it.copy(rawBits = 4) })
+        assertNull(ScopeMcpAnalysis.lag(reference, constant, 8).lagNs)
+    }
+
+    @Test
+    fun `pausing during the post trigger interval preserves the crossing and captured prefix`() {
+        val id = "1"
+        val initial = frame(channel(id, ValueFormat.I32, sample(10_000_000, 1))).copy(nominalPeriodNs = 1_000_000)
+        val next = initial.copy(channels = listOf(channel(id, ValueFormat.I32,
+            sample(10_000_000, 1), sample(11_000_000, 5), sample(12_000_000, 4))))
+        val recorder = ScopeMcpTriggeredCapture(initial, listOf(id),
+            ScopeMcpTriggerRequest(id, 4.0, beforeMs = 1, afterMs = 10), exportCsv = false)
+        var polls = 0
+        var saved: ScopeMcpFrame? = null
+        runBlocking {
+            recorder.record(snapshot = { if (++polls == 1) next else next.copy(paused = true) }, publish = { saved = it })
+        }
+        assertEquals("partial", recorder.status.state)
+        val capture = checkNotNull(saved)
+        assertEquals(ScopeMcpBounds(10_000_000, 12_000_000), capture.captureBounds)
+        assertEquals(11_000_000L, capture.crossing?.point?.timeNs)
+        assertEquals(listOf(1L, 5L, 4L), capture.channels.single().samples.map { it.rawBits })
     }
 
     private fun frame(vararg channels: ScopeMcpChannel) =

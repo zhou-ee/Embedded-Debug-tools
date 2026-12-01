@@ -9,6 +9,8 @@ import com.intellij.util.ui.FormBuilder
 import org.embedded.monitor.agent.AgentService
 import org.embedded.monitor.cmake.OpenOcdConfigReader
 import org.embedded.monitor.mcp.EmbeddedMonitorMcpAccess
+import org.embedded.monitor.mcp.McpDebugPermission
+import org.embedded.monitor.mcp.McpDebugPermissions
 import javax.swing.DefaultComboBoxModel
 import javax.swing.JComboBox
 import javax.swing.JComponent
@@ -36,6 +38,12 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
     private var rateSource = "swd"
     private val watchFreqCombo = com.intellij.openapi.ui.ComboBox(EmbeddedMonitorSettings.VALID_WATCH_FREQS.map { "$it Hz" }.toTypedArray())
     private val mcpAccessCheck = JBCheckBox("允许 MCP 客户端只读访问本项目的示波和实时监视数据")
+    private val mcpDebugChecks = mapOf(
+        McpDebugPermission.START to JBCheckBox("允许启动调试（运行配置可能烧录固件）"),
+        McpDebugPermission.CONTROL to JBCheckBox("允许执行控制和断点操作（暂停、恢复、单步、停止）"),
+        McpDebugPermission.WRITE to JBCheckBox("允许写入目标变量和求值（表达式可能调用目标函数）"),
+    )
+    private var loadedDebugPermissions = emptySet<McpDebugPermission>()
     private val elfOverrideField = JBTextField(360)
     private val elfAutoCheck = JBCheckBox("自动从 CLion 构建路径探测 ELF（CMake File API / 构建目录扫描）", true)
     private val detectedLabel = JBLabel("")
@@ -62,7 +70,10 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             .addLabeledComponent("SWD 时钟 (Hz)：", speedSpinner)
             .addLabeledComponent("示波采样率 (Hz)：", scopeFrequency)
             .addLabeledComponent("实时变量刷新率：", watchFreqCombo)
+            .addSeparator()
             .addComponentToRightColumn(mcpAccessCheck)
+            .addComponentToRightColumn(JBLabel("MCP 调试授权 · 适用于此 CLion 实例中的所有项目"))
+            .apply { mcpDebugChecks.values.forEach { addComponentToRightColumn(it) } }
             .addSeparator()
             .addLabeledComponent("ELF 路径覆盖：", elfOverrideField)
             .addComponentToRightColumn(elfAutoCheck)
@@ -116,6 +127,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         scopeFrequency.showRate(rateSource, settings.scopeFrequency(rateSource))
         watchFreqCombo.selectedItem = "${EmbeddedMonitorSettings.snapWatchFreq(s.watchRefreshFreq)} Hz"
         mcpAccessCheck.isSelected = EmbeddedMonitorMcpAccess.getInstance(project).isEnabled()
+        loadDebugPermissions()
         elfOverrideField.text = s.elfOverride
         elfAutoCheck.isSelected = s.elfAuto
     }
@@ -139,6 +151,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             // 两侧都过 snapWatchFreq 归一，避免存量非法值导致"应用"按钮永久点亮
             currentSelectedWatchFreq != EmbeddedMonitorSettings.snapWatchFreq(s.watchRefreshFreq) ||
             mcpAccessCheck.isSelected != EmbeddedMonitorMcpAccess.getInstance(project).isEnabled() ||
+            selectedDebugPermissions() != loadedDebugPermissions ||
             elfOverrideField.text != s.elfOverride ||
             elfAutoCheck.isSelected != s.elfAuto
     }
@@ -151,6 +164,12 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         val oldPausePolling = settings.pausePollingOnBreakpoint
         val oldWatchFreq = settings.watchRefreshFreq
         EmbeddedMonitorMcpAccess.getInstance(project).setEnabled(mcpAccessCheck.isSelected)
+        val selected = selectedDebugPermissions()
+        if (selected != loadedDebugPermissions) {
+            val current = McpDebugPermissions.enabled.value
+            McpDebugPermissions.setEnabled((current - (loadedDebugPermissions - selected)) + (selected - loadedDebugPermissions))
+        }
+        loadDebugPermissions()
         val newElfOverride = elfOverrideField.text.trim()
         val newElfAuto = elfAutoCheck.isSelected
         settings.update { s ->
@@ -190,6 +209,13 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
     override fun reset() {
         applyFromSettings()
         refreshDetectedLabelAsync()
+    }
+
+    private fun selectedDebugPermissions() = mcpDebugChecks.filterValues { it.isSelected }.keys
+
+    private fun loadDebugPermissions() {
+        loadedDebugPermissions = McpDebugPermissions.enabled.value
+        mcpDebugChecks.forEach { (permission, check) -> check.isSelected = permission in loadedDebugPermissions }
     }
 
     override fun disposeUIResources() {

@@ -165,12 +165,31 @@ The output zip packages will be generated inside the `release/` folder.
 
 Projects allow read-only access by default. Change the project's preference under **Settings → Tools → Embedded Monitor**. Connect your client through CLion's bundled MCP Server, then start sampling in EmbeddedScope. In your client, ask to analyze the last few seconds or to check for changes as samples arrive. The client can send the selected data to its configured model. [CLion MCP Server](https://www.jetbrains.com/help/clion/mcp-server.html)
 
-- `embedded_scope_status` lists channels, stream ID, retained bounds, and cumulative loss counts.
+- `embedded_scope_status` lists channels, retained bounds, cumulative loss counts, and recent background recordings. Pass `recordingId` to retrieve progress, CSV, and interval quality.
 - `embedded_scope_read` returns extrema, data quality, and optional paginated raw points. For live analysis, pass `nextAfterNs` as the next request's `afterNs`.
-- `embedded_scope_capture` saves history or collects 1–30 seconds of upcoming samples. Set `exportCsv=true` to get the path to a full-resolution CSV on the machine running CLion. A project keeps up to three in-memory captures, each with up to 32,000 points per channel.
+- `embedded_scope_capture` saves history or collects 1–30 seconds synchronously. Set `background=true` and `durationSeconds` (1–300) to stream a local CSV and get a recording ID immediately. Use `cancelRecordingId` to stop the recording. A background recording continues across MCP reconnects while its project and scope stream stay active.
 - `embedded_watch_read` returns cached scalar Live Watch values.
 
 Scope queries use the acquisition timeline in nanoseconds. A channel used as the chart X axis remains queryable with its original values and wrap count. Keep acquisition and target controls in the IDE.
+
+#### Threshold captures and paused debugger evidence
+
+1. Start sampling in EmbeddedScope. Arm a threshold capture with `embedded_scope_capture`, `streamId`, `channelIds`, and a `trigger` object such as `{"channelId":"1","threshold":10,"edge":"RISING","beforeMs":1000,"afterMs":1000,"waitSeconds":30}`. Use a channel ID from status. Falling and either-edge triggers are also available. Set `exportCsv=true` to save the waveform locally.
+2. Use `embedded_scope_status(recordingId)` to get the resulting `captureId`, timing, and any partial-window reason. Read the waveform with `embedded_scope_read`.
+3. After the debugger pauses, get the current `debugPause` from live scope status. Read stacks, CPU registers, or SVD registers through the native tools. CLion 2026.3 also provides `xdebug_read_freertos_objects`. While the same pause remains active, call `embedded_scope_capture` with only `attachSnapshot`. Supply the `captureId`, `pauseId`, native tool name in `tool`, and its JSON object in `result`.
+4. Use `embedded_scope_status(captureId)` to retrieve the attached results. The reported offset compares the trigger sample with the latest scope sample received at the CLion pause event. Client-supplied evidence is stored by native tool name and capped at 32,768 characters per result.
+
+#### Statistics and preview
+
+Use **Statistics** in the scope toolbar for a snapshot of the latest two seconds of visible channels. Select a channel for its preview, or select two to estimate their delay in table order. MCP clients can request `includeStatistics=true` for mean, population standard deviation, and linear drift per second. Set `previewBuckets` to return the actual minimum and maximum in each time bucket, with gap flags. Statistics and previews cover the requested range independently of raw point pagination.
+
+Use `lagMaxSamples` with two ordered channels for a correlation-based lag estimate. A positive value means the second channel follows the first. The result includes the contiguous interval used, overlap, and correlation. These statistics use double precision, while raw 64-bit integers and preview extrema retain exact decimal values.
+
+#### MCP debugger permissions
+
+**Settings → Tools → Embedded Monitor** has three independent switches for starting a session, controlling execution and breakpoints, and writing variables or evaluating expressions. They default to off and apply to the native `xdebug_*` tools across projects in the current CLion instance. Client allowlists, approval prompts, and native MCP Server tool restrictions also apply. [CLion agentic debugging](https://www.jetbrains.com/help/clion/agentic-debugging.html)
+
+In CLion 2026.3, attaching to a process uses the session-start permission. Batch breakpoint edits, breakpoint muting, and data-breakpoint changes use the execution and breakpoint permission.
 
 ---
 

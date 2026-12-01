@@ -20,6 +20,9 @@
 
     <depends>com.intellij.modules.platform</depends>
     <depends optional="true" config-file="embedded-monitor-mcp.xml">com.intellij.mcpServer</depends>
+    <dependencies>
+        <module name="intellij.platform.debugger"/>
+    </dependencies>
 
     <extensions defaultExtensionNs="com.intellij">
         <toolWindow id="EmbeddedLiveWatch" anchor="right" factoryClass="org.embedded.monitor.watch.LiveWatchToolWindowFactory"

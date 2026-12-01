@@ -1,5 +1,6 @@
 <idea-plugin>
     <extensions defaultExtensionNs="com.intellij">
         <mcpServer.mcpToolset implementation="org.embedded.monitor.mcp.EmbeddedMonitorMcpTools"/>
+        <mcpServer.mcpToolFilterProvider implementation="org.embedded.monitor.mcp.McpDebugToolFilter" order="last"/>
     </extensions>
 </idea-plugin>

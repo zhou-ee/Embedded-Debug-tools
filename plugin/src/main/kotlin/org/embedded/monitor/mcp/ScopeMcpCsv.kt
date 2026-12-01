@@ -26,26 +26,48 @@ internal object ScopeMcpCsv {
 
     /** Each timestamp is written once. Missing values stay empty and timestamps are never synthesized. */
     internal fun write(writer: Writer, channels: List<ScopeMcpChannel>): Pair<Int, Long> {
-        val pending = PriorityQueue<Cursor>(compareBy { it.sample.timestampNanos })
-        channels.forEachIndexed { index, channel ->
-            if (channel.samples.isNotEmpty()) pending.add(Cursor(index, channel.samples))
-        }
-        val origin = checkNotNull(pending.peek()).sample.timestampNanos
-        val labels = channels.map { it.name }
-        writer.write((listOf("scope_time_ns", "time_s") + labels + labels.map { "$it.gap_before" } +
-            channels.filter { it.format.isUnsigned }.map { "${it.name}.unsigned_wraps" }).joinToString(",") { quote(it) })
-        writer.write("\n")
-        val row = arrayOfNulls<ScopeSample>(channels.size)
+        val stream = Stream(writer, channels)
+        stream.append(channels)
+        return stream.rowCount to checkNotNull(stream.originNs)
+    }
+
+    /** Shares the historical CSV layout while writing bounded batches in timeline order. */
+    internal class Stream(private val writer: Writer, private val channels: List<ScopeMcpChannel>) {
+        private val row = arrayOfNulls<ScopeSample>(channels.size)
+        var originNs: Long? = null
+            private set
         var rowCount = 0
-        while (pending.isNotEmpty()) {
-            val timestamp = pending.peek().sample.timestampNanos
-            row.fill(null)
-            while (pending.peek()?.sample?.timestampNanos == timestamp) {
-                val cursor = pending.remove()
-                row[cursor.channel] = cursor.sample
-                cursor.index++
-                if (cursor.index < cursor.samples.size) pending.add(cursor)
+            private set
+
+        init {
+            val labels = channels.map { it.name }
+            val headers = listOf("scope_time_ns", "time_s") + labels + labels.map { "$it.gap_before" } +
+                channels.filter { it.format.isUnsigned }.map { "${it.name}.unsigned_wraps" }
+            writer.write(headers.joinToString(",") { quote(it) } + "\n")
+        }
+
+        fun append(batch: List<ScopeMcpChannel>) {
+            val pending = PriorityQueue<Cursor>(compareBy { it.sample.timestampNanos })
+            batch.forEachIndexed { index, channel ->
+                if (channel.samples.isNotEmpty()) pending.add(Cursor(index, channel.samples))
             }
+            val origin = originNs ?: pending.peek()?.sample?.timestampNanos ?: return
+            originNs = origin
+            while (pending.isNotEmpty()) {
+                val timestamp = pending.peek().sample.timestampNanos
+                row.fill(null)
+                while (pending.peek()?.sample?.timestampNanos == timestamp) {
+                    val cursor = pending.remove()
+                    row[cursor.channel] = cursor.sample
+                    cursor.index++
+                    if (cursor.index < cursor.samples.size) pending.add(cursor)
+                }
+                writeRow(timestamp, origin)
+                rowCount++
+            }
+        }
+
+        private fun writeRow(timestamp: Long, origin: Long) {
             writer.write("$timestamp,${BigDecimal.valueOf(timestamp - origin, 9).stripTrailingZeros().toPlainString()}")
             channels.forEachIndexed { index, channel ->
                 val raw = row[index]?.rawBits
@@ -56,9 +78,7 @@ internal object ScopeMcpCsv {
                 if (channel.format.isUnsigned) writer.write("," + (row[index]?.unsignedWraps?.toString() ?: ""))
             }
             writer.write("\n")
-            rowCount++
         }
-        return rowCount to origin
     }
 
     private fun quote(value: String): String = if (value.any { it == ',' || it == '"' || it == '\n' || it == '\r' }) {

@@ -1,0 +1,127 @@
+package org.embedded.monitor.scope
+
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.ui.components.JBLabel
+import com.intellij.ui.components.JBScrollPane
+import com.intellij.ui.table.JBTable
+import com.intellij.util.ui.JBUI
+import org.embedded.monitor.core.ScopeSample
+import org.embedded.monitor.core.ScopeVariable
+import org.embedded.monitor.core.ScopeWaveformPanel
+import org.embedded.monitor.mcp.ScopeMcpAnalysis
+import org.embedded.monitor.mcp.ScopeMcpBounds
+import org.embedded.monitor.mcp.ScopeMcpChannel
+import org.embedded.monitor.mcp.ScopeMcpReadChannel
+import java.awt.BorderLayout
+import java.awt.Dimension
+import java.util.Locale
+import javax.swing.JButton
+import javax.swing.JComponent
+import javax.swing.JPanel
+import javax.swing.ListSelectionModel
+import javax.swing.table.DefaultTableModel
+
+internal class ScopeStatisticsDialog(
+    project: Project,
+    private val rows: List<ScopeMcpReadChannel>,
+    private val variables: Map<String, ScopeVariable>,
+    private val sampleBounds: ScopeMcpBounds,
+    private val channels: Map<String, ScopeMcpChannel>,
+) : DialogWrapper(project) {
+    private val plot = ScopeWaveformPanel().apply { displayMode = ScopeWaveformPanel.DisplayMode.SCATTER }
+    private val model = object : DefaultTableModel(arrayOf("通道", "有效点", "最小", "最大", "均值", "标准差", "漂移 / 秒"), 0) {
+        override fun isCellEditable(row: Int, column: Int) = false
+    }
+    private val table = JBTable(model).apply {
+        setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION)
+        accessibleContext.accessibleName = "示波通道统计"
+    }
+    private val lagButton = JButton("估算延迟").apply {
+        isEnabled = false
+        toolTipText = "选择两个通道，计算表中第二个通道相对第一个通道的延迟"
+    }
+    private val lagLabel = JBLabel("选择两个通道可估算延迟")
+
+    init {
+        title = "示波统计与预览"
+        setOKButtonText("关闭")
+        for (row in rows) {
+            val stats = checkNotNull(row.statistics)
+            model.addRow(arrayOf<Any>(row.name, stats.finitePoints, display(row.summary.min?.value), display(row.summary.max?.value),
+                display(stats.mean), display(stats.populationStdDev), display(stats.driftPerSecond)))
+        }
+        table.selectionModel.addListSelectionListener { event ->
+            if (!event.valueIsAdjusting) {
+                lagButton.isEnabled = table.selectedRowCount == 2
+                lagLabel.text = "选择两个通道可估算延迟"
+                if (table.selectedRow >= 0) draw(rows[table.selectedRow])
+            }
+        }
+        lagButton.addActionListener { estimateLag() }
+        table.setRowSelectionInterval(0, 0)
+        init()
+    }
+
+    override fun createActions() = arrayOf(okAction)
+
+    override fun createCenterPanel(): JComponent = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
+        preferredSize = Dimension(JBUI.scale(700), JBUI.scale(470))
+        val span = (sampleBounds.toNs - sampleBounds.fromNs) / 1e9
+        add(JPanel(BorderLayout(0, JBUI.scale(4))).apply {
+            add(JBLabel(String.format(Locale.ROOT, "采样窗口 %.3f 秒 · 预览显示各时间桶的实际极值点", span)), BorderLayout.NORTH)
+            add(JBScrollPane(table).apply { preferredSize = Dimension(0, JBUI.scale(135)) }, BorderLayout.CENTER)
+        }, BorderLayout.NORTH)
+        add(plot, BorderLayout.CENTER)
+        add(JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
+            add(lagButton, BorderLayout.WEST)
+            add(lagLabel, BorderLayout.CENTER)
+        }, BorderLayout.SOUTH)
+    }
+
+    override fun getPreferredFocusedComponent(): JComponent = table
+
+    private fun estimateLag() {
+        val selection = table.selectedRows
+        if (selection.size != 2) return
+        val first = channels.getValue(rows[selection[0]].id)
+        val second = channels.getValue(rows[selection[1]].id)
+        lagButton.isEnabled = false
+        lagLabel.text = "正在估算延迟…"
+        val app = ApplicationManager.getApplication()
+        val modality = ModalityState.stateForComponent(table)
+        app.executeOnPooledThread {
+            val result = ScopeMcpAnalysis.lag(first, second, maxLagSamples = 128)
+            app.invokeLater({
+                if (isDisposed || !selection.contentEquals(table.selectedRows)) return@invokeLater
+                lagButton.isEnabled = true
+                val lag = result.lagNs
+                lagLabel.text = if (lag == null) "无法估算，需要连续同步采样和有变化的信号。"
+                else String.format(Locale.ROOT, "%s 相对 %s：%+.3f ms · 相关系数 %.3f",
+                    second.name, first.name, lag / 1e6, result.correlation)
+            }, modality)
+        }
+    }
+
+    private fun draw(row: ScopeMcpReadChannel) {
+        val variable = variables.getValue(row.id)
+        val points = checkNotNull(row.preview).mapNotNull { point ->
+            val value = point.value?.toString()?.toFloatOrNull()?.takeIf(Float::isFinite) ?: return@mapNotNull null
+            ScopeSample(point.timeNs - sampleBounds.fromNs, value)
+        }
+        val span = (sampleBounds.toNs - sampleBounds.fromNs) / 1e9
+        plot.clear()
+        plot.setTimePerDivision((span / plot.V_DIVS).coerceAtLeast(0.001))
+        plot.setFrame(mapOf(variable.channelId to points), listOf(variable),
+            xAxis = null, sharedTimeBounds = 0L to (sampleBounds.toNs - sampleBounds.fromNs))
+        plot.repaint()
+    }
+
+    private fun display(value: Any?): String = when (value) {
+        null -> "—"
+        is Double -> String.format(Locale.ROOT, "%.8g", value)
+        else -> value.toString()
+    }
+}

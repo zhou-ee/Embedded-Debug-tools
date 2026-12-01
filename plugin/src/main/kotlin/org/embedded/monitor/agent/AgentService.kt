@@ -19,6 +19,7 @@ import org.embedded.monitor.core.ValueFormat
 import org.embedded.monitor.mcp.ScopeMcpChannel
 import org.embedded.monitor.mcp.ScopeMcpData
 import org.embedded.monitor.mcp.ScopeMcpFrame
+import org.embedded.monitor.mcp.ScopeMcpDebugPause
 import org.embedded.monitor.mcp.WatchMcpFrame
 import org.embedded.monitor.mcp.WatchMcpValue
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
@@ -393,7 +394,10 @@ class AgentService(private val project: Project) : Disposable {
     private val scopeFrames = ScopeFrameState()
     private val scopeMcpRunId = UUID.randomUUID().toString()
     private var scopeMcpEpoch = 0L
+    private var scopeMcpPause: Pair<com.intellij.xdebugger.XDebugSession, ScopeMcpDebugPause>? = null
     private var scopeMcpFirstNanos: Long? = null
+    private var scopeMcpNominalPeriodNs: Long? = null
+    private var scopeMcpSawSequence = false
     internal val scopeFrameStamp: ScopeFrameState.Stamp get() = scopeFrames.stamp
     var scopeCapacity: Int = 50000
     private val scopeSampleCounter = AtomicLong(0)
@@ -1007,6 +1011,7 @@ class AgentService(private val project: Project) : Disposable {
         com.intellij.openapi.util.Disposer.register(this, sessionDisposable)
         session.addSessionListener(object : com.intellij.xdebugger.XDebugSessionListener {
             override fun sessionPaused() {
+                markScopeMcpPause(session)
                 registerDebugTabs(session)
                 confirmDebugFirmwareFromFrame(session)
                 onDebugSessionPaused(session)
@@ -1043,6 +1048,7 @@ class AgentService(private val project: Project) : Disposable {
         // 仅当非刚启动的已有会话在挂载时已明确停在断点上时，才同步暂停态；
         // 刚启动的调试进程（isNewProcess == true）在 GDB 握手/复位阶段绝不误判为用户断点暂停！
         if (!isNewProcess && (session.isPaused || session.isSuspended)) {
+            markScopeMcpPause(session)
             onDebugSessionPaused(session)
         }
     }
@@ -1143,10 +1149,11 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     private fun onDebugSessionBeforeResume(session: com.intellij.xdebugger.XDebugSession) {
-        // 恢复前预留
+        clearScopeMcpPause(session)
     }
 
     private fun onDebugSessionResumed(session: com.intellij.xdebugger.XDebugSession) {
+        clearScopeMcpPause(session)
         isHaltedByDebug = false
         watchHalted = false
         cancelConnectWatchdog()
@@ -1169,6 +1176,7 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     private fun onDebugSessionStopped(session: com.intellij.xdebugger.XDebugSession) {
+        clearScopeMcpPause(session)
         attachedSessions.remove(session)
         val remaining = runCatching {
             com.intellij.xdebugger.XDebuggerManager.getInstance(project)
@@ -2021,6 +2029,10 @@ class AgentService(private val project: Project) : Disposable {
                                     scopeDroppedCounter.addAndGet(dropped.toLong())
                                 }
                             }
+                        }
+                        if (ev.samples.isNotEmpty()) {
+                            scopeMcpNominalPeriodNs = ev.intervalUs?.takeIf { it in 1..1_000_000 }?.let { periodNanos }
+                            if (ev.seq0 != null) scopeMcpSawSequence = true
                         }
                         scopeFrames.samplesChanged()
                     }
@@ -2932,6 +2944,32 @@ class AgentService(private val project: Project) : Disposable {
 
     /** The MCP reader sees only the current binding epoch. Freezing copies tail blocks under the
      * acquisition lock. Searching, statistics and serialization run after the lock is released. */
+    private fun scopeMcpStreamId() = "live-$scopeMcpRunId-$scopeMcpEpoch"
+
+    private fun markScopeMcpPause(session: com.intellij.xdebugger.XDebugSession) = synchronized(bufLock) {
+        scopeMcpPause = session to ScopeMcpDebugPause(
+            java.util.UUID.randomUUID().toString(), scopeMcpStreamId(), System.currentTimeMillis(),
+            lastEmittedTimestampNanos.takeIf { scopeMcpFirstNanos != null && !watchBindingsSuspended },
+            session.sessionName,
+        )
+    }
+
+    private fun clearScopeMcpPause(session: com.intellij.xdebugger.XDebugSession) = synchronized(bufLock) {
+        if (scopeMcpPause?.first === session) scopeMcpPause = null
+    }
+
+    private fun activeScopeMcpPause(): ScopeMcpDebugPause? {
+        val (session, pause) = scopeMcpPause ?: return null
+        return pause.takeIf { pause.streamId == scopeMcpStreamId() && (session.isPaused || session.isSuspended) }
+    }
+
+    internal fun <T> withScopeMcpPause(pauseId: String, action: (ScopeMcpDebugPause) -> T): T = synchronized(bufLock) {
+        val pause = requireNotNull(activeScopeMcpPause()?.takeIf { it.pauseId == pauseId }) {
+            "The requested CLion pause is no longer active. Get the current debugPause from embedded_scope_status."
+        }
+        action(pause)
+    }
+
     internal fun scopeMcpFrame(ids: Set<String>? = null): ScopeMcpFrame = synchronized(bufLock) {
         val firstNs = scopeMcpFirstNanos.takeUnless { watchBindingsSuspended }
         val channels = scopeVariables.asSequence()
@@ -2948,9 +2986,10 @@ class AgentService(private val project: Project) : Disposable {
                     first?.let { series.lastSample()?.timestampNanos }, samples,
                     series?.evictedThroughNs?.takeIf { it >= checkNotNull(firstNs) })
             }.toList()
-        ScopeMcpFrame("live-$scopeMcpRunId-$scopeMcpEpoch", engineState, isScopePaused, settings.scopeSource,
+        ScopeMcpFrame(scopeMcpStreamId(), engineState, isScopePaused, settings.scopeSource,
             currentScopeFreqHz, scopeDroppedCounter.get(), scopeTransportLostCounter.get(), edtScopeTargetDrops,
-            channels, epochStartNs = firstNs)
+            channels, epochStartNs = firstNs, nominalPeriodNs = scopeMcpNominalPeriodNs,
+            transportSequenceObserved = scopeMcpSawSequence, debugPause = activeScopeMcpPause())
     }
 
     /** Install an immutable frame only if no invalidation can race its delivery to the panel. */
@@ -3363,6 +3402,8 @@ class AgentService(private val project: Project) : Disposable {
     private fun resetScopeMcpEpoch() {
         scopeMcpEpoch++
         scopeMcpFirstNanos = null
+        scopeMcpNominalPeriodNs = null
+        scopeMcpSawSequence = false
     }
 
     /** 带宽预警标志：目标/频率变化时重置，同类告警只提示一次 */

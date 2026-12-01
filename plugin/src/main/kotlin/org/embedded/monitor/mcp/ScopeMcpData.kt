@@ -31,12 +31,22 @@ internal data class ScopeMcpFrame(
     val channels: List<ScopeMcpChannel>,
     val captureBounds: ScopeMcpBounds? = null,
     val epochStartNs: Long? = null,
+    val nominalPeriodNs: Long? = null,
+    val transportSequenceObserved: Boolean = false,
+    val quality: ScopeMcpQuality? = null,
+    val crossing: ScopeMcpCrossing? = null,
+    val incident: ScopeMcpIncident? = null,
+    val debugPause: ScopeMcpDebugPause? = null,
 ) {
     fun status() = ScopeMcpStatus(
         id, state, paused, selectedSource, configuredRateHz,
         missingChannelSamples, transportLostSamples, targetDroppedFrames,
         channels.map { ScopeMcpChannelInfo(it.id, it.name, it.format, it.xAxis, it.resolved, it.oldestNs, it.latestNs) },
         captureBounds,
+        quality = quality,
+        crossing = crossing,
+        incident = incident,
+        debugPause = debugPause,
     )
 }
 
@@ -53,6 +63,11 @@ internal data class ScopeMcpStatus(
     val captureBounds: ScopeMcpBounds?,
     val summary: List<ScopeMcpReadChannel>? = null,
     val csv: ScopeMcpCsvExport? = null,
+    val quality: ScopeMcpQuality? = null,
+    val recordings: List<ScopeMcpRecordingOverview>? = null,
+    val crossing: ScopeMcpCrossing? = null,
+    val incident: ScopeMcpIncident? = null,
+    val debugPause: ScopeMcpDebugPause? = null,
 )
 
 internal data class ScopeMcpChannelInfo(
@@ -103,7 +118,9 @@ internal object ScopeMcpData {
         }
         require(window.channels.any { it.samples.isNotEmpty() }) { "No retained samples in that time range." }
         require(!window.retentionClipped) { "Some of the requested data is no longer retained. Use the bounds from embedded_scope_status." }
+        val quality = ScopeMcpQualityAccumulator(window.channels).apply { append(window.channels) }.report()
         return freezeCapture(frame, window.channels, ScopeMcpBounds(checkNotNull(window.fromNs), checkNotNull(window.toNs)))
+            .copy(quality = quality)
     }
 
     fun freezeCapture(frame: ScopeMcpFrame, channels: List<ScopeMcpChannel>, bounds: ScopeMcpBounds): ScopeMcpFrame {
@@ -116,6 +133,7 @@ internal object ScopeMcpData {
                     latestNs = samples.lastOrNull()?.timestampNanos, samples = samples, evictedThroughNs = null)
             },
             captureBounds = bounds,
+            debugPause = null,
         )
     }
 
@@ -125,11 +143,20 @@ internal object ScopeMcpData {
         }
     }
 
-    fun read(frame: ScopeMcpFrame, ids: List<String>, range: ScopeMcpRange, rawLimit: Int?): ScopeMcpRead {
+    fun read(
+        frame: ScopeMcpFrame, ids: List<String>, range: ScopeMcpRange, rawLimit: Int?,
+        includeStatistics: Boolean = false, previewBuckets: Int? = null, lagMaxSamples: Int? = null,
+    ): ScopeMcpRead {
         require(rawLimit == null || rawLimit in 1..MAX_RAW_POINTS_PER_CHANNEL) {
             "rawLimit must be between 1 and $MAX_RAW_POINTS_PER_CHANNEL."
         }
+        require(previewBuckets == null || previewBuckets in 1..64) { "previewBuckets must be between 1 and 64." }
+        require(lagMaxSamples == null || (lagMaxSamples in 1..128 && ids.size == 2)) {
+            "lagMaxSamples must be between 1 and 128 and requires exactly two ordered channel IDs."
+        }
         val window = window(frame, ids, range)
+        val previewBounds = if (window.fromNs != null && window.toNs != null && window.fromNs <= window.toNs)
+            ScopeMcpBounds(window.fromNs, window.toNs) else null
         // Use one timestamp for pagination across channels, including channels with uneven sample counts.
         val pageEnd = rawLimit?.let { limit ->
             window.channels.filter { it.samples.size > limit }.minOfOrNull { it.samples[limit - 1].timestampNanos }
@@ -137,12 +164,17 @@ internal object ScopeMcpData {
         val channels = window.channels.map { channel ->
             val page = pageEnd?.let { end -> channel.samples.takeWhile { it.timestampNanos <= end } } ?: channel.samples
             ScopeMcpReadChannel(channel.id, channel.name, channel.format, channel.xAxis, summarize(page, channel.format),
-                if (rawLimit == null) null else page.map { point(it, channel.format) })
+                if (rawLimit == null) null else page.map { point(it, channel.format) },
+                if (includeStatistics) ScopeMcpAnalysis.statistics(channel) else null,
+                previewBuckets?.let { buckets ->
+                    previewBounds?.let { ScopeMcpAnalysis.preview(channel, it, buckets, frame.nominalPeriodNs) }.orEmpty()
+                })
         }
         val lastSampleNs = channels.mapNotNull { it.summary.lastNs }.maxOrNull()
         // An empty poll keeps its cursor. A complete page advances only through the last sample served.
         return ScopeMcpRead(frame.id, window.fromNs, window.toNs, pageEnd ?: lastSampleNs ?: range.afterNs,
-            pageEnd != null, window.retentionClipped, window.endReached, channels)
+            pageEnd != null, window.retentionClipped, window.endReached, channels,
+            lagMaxSamples?.let { ScopeMcpAnalysis.lag(window.channels[0], window.channels[1], it) })
     }
 
     fun validateChannels(ids: List<String>) {
@@ -220,7 +252,7 @@ internal object ScopeMcpData {
             samples.lastOrNull()?.timestampNanos, min?.let { point(it, format) }, max?.let { point(it, format) })
     }
 
-    private fun compare(a: Long, b: Long, format: ValueFormat): Int = when (format) {
+    internal fun compare(a: Long, b: Long, format: ValueFormat): Int = when (format) {
         ValueFormat.I8 -> a.toByte().compareTo(b.toByte())
         ValueFormat.I16 -> a.toShort().compareTo(b.toShort())
         ValueFormat.I32 -> a.toInt().compareTo(b.toInt())
@@ -230,7 +262,7 @@ internal object ScopeMcpData {
         ValueFormat.F64 -> Double.fromBits(a).compareTo(Double.fromBits(b))
     }
 
-    private fun point(sample: ScopeSample, format: ValueFormat) = ScopeMcpPoint(
+    internal fun point(sample: ScopeSample, format: ValueFormat) = ScopeMcpPoint(
         sample.timestampNanos, sample.rawBits?.let { value(it, format) }, sample.gapBefore,
         sample.unsignedWraps.takeIf { format.isUnsigned },
     )
@@ -256,6 +288,7 @@ internal data class ScopeMcpRead(
     val retentionClipped: Boolean,
     val requestedEndReached: Boolean?,
     val channels: List<ScopeMcpReadChannel>,
+    val lag: ScopeMcpLag? = null,
 )
 
 internal data class ScopeMcpReadChannel(
@@ -265,6 +298,8 @@ internal data class ScopeMcpReadChannel(
     val xAxis: Boolean,
     val summary: ScopeMcpSummary,
     val points: List<ScopeMcpPoint>?,
+    val statistics: ScopeMcpStatistics? = null,
+    val preview: List<ScopeMcpPoint>? = null,
 )
 
 internal data class ScopeMcpSummary(

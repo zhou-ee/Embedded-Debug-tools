@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import org.embedded.monitor.agent.AgentService
 import java.io.IOException
@@ -22,43 +23,86 @@ import java.io.IOException
 class EmbeddedMonitorMcpTools : McpToolset {
     @McpTool(name = "embedded_scope_status", title = "Inspect Embedded Monitor scope")
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
-    @McpDescription("Return the current Embedded Monitor scope stream ID, channel IDs and retained time bounds, pause state, configured rate, and cumulative loss counters. Time is the scope timeline in nanoseconds, even when a variable is used as the chart X axis. No target I/O.")
-    suspend fun scopeStatus(): McpToolCallResult = query { agent, _ ->
-        agent.scopeMcpFrame().status()
+    @McpDescription("Return live scope state, retained bounds, current CLion debugPause and recent recording IDs. With recordingId, return a background recording or threshold trigger status. With captureId, return a saved capture and its optional paused-debug evidence. Scope time is in nanoseconds. No target I/O.")
+    suspend fun scopeStatus(
+        @McpDescription("Optional background recording ID from embedded_scope_capture or the recent recording list.")
+        recordingId: String? = null,
+        @McpDescription("Optional saved capture ID. Return its trigger and attached evidence, when available.")
+        captureId: String? = null,
+    ): McpToolCallResult = query { agent, access ->
+        require(recordingId == null || captureId == null) { "Use either recordingId or captureId." }
+        when {
+            recordingId != null -> access.recordingStatus(recordingId)
+            captureId != null -> access.capture(captureId).status()
+            else -> agent.scopeMcpFrame().status().copy(recordings = access.listRecordings())
+        }
     }
 
     @McpTool(name = "embedded_scope_capture", title = "Save a scope analysis snapshot")
     @McpToolHints(readOnlyHint = FALSE, destructiveHint = FALSE, openWorldHint = FALSE)
-    @McpDescription("Save an immutable scope capture. For requests such as 'capture 30 seconds now', use durationSeconds and call once. For a historical interval use fromNs/toNs (default: latest two seconds). Use exportCsv=true for full-resolution local analysis instead of MCP pagination or putting samples in scripts. Returns capture bounds, per-channel summary, and the CSV path if requested. Keeps the latest three captures; up to 32,000 samples per channel. Does not start or stop the target or change sampling settings.")
+    @McpDescription("Save an immutable scope capture. Use durationSeconds (up to 30) for a synchronous capture or fromNs/toNs for history. Both retain up to 32,000 points per channel. For longer recordings or to return immediately, set background=true and durationSeconds (up to 300). A background task streams to CSV and survives MCP reconnects while the IDE project stays open. Use embedded_scope_status with its recordingId to retrieve progress and the CSV. To cancel a background task, call this tool with only cancelRecordingId. None of these actions change the target or start sampling.")
     suspend fun scopeCapture(
-        @McpDescription("Current streamId from embedded_scope_status. Refresh on stream change.")
-        streamId: String,
-        @McpDescription("One to eight channel IDs from embedded_scope_status.")
-        channelIds: List<String>,
+        @McpDescription("Current streamId from embedded_scope_status. Required when starting a capture.")
+        streamId: String? = null,
+        @McpDescription("One to eight channel IDs from embedded_scope_status. Required when starting a capture.")
+        channelIds: List<String>? = null,
         @McpDescription("Inclusive start on the scope timeline, in nanoseconds.")
         fromNs: Long? = null,
         @McpDescription("Inclusive end on the scope timeline, in nanoseconds. Defaults to latest retained.")
         toNs: Long? = null,
-        @McpDescription("Capture 1–30 seconds of new samples and wait for completion. Use without fromNs/toNs.")
+        @McpDescription("Capture new samples for 1–30 seconds synchronously or 1–300 seconds in background. Use without fromNs/toNs.")
         durationSeconds: Int? = null,
-        @McpDescription("Write all captured samples to a local CSV and return its path. Use this for full-resolution analysis.")
+        @McpDescription("Write a synchronous capture to local CSV. Background recordings always write to CSV.")
         exportCsv: Boolean = false,
+        @McpDescription("Start a background recording and return its ID without waiting. Requires durationSeconds.")
+        background: Boolean = false,
+        @McpDescription("Cancel only this background recording. Any existing complete rows remain available.")
+        cancelRecordingId: String? = null,
+        @McpDescription("Arm a background threshold crossing on an already sampling stream. Provide channelId and numeric threshold, with optional edge (RISING, FALLING or EITHER), beforeMs (0–15000, default 1000), afterMs (0–15000, default 1000), waitSeconds (1–300, default 30). Use streamId and channelIds, with optional exportCsv.")
+        trigger: JsonObject? = null,
+        @McpDescription("Attach a client-collected read-only CLion debugger result to a trigger capture while paused. Supply an object containing captureId, current pauseId, native tool name in tool, and its JSON result object in result. Use this argument alone.")
+        attachSnapshot: JsonObject? = null,
     ): McpToolCallResult = query { agent, access ->
+        val captureOptions = streamId != null || channelIds != null || durationSeconds != null ||
+            fromNs != null || toNs != null || background || exportCsv || trigger != null
+        if (cancelRecordingId != null) {
+            require(!captureOptions && attachSnapshot == null) { "Supply only cancelRecordingId to cancel." }
+            return@query access.cancelRecording(cancelRecordingId)
+        }
+        if (attachSnapshot != null) {
+            require(!captureOptions) { "Supply only attachSnapshot to associate paused evidence." }
+            val evidence = ScopeMcpSnapshotRequest.read(attachSnapshot)
+            return@query agent.withScopeMcpPause(evidence.pauseId) { pause ->
+                access.attachSnapshot(evidence.captureId, pause, evidence.tool, evidence.result)
+            }
+        }
         require(durationSeconds == null || (fromNs == null && toNs == null)) {
             "Use durationSeconds for new samples, or fromNs/toNs for history."
         }
-        val frame = liveFrame(agent, streamId, channelIds)
+        val ids = requireNotNull(channelIds) { "channelIds is required to capture scope data." }
+        val frame = liveFrame(agent, requireNotNull(streamId) { "streamId is required to capture scope data." }, ids)
+        val selectedIds = ids.toSet()
+        if (trigger != null) {
+            require(durationSeconds == null && fromNs == null && toNs == null && !background) {
+                "Trigger capture already runs in the background. Omit durationSeconds, fromNs, toNs and background."
+            }
+            return@query access.armTrigger(frame, ids, ScopeMcpTriggerRequest.read(trigger), exportCsv) { agent.scopeMcpFrame(selectedIds) }
+        }
+        if (background) {
+            val seconds = requireNotNull(durationSeconds) { "Background recording requires durationSeconds." }
+            return@query access.startRecording(frame, ids, seconds) { agent.scopeMcpFrame(selectedIds) }
+        }
         val capture = if (durationSeconds == null) {
-            ScopeMcpData.capture(frame, channelIds, ScopeMcpRange(fromNs, toNs))
+            ScopeMcpData.capture(frame, ids, ScopeMcpRange(fromNs, toNs))
         } else {
             access.collectTimedCapture {
-                ScopeMcpTimedCapture.collect(frame, channelIds, durationSeconds) {
+                ScopeMcpTimedCapture.collect(frame, ids, durationSeconds) {
                     access.requireEnabled()
-                    agent.scopeMcpFrame(channelIds.toSet())
+                    agent.scopeMcpFrame(selectedIds)
                 }
             }
         }
-        val summary = ScopeMcpData.read(capture, channelIds, ScopeMcpRange(null, null), rawLimit = null).channels
+        val summary = ScopeMcpData.read(capture, ids, ScopeMcpRange(null, null), rawLimit = null).channels
         val csv = if (exportCsv) withContext(Dispatchers.IO) {
             try {
                 ScopeMcpCsv.export(capture)
@@ -86,9 +130,16 @@ class EmbeddedMonitorMcpTools : McpToolset {
         afterNs: Long? = null,
         @McpDescription("Maximum 1–128 raw points per channel on a common timestamp page. Omit for summary only. Keep toNs fixed when paging a historical interval.")
         rawLimit: Int? = null,
+        @McpDescription("Compute mean, population standard deviation and linear drift per second over the selected interval using double precision.")
+        includeStatistics: Boolean = false,
+        @McpDescription("Return up to two actual extrema per time bucket in timestamp order, with gap flags. Use 1–64 buckets.")
+        previewBuckets: Int? = null,
+        @McpDescription("Estimate positive-correlation delay of the second channel relative to the first, with a search radius of 1–128 samples. Requires exactly two ordered channels.")
+        lagMaxSamples: Int? = null,
     ): McpToolCallResult = query { agent, access ->
         val frame = if (viewId.startsWith("capture-")) access.capture(viewId) else liveFrame(agent, viewId, channelIds)
-        ScopeMcpData.read(frame, channelIds, ScopeMcpRange(fromNs, toNs, afterNs), rawLimit)
+        ScopeMcpData.read(frame, channelIds, ScopeMcpRange(fromNs, toNs, afterNs), rawLimit,
+            includeStatistics, previewBuckets, lagMaxSamples)
     }
 
     @McpTool(name = "embedded_watch_read", title = "Inspect cached Live Watch values")
