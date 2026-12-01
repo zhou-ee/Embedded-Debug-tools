@@ -8,6 +8,7 @@ import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.FormBuilder
 import org.embedded.monitor.agent.AgentService
 import org.embedded.monitor.cmake.OpenOcdConfigReader
+import org.embedded.monitor.mcp.EmbeddedMonitorMcpAccess
 import javax.swing.DefaultComboBoxModel
 import javax.swing.JComboBox
 import javax.swing.JComponent
@@ -34,6 +35,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
     private val scopeFrequency = ScopeFrequencyField()
     private var rateSource = "swd"
     private val watchFreqCombo = com.intellij.openapi.ui.ComboBox(EmbeddedMonitorSettings.VALID_WATCH_FREQS.map { "$it Hz" }.toTypedArray())
+    private val mcpAccessCheck = JBCheckBox("允许 MCP 客户端只读访问本项目的示波和实时监视数据")
     private val elfOverrideField = JBTextField(360)
     private val elfAutoCheck = JBCheckBox("自动从 CLion 构建路径探测 ELF（CMake File API / 构建目录扫描）", true)
     private val detectedLabel = JBLabel("")
@@ -60,6 +62,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             .addLabeledComponent("SWD 时钟 (Hz)：", speedSpinner)
             .addLabeledComponent("示波采样率 (Hz)：", scopeFrequency)
             .addLabeledComponent("实时变量刷新率：", watchFreqCombo)
+            .addComponentToRightColumn(mcpAccessCheck)
             .addSeparator()
             .addLabeledComponent("ELF 路径覆盖：", elfOverrideField)
             .addComponentToRightColumn(elfAutoCheck)
@@ -112,6 +115,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         rateSource = s.scopeSource
         scopeFrequency.showRate(rateSource, settings.scopeFrequency(rateSource))
         watchFreqCombo.selectedItem = "${EmbeddedMonitorSettings.snapWatchFreq(s.watchRefreshFreq)} Hz"
+        mcpAccessCheck.isSelected = EmbeddedMonitorMcpAccess.getInstance(project).isEnabled()
         elfOverrideField.text = s.elfOverride
         elfAutoCheck.isSelected = s.elfAuto
     }
@@ -134,6 +138,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             scopeFrequency.rateHz != settings.scopeFrequency(rateSource) ||
             // 两侧都过 snapWatchFreq 归一，避免存量非法值导致"应用"按钮永久点亮
             currentSelectedWatchFreq != EmbeddedMonitorSettings.snapWatchFreq(s.watchRefreshFreq) ||
+            mcpAccessCheck.isSelected != EmbeddedMonitorMcpAccess.getInstance(project).isEnabled() ||
             elfOverrideField.text != s.elfOverride ||
             elfAutoCheck.isSelected != s.elfAuto
     }
@@ -144,6 +149,8 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         val oldElfOverride = settings.elfOverride
         val oldElfAuto = settings.elfAuto
         val oldPausePolling = settings.pausePollingOnBreakpoint
+        val oldWatchFreq = settings.watchRefreshFreq
+        EmbeddedMonitorMcpAccess.getInstance(project).setEnabled(mcpAccessCheck.isSelected)
         val newElfOverride = elfOverrideField.text.trim()
         val newElfAuto = elfAutoCheck.isSelected
         settings.update { s ->
@@ -164,7 +171,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             s.elfAuto = newElfAuto
         }
         val svc = runCatching { org.embedded.monitor.agent.AgentService.getInstance(project) }.getOrNull()
-        svc?.setWatchFreq(snappedWatchFreq.toDouble())
+        if (oldWatchFreq != snappedWatchFreq) svc?.setWatchFreq(snappedWatchFreq.toDouble())
         if (scopeFrequency.rateHz != settings.scopeFrequency(rateSource)) {
             if (svc == null) settings.setScopeFrequency(rateSource, scopeFrequency.rateHz)
             else svc.setScopeFreq(scopeFrequency.rateHz, rateSource)

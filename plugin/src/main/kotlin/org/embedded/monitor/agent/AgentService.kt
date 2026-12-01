@@ -16,6 +16,11 @@ import org.embedded.monitor.core.ScopeXAxis
 import org.embedded.monitor.core.ScopeSamples
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ValueFormat
+import org.embedded.monitor.mcp.ScopeMcpChannel
+import org.embedded.monitor.mcp.ScopeMcpData
+import org.embedded.monitor.mcp.ScopeMcpFrame
+import org.embedded.monitor.mcp.WatchMcpFrame
+import org.embedded.monitor.mcp.WatchMcpValue
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
 import org.embedded.monitor.watch.WatchExpressionParser
 import org.embedded.monitor.watch.WatchItem
@@ -27,6 +32,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -385,6 +391,9 @@ class AgentService(private val project: Project) : Disposable {
     private val scopeGapPending = mutableSetOf<Long>()
     private val scopeTargetState = ScopeTargetState()
     private val scopeFrames = ScopeFrameState()
+    private val scopeMcpRunId = UUID.randomUUID().toString()
+    private var scopeMcpEpoch = 0L
+    private var scopeMcpFirstNanos: Long? = null
     internal val scopeFrameStamp: ScopeFrameState.Stamp get() = scopeFrames.stamp
     var scopeCapacity: Int = 50000
     private val scopeSampleCounter = AtomicLong(0)
@@ -493,6 +502,13 @@ class AgentService(private val project: Project) : Disposable {
             }
         }
         val kind = request.kind
+        // Reject in-flight batches now and send the replacement target generation after the source command.
+        val refreshTargets = userSelection && synchronized(bufLock) {
+            if (scopeVariables.isEmpty()) false else {
+                advanceScopeGeneration()
+                true
+            }
+        }
         client.request("set_scope_source", params, 4000).whenComplete { reply, error ->
             if (error == null && reply.get("ok")?.asBoolean == true) {
                 val result = reply.get("result")?.takeIf { it.isJsonObject }?.asJsonObject
@@ -519,6 +535,7 @@ class AgentService(private val project: Project) : Disposable {
                 }
             }
         }
+        if (refreshTargets) pushScopeTargets()
         if (agentRunning && desiredRunning.get() && engineState == "running") {
             ApplicationManager.getApplication().executeOnPooledThread {
                 val effectiveBackend = runCatching { determineEffectiveBackend(kind).backend }.getOrNull()
@@ -1765,6 +1782,7 @@ class AgentService(private val project: Project) : Disposable {
                     engineDescription = ev.description
                     lastEngineError = null
                     isNewEngineSession = true
+                    synchronized(bufLock) { resetScopeMcpEpoch() }
                     lastScopeDataAt = System.currentTimeMillis()
                     configuredScopeSource = null
                     resetRttDiagnostics()
@@ -1957,6 +1975,7 @@ class AgentService(private val project: Project) : Disposable {
                             val isEpochReset = isNewEngineSession || (lastRawTimeSec >= 0.0 && rawT < lastRawTimeSec)
                             if (isEpochReset) {
                                 scopeFrames.invalidate()
+                                resetScopeMcpEpoch()
                                 isNewEngineSession = false
                                 lastScopeSeqNext = -1L
                                 edtScopeTargetDrops = null
@@ -1977,7 +1996,7 @@ class AgentService(private val project: Project) : Disposable {
                             lastRawTimeSec = rawT
                             val adjustedT = rawT + timeOffsetSec
                             var tNanos = (adjustedT * 1e9).toLong()
-                            if (tNanos <= lastEmittedTimestampNanos && lastEmittedTimestampNanos > 0L) {
+                            if (tNanos <= lastEmittedTimestampNanos && (lastEmittedTimestampNanos > 0L || scopeMcpFirstNanos != null)) {
                                 tNanos = lastEmittedTimestampNanos + 100_000L // 保证至少单调递增 0.1ms
                             }
                             if (lastEmittedTimestampNanos > 0L &&
@@ -1985,6 +2004,7 @@ class AgentService(private val project: Project) : Disposable {
                                 scopeGapCounter.incrementAndGet()
                             }
                             lastEmittedTimestampNanos = tNanos
+                            if (scopeMcpFirstNanos == null) scopeMcpFirstNanos = tNanos
 
                             for (variable in variables) {
                                 val series = scopeSeries.getOrPut(variable.channelId) { SampleSeries() }
@@ -2501,6 +2521,21 @@ class AgentService(private val project: Project) : Disposable {
 
     fun watchValue(id: String): ByteArray? = if (watchBindingsSuspended) null else watchValues[id]
 
+    internal fun watchMcpFrame(offset: Int, limit: Int): WatchMcpFrame = synchronized(watchItems) {
+        val epoch = watchBindingEpoch
+        val values = watchItems.subList(offset.coerceAtMost(watchItems.size), (offset + limit).coerceAtMost(watchItems.size))
+            .map { item ->
+                val format = ValueFormat.fromEncoding(item.encoding, item.size)
+                val bytes = if (!watchBindingsSuspended && !item.evalOnly && item.encoding != "composite" &&
+                    item.size == format.byteSize) watchValues[item.id]?.takeIf { it.size == item.size } else null
+                WatchMcpValue(item.id, item.expr, item.typeName, item.autoRefresh,
+                    bytes?.let { ScopeMcpData.value(format.rawBits(it), format) })
+            }
+        val valid = !watchBindingsSuspended && epoch == watchBindingEpoch
+        WatchMcpFrame(engineState, valid, values.takeIf { valid }.orEmpty(),
+            (offset + limit).takeIf { valid && it < watchItems.size })
+    }
+
     fun addWatchItemDirectly(item: WatchItem, parent: WatchItem): Boolean {
         synchronized(watchItems) {
             if (!hasCurrentWatchItem(parent)) return false
@@ -2852,6 +2887,7 @@ class AgentService(private val project: Project) : Disposable {
             isNewEngineSession = true
             lastEmittedTimestampNanos = 0L
             scopeFrames.invalidate()
+            resetScopeMcpEpoch()
         }
         scopeSampleCounter.set(0)
         scopeErrorCounter.set(0)
@@ -2892,6 +2928,27 @@ class AgentService(private val project: Project) : Disposable {
         }
         val xAxis = projector?.project(samples, xChannel) ?: ScopeXAxis.project(samples, xChannel)
         return ScopeSnapshot(channels.filter { it.channelId != xChannel.channelId }, samples, xAxis, stamp)
+    }
+
+    /** The MCP reader sees only the current binding epoch. Freezing copies tail blocks under the
+     * acquisition lock. Searching, statistics and serialization run after the lock is released. */
+    internal fun scopeMcpFrame(ids: Set<String>? = null): ScopeMcpFrame = synchronized(bufLock) {
+        val firstNs = scopeMcpFirstNanos.takeUnless { watchBindingsSuspended }
+        val channels = scopeVariables.asSequence()
+            .filter { ids == null || it.channelId.toString() in ids }
+            .map { channel ->
+                val series = scopeSeries[channel.channelId]?.takeIf { channel.resolved && firstNs != null }
+                val first = series?.getOrNull(ScopeSamples.firstAtOrAfter(series, checkNotNull(firstNs)))
+                val samples = if (ids != null && first != null) {
+                    val frozen = checkNotNull(series).freeze()
+                    frozen.subList(ScopeSamples.firstAtOrAfter(frozen, first.timestampNanos), frozen.size)
+                } else emptyList()
+                ScopeMcpChannel(channel.channelId.toString(), channel.name, channel.format,
+                    scopeXAxisChannelId == channel.channelId, channel.resolved, first?.timestampNanos,
+                    first?.let { series.lastSample()?.timestampNanos }, samples)
+            }.toList()
+        ScopeMcpFrame("live-$scopeMcpRunId-$scopeMcpEpoch", engineState, isScopePaused, settings.scopeSource,
+            currentScopeFreqHz, scopeDroppedCounter.get(), scopeTransportLostCounter.get(), edtScopeTargetDrops, channels)
     }
 
     /** Install an immutable frame only if no invalidation can race its delivery to the panel. */
@@ -3254,6 +3311,7 @@ class AgentService(private val project: Project) : Disposable {
     private fun publishScopeBindings(updates: Map<Long, ScopeVariable?>, persist: Boolean = true): Boolean {
         var changed = false
         var targetsChanged = false
+        var formatChanged = false
         synchronized(bufLock) {
             for (previous in scopeVariables.toList()) {
                 val id = previous.channelId
@@ -3261,6 +3319,7 @@ class AgentService(private val project: Project) : Disposable {
                 val next = updates[id]
                 if (next == previous) continue
                 changed = true
+                formatChanged = formatChanged || (next != null && previous.format != next.format)
                 if (next == null || previous.format != next.format || previous.size != next.size) {
                     scopeSeries.remove(id)
                 }
@@ -3276,7 +3335,10 @@ class AgentService(private val project: Project) : Disposable {
                     previous.size != next.size || previous.resolved != next.resolved
             }
             if (targetsChanged) advanceScopeGeneration()
-            else if (changed) scopeFrames.invalidate()
+            else if (changed) {
+                scopeFrames.invalidate()
+                if (formatChanged) resetScopeMcpEpoch()
+            }
         }
         if (changed && persist) persistScope()
         return changed
@@ -3292,7 +3354,13 @@ class AgentService(private val project: Project) : Disposable {
     private fun advanceScopeGeneration() {
         scopeTargetState.invalidate()
         scopeFrames.invalidate()
+        resetScopeMcpEpoch()
         lastScopeSeqNext = -1L
+    }
+
+    private fun resetScopeMcpEpoch() {
+        scopeMcpEpoch++
+        scopeMcpFirstNanos = null
     }
 
     /** 带宽预警标志：目标/频率变化时重置，同类告警只提示一次 */

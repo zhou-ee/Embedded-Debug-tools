@@ -27,6 +27,7 @@ dependencies {
             // 裸版本 "2024.3" 条目，写 clion("2024.3") 会在解析下载 URL 时失败
             clion("2026.2.2") // 用户本机 CLion 2026.2;2026.2+ 为优先保障范围(feed 无裸版本,必须完整版本号)
         }
+        bundledPlugin("com.intellij.mcpServer")
         testFramework(TestFrameworkType.Platform)
     }
 }

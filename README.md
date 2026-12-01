@@ -161,6 +161,17 @@ The output zip packages will be generated inside the `release/` folder.
 3. Check the checkbox next to any register to start real-time polling (1Hz ~ 10Hz).
 4. Click on a register to inspect individual bitfields and descriptions, or double-click value to write new bitfield values to target memory.
 
+### 4. Analyze waveforms through MCP
+
+Enable read-only access for the current project under **Settings → Tools → Embedded Monitor**, then connect your client through [CLion's bundled MCP Server](https://www.jetbrains.com/help/clion/mcp-server.html). Start sampling in EmbeddedScope. In your client, ask to analyze the last few seconds or to check for changes as samples arrive. The client can send the selected data to its configured model.
+
+- `embedded_scope_status` lists channels, stream ID, retained bounds, and cumulative loss counts.
+- `embedded_scope_read` returns extrema, data quality, and optional paginated raw points. For live analysis, pass `nextAfterNs` as the next request's `afterNs`.
+- `embedded_scope_capture` saves an immutable interval for repeat analysis. A project keeps up to three in-memory captures.
+- `embedded_watch_read` returns cached scalar Live Watch values.
+
+Scope queries use the acquisition timeline in nanoseconds. A channel used as the chart X axis remains queryable with its original values and wrap count. Keep acquisition and target controls in the IDE.
+
 ---
 
 ## 🔧 Configuration & Customization
