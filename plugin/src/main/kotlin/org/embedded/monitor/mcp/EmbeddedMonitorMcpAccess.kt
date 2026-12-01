@@ -4,12 +4,14 @@ import com.intellij.ide.util.PropertiesComponent
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Service(Service.Level.PROJECT)
 internal class EmbeddedMonitorMcpAccess(project: Project) {
     private val properties = PropertiesComponent.getInstance(project)
-    private var enabled = properties.getBoolean(ACCESS_PROPERTY)
+    private var enabled = properties.getBoolean(ACCESS_PROPERTY, DEFAULT_ENABLED)
     private val captures = LinkedHashMap<String, ScopeMcpFrame>()
+    private val timedCaptureRunning = AtomicBoolean()
 
     @Synchronized
     fun isEnabled(): Boolean = enabled
@@ -19,7 +21,7 @@ internal class EmbeddedMonitorMcpAccess(project: Project) {
         if (value == enabled) return
         enabled = value
         if (!value) captures.clear()
-        properties.setValue(ACCESS_PROPERTY, value, false)
+        properties.setValue(ACCESS_PROPERTY, value, DEFAULT_ENABLED)
     }
 
     @Synchronized
@@ -42,8 +44,18 @@ internal class EmbeddedMonitorMcpAccess(project: Project) {
         }
     }
 
+    suspend fun collectTimedCapture(block: suspend () -> ScopeMcpFrame): ScopeMcpFrame {
+        require(timedCaptureRunning.compareAndSet(false, true)) { "A timed scope capture is already running in this project." }
+        try {
+            return block()
+        } finally {
+            timedCaptureRunning.set(false)
+        }
+    }
+
     companion object {
         private const val ACCESS_PROPERTY = "embedded.monitor.mcp.read.enabled"
+        private const val DEFAULT_ENABLED = true
         private const val MAX_CAPTURES = 3
 
         fun getInstance(project: Project): EmbeddedMonitorMcpAccess = project.service()

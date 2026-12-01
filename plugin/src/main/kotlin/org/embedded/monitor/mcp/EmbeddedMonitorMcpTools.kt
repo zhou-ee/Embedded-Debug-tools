@@ -16,6 +16,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.embedded.monitor.agent.AgentService
+import java.io.IOException
 
 @Suppress("unused")
 class EmbeddedMonitorMcpTools : McpToolset {
@@ -28,7 +29,7 @@ class EmbeddedMonitorMcpTools : McpToolset {
 
     @McpTool(name = "embedded_scope_capture", title = "Save a scope analysis snapshot")
     @McpToolHints(readOnlyHint = FALSE, destructiveHint = FALSE, openWorldHint = FALSE)
-    @McpDescription("Keep an immutable in-memory copy of a retained scope interval for later analysis. This does not change target state or acquisition. Read the returned streamId with embedded_scope_read. Up to 10,000 points per channel and three latest captures per project. Default is the latest two seconds of the selected channels.")
+    @McpDescription("Save an immutable scope capture. For requests such as 'capture 30 seconds now', use durationSeconds and call once. For a historical interval use fromNs/toNs (default: latest two seconds). Use exportCsv=true for full-resolution local analysis instead of MCP pagination or putting samples in scripts. Returns capture bounds, per-channel summary, and the CSV path if requested. Keeps the latest three captures; up to 32,000 samples per channel. Does not start or stop the target or change sampling settings.")
     suspend fun scopeCapture(
         @McpDescription("Current streamId from embedded_scope_status. Refresh on stream change.")
         streamId: String,
@@ -38,16 +39,40 @@ class EmbeddedMonitorMcpTools : McpToolset {
         fromNs: Long? = null,
         @McpDescription("Inclusive end on the scope timeline, in nanoseconds. Defaults to latest retained.")
         toNs: Long? = null,
+        @McpDescription("Capture 1–30 seconds of new samples and wait for completion. Use without fromNs/toNs.")
+        durationSeconds: Int? = null,
+        @McpDescription("Write all captured samples to a local CSV and return its path. Use this for full-resolution analysis.")
+        exportCsv: Boolean = false,
     ): McpToolCallResult = query { agent, access ->
+        require(durationSeconds == null || (fromNs == null && toNs == null)) {
+            "Use durationSeconds for new samples, or fromNs/toNs for history."
+        }
         val frame = liveFrame(agent, streamId, channelIds)
-        val capture = ScopeMcpData.capture(frame, channelIds, ScopeMcpRange(fromNs, toNs))
+        val capture = if (durationSeconds == null) {
+            ScopeMcpData.capture(frame, channelIds, ScopeMcpRange(fromNs, toNs))
+        } else {
+            access.collectTimedCapture {
+                ScopeMcpTimedCapture.collect(frame, channelIds, durationSeconds) {
+                    access.requireEnabled()
+                    agent.scopeMcpFrame(channelIds.toSet())
+                }
+            }
+        }
+        val summary = ScopeMcpData.read(capture, channelIds, ScopeMcpRange(null, null), rawLimit = null).channels
+        val csv = if (exportCsv) withContext(Dispatchers.IO) {
+            try {
+                ScopeMcpCsv.export(capture)
+            } catch (_: IOException) {
+                mcpFail("Could not write the capture CSV to the local temporary directory.")
+            }
+        } else null
         access.keep(capture)
-        capture.status()
+        capture.status().copy(summary = summary, csv = csv)
     }
 
     @McpTool(name = "embedded_scope_read", title = "Read and summarize scope samples")
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
-    @McpDescription("Read the current retained scope data or an immutable capture. Returns exact extrema with timestamps, missing and gap counts, and optionally bounded raw points. For live analysis, pass nextAfterNs back as afterNs with the same channels and current stream ID. Check retentionClipped and refresh status on a stale stream. I64/U64 values are decimal strings.")
+    @McpDescription("Read the current retained scope data or an immutable capture. Returns exact extrema, missing and gap counts, and optionally bounded raw points. For incremental reads, reuse nextAfterNs with the same channels and view ID. Check retentionClipped and requestedEndReached for incomplete intervals. For full-resolution analysis, use exportCsv on embedded_scope_capture instead of paging raw points. I64/U64 values are decimal strings.")
     suspend fun scopeRead(
         @McpDescription("Live streamId from embedded_scope_status or saved streamId from embedded_scope_capture.")
         viewId: String,
@@ -86,7 +111,7 @@ class EmbeddedMonitorMcpTools : McpToolset {
         return frame
     }
 
-    private suspend fun query(action: (AgentService, EmbeddedMonitorMcpAccess) -> Any): McpToolCallResult {
+    private suspend fun query(action: suspend (AgentService, EmbeddedMonitorMcpAccess) -> Any): McpToolCallResult {
         val project = currentCoroutineContext().project
         return withContext(Dispatchers.Default) {
             val access = EmbeddedMonitorMcpAccess.getInstance(project)

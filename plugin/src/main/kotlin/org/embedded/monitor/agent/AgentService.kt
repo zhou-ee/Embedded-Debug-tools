@@ -2945,10 +2945,12 @@ class AgentService(private val project: Project) : Disposable {
                 } else emptyList()
                 ScopeMcpChannel(channel.channelId.toString(), channel.name, channel.format,
                     scopeXAxisChannelId == channel.channelId, channel.resolved, first?.timestampNanos,
-                    first?.let { series.lastSample()?.timestampNanos }, samples)
+                    first?.let { series.lastSample()?.timestampNanos }, samples,
+                    series?.evictedThroughNs?.takeIf { it >= checkNotNull(firstNs) })
             }.toList()
         ScopeMcpFrame("live-$scopeMcpRunId-$scopeMcpEpoch", engineState, isScopePaused, settings.scopeSource,
-            currentScopeFreqHz, scopeDroppedCounter.get(), scopeTransportLostCounter.get(), edtScopeTargetDrops, channels)
+            currentScopeFreqHz, scopeDroppedCounter.get(), scopeTransportLostCounter.get(), edtScopeTargetDrops,
+            channels, epochStartNs = firstNs)
     }
 
     /** Install an immutable frame only if no invalidation can race its delivery to the panel. */

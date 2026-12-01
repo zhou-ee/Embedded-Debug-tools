@@ -163,11 +163,11 @@ The output zip packages will be generated inside the `release/` folder.
 
 ### 4. Analyze waveforms through MCP
 
-Enable read-only access for the current project under **Settings → Tools → Embedded Monitor**, then connect your client through [CLion's bundled MCP Server](https://www.jetbrains.com/help/clion/mcp-server.html). Start sampling in EmbeddedScope. In your client, ask to analyze the last few seconds or to check for changes as samples arrive. The client can send the selected data to its configured model.
+Projects allow read-only access by default. Change the project's preference under **Settings → Tools → Embedded Monitor**. Connect your client through CLion's bundled MCP Server, then start sampling in EmbeddedScope. In your client, ask to analyze the last few seconds or to check for changes as samples arrive. The client can send the selected data to its configured model. [CLion MCP Server](https://www.jetbrains.com/help/clion/mcp-server.html)
 
 - `embedded_scope_status` lists channels, stream ID, retained bounds, and cumulative loss counts.
 - `embedded_scope_read` returns extrema, data quality, and optional paginated raw points. For live analysis, pass `nextAfterNs` as the next request's `afterNs`.
-- `embedded_scope_capture` saves an immutable interval for repeat analysis. A project keeps up to three in-memory captures.
+- `embedded_scope_capture` saves history or collects 1–30 seconds of upcoming samples. Set `exportCsv=true` to get the path to a full-resolution CSV on the machine running CLion. A project keeps up to three in-memory captures, each with up to 32,000 points per channel.
 - `embedded_watch_read` returns cached scalar Live Watch values.
 
 Scope queries use the acquisition timeline in nanoseconds. A channel used as the chart X axis remains queryable with its original values and wrap count. Keep acquisition and target controls in the IDE.

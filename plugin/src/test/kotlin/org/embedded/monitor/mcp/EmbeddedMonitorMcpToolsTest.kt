@@ -27,6 +27,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class EmbeddedMonitorMcpToolsTest {
@@ -34,23 +38,26 @@ class EmbeddedMonitorMcpToolsTest {
     val projectRule = ProjectRule()
 
     @Test
-    fun bundledMcpDiscoversToolsAndChecksProjectConsentOnEachCall() {
+    fun bundledMcpAllowsAccessByDefaultAndPersistsProjectOptOut() {
         val tools = discoverTools()
         assertEquals(listOf("embedded_scope_capture", "embedded_scope_read", "embedded_scope_status", "embedded_watch_read"),
             tools.keys.sorted())
-        val access = EmbeddedMonitorMcpAccess.getInstance(projectRule.project)
+        val project = projectRule.project
+        val access = EmbeddedMonitorMcpAccess.getInstance(project)
         val tool = tools.getValue("embedded_scope_status")
-        assertFalse(access.isEnabled())
-        assertTrue(runCatching { call(tool) }.exceptionOrNull() is McpExpectedError)
+        assertTrue(access.isEnabled())
+        val result = call(tool)
+        assertFalse(result.isError)
+        assertEquals("disconnected", result.structuredContent?.get("targetState")?.jsonPrimitive?.content)
         try {
-            access.setEnabled(true)
-            val result = call(tool)
-            assertFalse(result.isError)
-            assertEquals("disconnected", result.structuredContent?.get("targetState")?.jsonPrimitive?.content)
-        } finally {
             access.setEnabled(false)
+            assertFalse(EmbeddedMonitorMcpAccess(project).isEnabled())
+            assertTrue(runCatching { call(tool) }.exceptionOrNull() is McpExpectedError)
+        } finally {
+            access.setEnabled(true)
         }
-        assertTrue(runCatching { call(tool) }.exceptionOrNull() is McpExpectedError)
+        assertTrue(EmbeddedMonitorMcpAccess(project).isEnabled())
+        assertFalse(call(tool).isError)
     }
 
     @Test
@@ -82,14 +89,43 @@ class EmbeddedMonitorMcpToolsTest {
             val captureResult = call(tools.getValue("embedded_scope_capture"), buildJsonObject {
                 put("streamId", live)
                 put("channelIds", channelIds)
+                put("exportCsv", true)
             })
-            val capture = checkNotNull(captureResult.structuredContent).getValue("streamId").jsonPrimitive.content
+            val metadata = checkNotNull(captureResult.structuredContent)
+            val capture = metadata.getValue("streamId").jsonPrimitive.content
+            val csv = metadata.getValue("csv").jsonObject
+            assertEquals("1", csv.getValue("rows").jsonPrimitive.content)
+            val exported = Path.of(csv.getValue("path").jsonPrimitive.content)
+            try {
+                assertTrue(Files.readString(exported).contains("1000000000,0,101,0,0"))
+            } finally {
+                Files.deleteIfExists(exported)
+            }
 
             val cursor = checkNotNull(read(live).structuredContent).getValue("nextAfterNs").jsonPrimitive.content.toLong()
             sample(1.001, 102)
             assertEquals(listOf("102"), pointValues(read(live, cursor).structuredContent))
+
+            val timerStarted = access.javaClass.getDeclaredField("timedCaptureRunning")
+                .apply { isAccessible = true }.get(access) as AtomicBoolean
+            val timed = CompletableFuture.supplyAsync {
+                call(tools.getValue("embedded_scope_capture"), buildJsonObject {
+                    put("streamId", live)
+                    put("channelIds", channelIds)
+                    put("durationSeconds", 1)
+                })
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (!timerStarted.get() && !timed.isDone && System.nanoTime() < deadline) Thread.sleep(1)
+            assertTrue(timerStarted.get())
+            sample(1.25, 104)
+            sample(2.002, 105)
+            val timedId = checkNotNull(timed.get(3, TimeUnit.SECONDS).structuredContent)
+                .getValue("streamId").jsonPrimitive.content
+            assertEquals(listOf("104"), pointValues(read(timedId).structuredContent))
+
             service.setScopeVariableFormat(channel.channelId, ValueFormat.I32)
-            sample(1.002, 103)
+            sample(2.003, 103)
             assertTrue(runCatching { read(live, cursor) }.exceptionOrNull() is McpExpectedError)
             val rebound = status().getValue("streamId").jsonPrimitive.content
             assertEquals(listOf("103"), pointValues(read(rebound).structuredContent))
@@ -97,6 +133,7 @@ class EmbeddedMonitorMcpToolsTest {
         } finally {
             desired.set(false)
             access.setEnabled(false)
+            access.setEnabled(true)
         }
     }
 

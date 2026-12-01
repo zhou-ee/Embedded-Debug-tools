@@ -14,7 +14,10 @@ internal data class ScopeMcpChannel(
     val oldestNs: Long?,
     val latestNs: Long?,
     val samples: List<ScopeSample>,
+    val evictedThroughNs: Long? = null,
 )
+
+internal data class ScopeMcpBounds(val fromNs: Long, val toNs: Long)
 
 internal data class ScopeMcpFrame(
     val id: String,
@@ -26,11 +29,14 @@ internal data class ScopeMcpFrame(
     val transportLostSamples: Long,
     val targetDroppedFrames: Long?,
     val channels: List<ScopeMcpChannel>,
+    val captureBounds: ScopeMcpBounds? = null,
+    val epochStartNs: Long? = null,
 ) {
     fun status() = ScopeMcpStatus(
         id, state, paused, selectedSource, configuredRateHz,
         missingChannelSamples, transportLostSamples, targetDroppedFrames,
         channels.map { ScopeMcpChannelInfo(it.id, it.name, it.format, it.xAxis, it.resolved, it.oldestNs, it.latestNs) },
+        captureBounds,
     )
 }
 
@@ -44,6 +50,9 @@ internal data class ScopeMcpStatus(
     val transportLostSamples: Long,
     val targetDroppedFrames: Long?,
     val channels: List<ScopeMcpChannelInfo>,
+    val captureBounds: ScopeMcpBounds?,
+    val summary: List<ScopeMcpReadChannel>? = null,
+    val csv: ScopeMcpCsvExport? = null,
 )
 
 internal data class ScopeMcpChannelInfo(
@@ -79,28 +88,48 @@ internal data class ScopeMcpRange(val fromNs: Long?, val toNs: Long?, val afterN
 internal object ScopeMcpData {
     const val MAX_CHANNELS = 8
     const val MAX_RAW_POINTS_PER_CHANNEL = 128
-    const val MAX_CAPTURE_POINTS_PER_CHANNEL = 10_000
+    const val MAX_CAPTURE_POINTS_PER_CHANNEL = 32_000
+    const val MAX_CAPTURE_SECONDS = 30
     private const val RECENT_NS = 2_000_000_000L
 
     fun capture(frame: ScopeMcpFrame, ids: List<String>, range: ScopeMcpRange): ScopeMcpFrame {
-        val window = window(frame, ids, range)
+        val end = range.toNs ?: selectChannels(frame, ids).map { it.latestNs }.let { ends ->
+            require(ends.none { it == null }) { "Some selected channels have no retained samples." }
+            ends.filterNotNull().minOrNull()
+        }
+        val window = window(frame, ids, range.copy(toNs = end))
+        require(window.endReached != false) {
+            "The selected channels have not reached toNs. Use durationSeconds to capture future samples."
+        }
         require(window.channels.any { it.samples.isNotEmpty() }) { "No retained samples in that time range." }
         require(!window.retentionClipped) { "Some of the requested data is no longer retained. Use the bounds from embedded_scope_status." }
-        require(window.channels.all { it.samples.size <= MAX_CAPTURE_POINTS_PER_CHANNEL }) {
+        return freezeCapture(frame, window.channels, ScopeMcpBounds(checkNotNull(window.fromNs), checkNotNull(window.toNs)))
+    }
+
+    fun freezeCapture(frame: ScopeMcpFrame, channels: List<ScopeMcpChannel>, bounds: ScopeMcpBounds): ScopeMcpFrame {
+        channels.forEach { checkCaptureSize(it.samples.size) }
+        return frame.copy(
+            id = "capture-${UUID.randomUUID()}",
+            channels = channels.map { channel ->
+                val samples = channel.samples.toList()
+                channel.copy(oldestNs = samples.firstOrNull()?.timestampNanos,
+                    latestNs = samples.lastOrNull()?.timestampNanos, samples = samples, evictedThroughNs = null)
+            },
+            captureBounds = bounds,
+        )
+    }
+
+    fun checkCaptureSize(points: Int) {
+        require(points <= MAX_CAPTURE_POINTS_PER_CHANNEL) {
             "A capture supports up to $MAX_CAPTURE_POINTS_PER_CHANNEL points per channel. Choose a shorter interval."
         }
-        return frame.copy(id = "capture-${UUID.randomUUID()}", channels = window.channels.map { channel ->
-            val samples = channel.samples.toList()
-            channel.copy(oldestNs = samples.firstOrNull()?.timestampNanos,
-                latestNs = samples.lastOrNull()?.timestampNanos, samples = samples)
-        })
     }
 
     fun read(frame: ScopeMcpFrame, ids: List<String>, range: ScopeMcpRange, rawLimit: Int?): ScopeMcpRead {
         require(rawLimit == null || rawLimit in 1..MAX_RAW_POINTS_PER_CHANNEL) {
             "rawLimit must be between 1 and $MAX_RAW_POINTS_PER_CHANNEL."
         }
-        val window = window(frame, ids, range, wholeCapture = frame.id.startsWith("capture-"))
+        val window = window(frame, ids, range)
         // Use one timestamp for pagination across channels, including channels with uneven sample counts.
         val pageEnd = rawLimit?.let { limit ->
             window.channels.filter { it.samples.size > limit }.minOfOrNull { it.samples[limit - 1].timestampNanos }
@@ -113,7 +142,7 @@ internal object ScopeMcpData {
         val lastSampleNs = channels.mapNotNull { it.summary.lastNs }.maxOrNull()
         // An empty poll keeps its cursor. A complete page advances only through the last sample served.
         return ScopeMcpRead(frame.id, window.fromNs, window.toNs, pageEnd ?: lastSampleNs ?: range.afterNs,
-            pageEnd != null, window.retentionClipped, channels)
+            pageEnd != null, window.retentionClipped, window.endReached, channels)
     }
 
     fun validateChannels(ids: List<String>) {
@@ -127,29 +156,42 @@ internal object ScopeMcpData {
         val toNs: Long?,
         val channels: List<ScopeMcpChannel>,
         val retentionClipped: Boolean,
+        val endReached: Boolean?,
     )
 
-    private fun window(frame: ScopeMcpFrame, ids: List<String>, range: ScopeMcpRange, wholeCapture: Boolean = false): Window {
+    fun selectChannels(frame: ScopeMcpFrame, ids: List<String>): List<ScopeMcpChannel> {
         validateChannels(ids)
-        val channels = ids.map { id ->
+        return ids.map { id ->
             frame.channels.firstOrNull { it.id == id && it.resolved }
                 ?: throw IllegalArgumentException("Unknown or unresolved scope channel: $id")
         }
+    }
+
+    private fun window(frame: ScopeMcpFrame, ids: List<String>, range: ScopeMcpRange): Window {
+        val channels = selectChannels(frame, ids)
         val oldest = channels.mapNotNull { it.oldestNs }.minOrNull()
         val latest = channels.mapNotNull { it.latestNs }.maxOrNull()
-        val to = range.toNs ?: latest
+        val bounds = frame.captureBounds
+        val to = range.toNs ?: bounds?.toNs ?: latest
         val requestedFrom = range.fromNs ?: range.afterNs?.let { if (it == Long.MAX_VALUE) it else it + 1 }
-        val from = requestedFrom ?: if (wholeCapture) oldest else to?.let { (it - RECENT_NS).coerceAtLeast(oldest ?: 0) }
+        val from = requestedFrom ?: bounds?.fromNs ?: to?.let { (it - RECENT_NS).coerceAtLeast(oldest ?: 0) }
         val sliced = channels.map { channel ->
             val samples = if (from == null || to == null || from > to || range.afterNs == Long.MAX_VALUE) emptyList()
                 else range.select(channel.samples, from, to)
             channel.copy(samples = samples)
         }
-        // An explicit interval/cursor before all retained data has definitely lost coverage. Per-channel
-        // first timestamps can differ (e.g. a newly resolved channel), so report each in status as well.
-        val clipped = oldest != null && ((requestedFrom != null && requestedFrom < oldest) ||
-            (range.toNs != null && range.toNs < oldest))
-        return Window(from, to, sliced, clipped)
+        // A capture covers its requested interval, even if no point lies on a boundary.
+        // Live history begins with this epoch and excludes samples evicted by the ring.
+        val clipped = if (bounds != null) {
+            (requestedFrom != null && requestedFrom < bounds.fromNs) || (range.toNs != null && range.toNs < bounds.fromNs)
+        } else {
+            from != null && (frame.epochStartNs?.let { from < it } == true ||
+                channels.any { channel -> channel.evictedThroughNs?.let { it >= from } == true })
+        }
+        val endReached = range.toNs?.let { end ->
+            if (bounds != null) end <= bounds.toNs else channels.all { channel -> channel.latestNs?.let { it >= end } == true }
+        }
+        return Window(from, to, sliced, clipped, endReached)
     }
 
     private fun summarize(samples: List<ScopeSample>, format: ValueFormat): ScopeMcpSummary {
@@ -212,6 +254,7 @@ internal data class ScopeMcpRead(
     val nextAfterNs: Long?,
     val hasMore: Boolean,
     val retentionClipped: Boolean,
+    val requestedEndReached: Boolean?,
     val channels: List<ScopeMcpReadChannel>,
 )
 

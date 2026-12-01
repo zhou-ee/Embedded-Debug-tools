@@ -37,6 +37,9 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
     @Volatile private var tailMaxNanos = Long.MIN_VALUE
     private var previousUnsignedBits: Long? = null
     private var unsignedWraps = 0L
+    /** Highest timestamp discarded by the live ring, read while holding the append lock. */
+    internal var evictedThroughNs: Long? = null
+        private set
 
     /** 采样追加入口：缺样解码 + 空档判定 + 容量淘汰。需在 bufLock 内调用。
      *  返回值 = 真实缺样周期数（长跳档按节拍折算 + 引擎显式 NaN 标记）；
@@ -117,7 +120,8 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
     private fun trimTo(capacity: Int): Int {
         var dropped = 0
         while (chunks.isNotEmpty() && chunks.size * chunkSize + tailCount > capacity) {
-            chunks.removeAt(0)
+            val removed = chunks.removeAt(0)
+            evictedThroughNs = maxOf(evictedThroughNs ?: Long.MIN_VALUE, removed.maxNanos)
             dropped += chunkSize
         }
         return dropped
