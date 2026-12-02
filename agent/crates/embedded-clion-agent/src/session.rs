@@ -40,6 +40,7 @@ const ZOMBIE_REAP_TIMEOUT: Duration = Duration::from_secs(3);
 struct SessionElf {
     request: u64,
     active: Option<Arc<ElfIndex>>,
+    active_path: Option<PathBuf>,
     drops_addr: Option<u32>,
     rtt_cb_addr: Option<u32>,
 }
@@ -540,6 +541,13 @@ impl Session {
                 validate_mem_range(addr, size as u64)?;
                 self.read_mem_sync(id, addr, size)?;
             }
+            "read_fault" => {
+                let tx = self.shared.cmd_slot.lock().clone().ok_or("Engine is disconnected")?;
+                let (reply, rx) = bounded(1);
+                tx.send(Command::ReadFault { reply }).map_err(|_| "Engine is disconnected")?;
+                let snapshot = rx.recv_timeout(READ_MEM_TIMEOUT).map_err(|_| "Fault snapshot timed out")??;
+                self.send(response_ok(id, snapshot.map_or(Value::Null, |snapshot| fault_payload(&self.shared, &snapshot))));
+            }
             "write_mem" => {
                 let addr = p.get("addr").and_then(Value::as_u64).ok_or("缺少 addr")?;
                 let data: Vec<u8> =
@@ -872,6 +880,7 @@ impl Session {
                                 return;
                             }
                             elf.active = Some(Arc::clone(&index));
+                            elf.active_path = Some(path.clone());
                             elf.drops_addr = drops_addr;
                             elf.rtt_cb_addr = rtt_cb_addr;
                             if let Some(tx) = shared.cmd_slot.lock().as_ref() {
@@ -906,6 +915,22 @@ impl Session {
 
 /// 事件泵：消费引擎事件 → 更新状态缓存 → 转发到 writer。
 /// 引擎线程退出（Shutdown/命令通道关闭）后自然结束；MonitorHandle 在此 Drop。
+fn fault_payload(shared: &SharedState, snapshot: &monitor::fault::FaultSnapshot) -> Value {
+    let mut payload = serde_json::to_value(snapshot).unwrap_or(Value::Null);
+    if let Some(frame) = &snapshot.frame {
+        let elf = shared.elf.lock();
+        if let (Some(index), Some(path)) = (&elf.active, &elf.active_path) {
+            let pc = u64::from(frame.pc);
+            if index.code_ranges.iter().any(|&(start, end)| (start..end).contains(&pc)) {
+                if let Some((file, line)) = index.line_for_addr(pc) {
+                    payload["source"] = json!({"file": file, "line": line, "elfPath": path});
+                }
+            }
+        }
+    }
+    payload
+}
+
 fn pump_loop(
     handle: MonitorHandle,
     writer: &Sender<String>,
@@ -942,7 +967,11 @@ fn pump_loop(
                     // 旧世代：事件不转发（writer 也已更替），仅消费防积压
                     continue;
                 }
-                let line = event("engine", serde_json::to_value(&ev).unwrap_or(Value::Null));
+                let payload = match &ev {
+                    Event::Fault { snapshot } => json!({"kind": "fault", "snapshot": fault_payload(shared, snapshot)}),
+                    _ => serde_json::to_value(&ev).unwrap_or(Value::Null),
+                };
+                let line = event("engine", payload);
                 if writer.send(line).is_err() {
                     return; // 客户端已断开
                 }

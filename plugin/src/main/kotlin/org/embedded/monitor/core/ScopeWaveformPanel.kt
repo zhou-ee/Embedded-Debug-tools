@@ -32,6 +32,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.round
+import org.embedded.monitor.mcp.ScopeMcpBounds
 
 /** 悬停游标读数：时间戳、相对时间差、各可见变量在光标处的值，以及游标测距信息。 */
 data class HoverState(
@@ -118,6 +119,49 @@ class ScopeWaveformPanel : JPanel() {
     internal var onPlotActivated: (() -> Unit)? = null
     internal var showPlotStatus = true
     private var linkedCursor: Double? = null
+    private var timelineEvents: List<ScopeTimelineEvent> = emptyList()
+    private var timelineOriginNs = 0L
+    private var focusedTimelineNs: Long? = null
+    private var timeSelection: ScopeMcpBounds? = null
+    private var dragAnchorNs: Long? = null
+    private var rangeDraft: ScopeMcpBounds? = null
+    internal var onTimeSelection: ((ScopeMcpBounds) -> Unit)? = null
+
+    internal fun setTimeSelection(bounds: ScopeMcpBounds?) {
+        if (timeSelection == bounds) return
+        timeSelection = bounds
+        needsRepaint = true
+    }
+
+    internal fun cancelTimeSelectionDrag() {
+        dragAnchorNs = null
+        rangeDraft = null
+        needsRepaint = true
+    }
+
+    private fun sampleTimeAt(x: Int): Long {
+        val (start, end) = timeRange()
+        val ratio = ((x - marginLeft).toDouble() / plotW().coerceAtLeast(1)).coerceIn(0.0, 1.0)
+        return ((start + (end - start) * ratio) * 1e9).toLong().coerceAtLeast(0L)
+    }
+
+    internal fun setTimelineEvents(events: List<ScopeTimelineEvent>, originNs: Long = 0L) {
+        timelineEvents = events
+        timelineOriginNs = originNs
+        if (events.none { it.anchorNs == focusedTimelineNs }) focusedTimelineNs = null
+        needsRepaint = true
+    }
+
+    internal fun revealTimelineEvent(timestampNs: Long): Boolean {
+        val time = (timestampNs - timelineOriginNs) / 1e9
+        if (variableXAxis != null || cachedLatestNanos == Long.MIN_VALUE || time !in earliestTimeSec()..latestTimeSec()) return false
+        focusedTimelineNs = timestampNs
+        followLatest = false
+        viewEndSec = time + horizontalSpan() / 2
+        needsRepaint = true
+        onHorizontalChange?.invoke()
+        return true
+    }
 
     internal data class HorizontalView(
         val timeSpan: Double, val variableSpan: Double?, val end: Double,
@@ -219,6 +263,12 @@ class ScopeWaveformPanel : JPanel() {
             override fun mousePressed(e: MouseEvent) {
                 onPlotActivated?.invoke()
                 if (e.button == MouseEvent.BUTTON1) {
+                    if (e.isShiftDown && variableXAxis == null && onTimeSelection != null && plotW() > 0 &&
+                        e.x in marginLeft..(marginLeft + plotW()) && e.y in marginTop..(marginTop + plotH())) {
+                        setFollowLatest(false)
+                        dragAnchorNs = sampleTimeAt(e.x)
+                        return
+                    }
                     // 优先检查是否点击了“返回实时”按钮
                     if (!followLatest && returnToLiveBounds?.contains(e.point) == true) {
                         setFollowLatest(true)
@@ -234,6 +284,12 @@ class ScopeWaveformPanel : JPanel() {
             }
 
             override fun mouseDragged(e: MouseEvent) {
+                dragAnchorNs?.let { anchor ->
+                    val end = sampleTimeAt(e.x)
+                    rangeDraft = ScopeMcpBounds(minOf(anchor, end), maxOf(anchor, end))
+                    needsRepaint = true
+                    return
+                }
                 if (!isDragging) return
                 val dx = e.x - lastMouseX
                 val dy = e.y - lastMouseY
@@ -280,6 +336,11 @@ class ScopeWaveformPanel : JPanel() {
 
             override fun mouseReleased(e: MouseEvent) {
                 if (e.button == MouseEvent.BUTTON1) {
+                    val selected = rangeDraft
+                    if (dragAnchorNs != null) {
+                        cancelTimeSelectionDrag()
+                        if (selected != null && selected.fromNs < selected.toNs) onTimeSelection?.invoke(selected)
+                    }
                     isDragging = false
                     updateCursorForHover(e.x, e.y)
                     needsRepaint = true
@@ -345,6 +406,7 @@ class ScopeWaveformPanel : JPanel() {
             }
 
             override fun mouseClicked(e: MouseEvent) {
+                if (e.isShiftDown) return
                 if (e.clickCount == 2) {
                     resetView()
                 } else if (e.isAltDown) {
@@ -441,9 +503,9 @@ class ScopeWaveformPanel : JPanel() {
     }
 
     fun setFollowLatest(follow: Boolean) {
-        if (!follow && followLatest && variableXAxis != null) {
+        if (!follow && followLatest) {
             viewEndSec = timeRange().second
-            variableSpan = horizontalSpan()
+            if (variableXAxis != null) variableSpan = horizontalSpan()
         }
         followLatest = follow
         if (follow) {
@@ -954,6 +1016,30 @@ class ScopeWaveformPanel : JPanel() {
 
             fun yOf(v: Double): Double =
                 marginTop + (1.0 - (v - yMin) / rangeY) * plotH
+
+            if (variableXAxis == null) {
+                val selection = rangeDraft ?: timeSelection
+                if (selection != null) {
+                    val from = maxOf(selection.fromNs / 1e9, t0)
+                    val to = minOf(selection.toNs / 1e9, t1)
+                    if (to >= from) {
+                        val start = xOf(from).toInt()
+                        val end = xOf(to).toInt()
+                        g2.color = JBColor(Color(38, 112, 188, 48), Color(103, 180, 246, 54))
+                        g2.fillRect(start, marginTop, (end - start).coerceAtLeast(1), plotH)
+                    }
+                }
+                for (event in timelineEvents) {
+                    val anchor = event.anchorNs ?: continue
+                    val time = (anchor - timelineOriginNs) / 1e9
+                    if (time !in t0..t1) continue
+                    val x = xOf(time).toInt()
+                    val selected = anchor == focusedTimelineNs
+                    g2.color = if (event.kind == ScopeEventKind.FAULT) JBColor(0xBC3131, 0xFF7770) else JBColor(0x125B93, 0x70B8F0)
+                    g2.stroke = BasicStroke(if (selected) 2f else 1f)
+                    g2.drawLine(x, marginTop, x, if (selected) height - marginBottom else marginTop + JBUI.scale(9))
+                }
+            }
 
             // --- Y 网格与刻度数值 ---
             g2.font = monoFont(Font.PLAIN, 9f)

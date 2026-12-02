@@ -6,6 +6,7 @@ pub mod conditions;
 pub mod dwt;
 pub mod edt_source;
 pub mod edt_uart;
+pub mod fault;
 pub mod thumb;
 
 use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
@@ -115,6 +116,9 @@ pub enum Command {
         size: usize,
         reply: Sender<Result<Vec<u8>, String>>,
     },
+    ReadFault {
+        reply: Sender<Result<Option<fault::FaultSnapshot>, String>>,
+    },
     Mmio {
         addr: u64,
         width: usize,
@@ -187,6 +191,8 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         condition_error: Option<String>,
     },
+    WatchpointHit { address: Option<u64>, pc: Option<u64> },
+    Fault { snapshot: fault::FaultSnapshot },
     RegsAndStack {
         regs: HashMap<String, u64>,
         stack_base: u64,
@@ -302,9 +308,6 @@ pub fn spawn_engine() -> MonitorHandle {
 // Cortex-M 调试寄存器（内存映射，**必须 32 位访问**——字节访问会被硬件静默
 // 忽略，真机实测 G431：经 write_8 写 DWT_COMP0 0xDEADBEEF 只落地最高字节。
 // 故一律经 `DebugBackend::read_u32`/`write_u32`，不要用 read_bytes/write_bytes）
-const CFSR: u64 = 0xE000_ED28; // 粘滞故障标志（写 1 清除）
-const HFSR: u64 = 0xE000_ED2C;
-const BFAR: u64 = 0xE000_ED38; // 总线错误地址寄存器
 /// 槽位扫描上限（M7 最多 8 个）；实际可用数量运行时读 NUMCOMP。
 const MAX_WATCHPOINTS: usize = 8;
 pub const DEFAULT_WATCH_FREQ: f64 = 5.0;
@@ -1204,6 +1207,13 @@ impl Engine {
                 };
                 let _ = reply.send(result);
             }
+            Command::ReadFault { reply } => {
+                let result = match self.backend.as_mut() {
+                    Some(backend) => fault::capture(backend.as_mut()),
+                    None => Err("Engine is disconnected".into()),
+                };
+                let _ = reply.send(result);
+            }
             Command::Mmio { addr, width, access, reply } => {
                 let result = match self.backend.as_mut() {
                     None => Err("引擎未连接".to_string()),
@@ -1549,79 +1559,6 @@ impl Engine {
         }
     }
 
-    /// 读取并解码 CFSR/HFSR 故障状态（非零时输出分析，读后写 1 清除，
-    /// 下次 halt 只报新故障）。SCB 寄存器为内存映射，两后端一致可用。
-    fn report_fault_status(&mut self) {
-        let Some(cfsr) = self.with_backend(|b| b.read_u32(CFSR)) else {
-            return;
-        };
-        if cfsr == 0 {
-            return;
-        }
-        let mmfsr = cfsr & 0xFF;
-        let bfsr = (cfsr >> 8) & 0xFF;
-        let ufsr = (cfsr >> 16) & 0xFFFF;
-        let mut lines: Vec<String> = Vec::new();
-        if mmfsr & (1 << 0) != 0 {
-            lines.push("存储器管理错误：指令访问违例".into());
-        }
-        if mmfsr & (1 << 1) != 0 {
-            lines.push("存储器管理错误：数据访问违例".into());
-        }
-        if mmfsr & (1 << 3) != 0 {
-            lines.push("存储器管理错误：出栈错误".into());
-        }
-        if mmfsr & (1 << 4) != 0 {
-            lines.push("存储器管理错误：入栈错误".into());
-        }
-        if bfsr & (1 << 0) != 0 {
-            lines.push("总线错误：指令取指".into());
-        }
-        if bfsr & (1 << 1) != 0 {
-            lines.push("总线错误：精确数据访问".into());
-        }
-        if bfsr & (1 << 2) != 0 {
-            lines.push("总线错误：不精确数据访问".into());
-        }
-        if bfsr & (1 << 3) != 0 {
-            lines.push("总线错误：出栈错误".into());
-        }
-        if bfsr & (1 << 4) != 0 {
-            lines.push("总线错误：入栈错误".into());
-        }
-        if bfsr & (1 << 7) != 0 {
-            if let Some(a) = self.with_backend(|b| b.read_u32(BFAR)) {
-                lines.push(format!("总线错误出错地址：0x{a:08x}"));
-            }
-        }
-        if ufsr & (1 << 0) != 0 {
-            lines.push("用法错误：未定义指令".into());
-        }
-        if ufsr & (1 << 1) != 0 {
-            lines.push("用法错误：无效状态（EPSR）".into());
-        }
-        if ufsr & (1 << 2) != 0 {
-            lines.push("用法错误：无效 PC 加载（INVPC）".into());
-        }
-        if ufsr & (1 << 3) != 0 {
-            lines.push("用法错误：协处理器访问（NOCP）".into());
-        }
-        if ufsr & (1 << 8) != 0 {
-            lines.push("用法错误：非对齐访问".into());
-        }
-        if ufsr & (1 << 9) != 0 {
-            lines.push("用法错误：除零".into());
-        }
-        self.emit(Event::Log {
-            message: format!("〖故障分析〗{}", lines.join("；")),
-        });
-        // 写 1 清除粘滞标志（含 HFSR.FORCED），下次 halt 只报新故障
-        self.with_backend(|b| b.write_u32(CFSR, cfsr));
-        if let Some(hfsr) = self.with_backend(|b| b.read_u32(HFSR)) {
-            self.with_backend(|b| b.write_u32(HFSR, hfsr));
-        }
-    }
-
     /// 停住时的断点命中判定 + 条件求值（对照 _service_breakpoint_state）。
     fn on_halted(&mut self) {
         // 热点观察点提醒：同一次武装期间"短时间内反复停住"说明被观察的地址每圈都会被
@@ -1659,6 +1596,7 @@ impl Engine {
         // 这里只**记录**命中描述，日志统一在拿到 PC 之后发一行。
         let watchpoints = self.owned_watchpoints.clone();
         let mut watch_hit: Option<String> = None;
+        let mut watch_address = None;
         if !watchpoints.is_empty() {
             // 优先用 `poll_state` 入口取样的原值（最早时刻，标志还没被 PPB 访问清掉）；
             // 取样里看不出命中时，回退就地面读一次 —— 覆盖"取样时还在跑、之后才停住"
@@ -1675,6 +1613,7 @@ impl Engine {
                         == Some(true)
                 {
                     watch_hit = Some(format!("{addr:#010x}"));
+                    watch_address = Some(addr);
                     self.with_backend(|b| b.write_u32(func, 0));
                     self.with_backend(|b| b.write_u32(func, dwt::DWT_FN_DATA_RW_4B));
                 }
@@ -1682,6 +1621,7 @@ impl Engine {
             // MATCHED 没能定位时，用 dwt::DFSR 兜底（写命中走这条路）
             if watch_hit.is_none() && dwt_trap {
                 watch_hit = Some(if watchpoints.len() == 1 {
+                    watch_address = Some(watchpoints[0].1);
                     format!("{:#010x}", watchpoints[0].1)
                 } else {
                     format!("（已武装 {} 个之一）", watchpoints.len())
@@ -1692,14 +1632,17 @@ impl Engine {
                 self.with_backend(|b| b.write_u32(dwt::DFSR, dfsr));
             }
         }
-        // 故障分析：CFSR 非零说明发生过故障（粘滞标志）——解码原因并清除，
-        // 下次 halt 只报新故障
-        self.report_fault_status();
-        let Some(pc) = self.with_backend(|b| b.read_core_register("pc")) else {
+        if let Some(Ok(Some(snapshot))) = self.backend.as_mut().map(|b| fault::capture(b.as_mut())) {
+            self.emit(Event::Fault { snapshot });
+        }
+        let pc = self.with_backend(|b| b.read_core_register("pc")).map(|pc| pc & !1);
+        if watch_hit.is_some() {
+            self.emit(Event::WatchpointHit { address: watch_address, pc });
+        }
+        let Some(pc) = pc else {
             self.send_regs_and_stack();
             return;
         };
-        let pc = pc & !1;
 
         // 匹配断点：PC、PC-2、PC-4（硬件断点偏移）
         let hit = self

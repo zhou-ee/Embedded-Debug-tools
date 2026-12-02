@@ -4,6 +4,7 @@ import com.intellij.mcpserver.ClientInfo
 import com.intellij.mcpserver.McpCallAdditionalDataElement
 import com.intellij.mcpserver.McpCallInfo
 import com.intellij.mcpserver.McpExpectedError
+import com.intellij.mcpserver.McpSessionInvocationMode
 import com.intellij.mcpserver.McpTool
 import com.intellij.mcpserver.McpToolCallResult
 import com.intellij.mcpserver.McpToolFilterProvider
@@ -23,6 +24,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.embedded.monitor.agent.AgentService
+import org.embedded.monitor.agent.CortexFault
 import org.embedded.monitor.agent.EngineEvent
 import org.embedded.monitor.agent.ScopeRawSample
 import org.embedded.monitor.core.ValueFormat
@@ -46,7 +48,7 @@ class EmbeddedMonitorMcpToolsTest {
     @Test
     fun bundledMcpAllowsAccessByDefaultAndPersistsProjectOptOut() {
         val tools = discoverTools()
-        assertEquals(listOf("embedded_scope_capture", "embedded_scope_read", "embedded_scope_status", "embedded_watch_read"),
+        assertEquals(listOf("embedded_mcp_self_check", "embedded_scope_capture", "embedded_scope_read", "embedded_scope_status", "embedded_watch_read"),
             tools.keys.sorted())
         val project = projectRule.project
         val access = EmbeddedMonitorMcpAccess.getInstance(project)
@@ -64,6 +66,38 @@ class EmbeddedMonitorMcpToolsTest {
         }
         assertTrue(EmbeddedMonitorMcpAccess(project).isEnabled())
         assertFalse(call(tool).isError)
+    }
+
+    @Test
+    fun selfCheckRedactsScopeWhenDisabledAndReportsActualToolFilters() {
+        val access = EmbeddedMonitorMcpAccess.getInstance(projectRule.project)
+        val tool = discoverTools().getValue("embedded_mcp_self_check")
+        val nativeStatus = "xdebug_get_debugger_status"
+        val write = "xdebug_set_variable"
+        val original = McpDebugPermissions.enabled.value
+        try {
+            McpDebugPermissions.setEnabled(emptySet())
+            access.setEnabled(true)
+            val active = checkNotNull(call(tool).structuredContent)
+            assertEquals("direct", active.getValue("connectionMode").jsonPrimitive.content)
+            assertEquals("disconnected", active.getValue("scope").jsonObject.getValue("targetState").jsonPrimitive.content)
+            val states = active.getValue("tools").jsonObject
+            assertTrue(states.getValue(nativeStatus).jsonPrimitive.content in setOf("available", "router_only"))
+            assertEquals("disabled", states.getValue(write).jsonPrimitive.content)
+            val routed = checkNotNull(call(tool, mode = McpSessionInvocationMode.VIA_ROUTER).structuredContent)
+            assertEquals("router", routed.getValue("connectionMode").jsonPrimitive.content)
+            assertEquals("available", routed.getValue("tools").jsonObject.getValue(nativeStatus).jsonPrimitive.content)
+            assertEquals("disabled", routed.getValue("tools").jsonObject.getValue(write).jsonPrimitive.content)
+            access.setEnabled(false)
+            val disabled = checkNotNull(call(tool).structuredContent)
+            assertEquals("false", disabled.getValue("projectReadAccess").jsonPrimitive.content)
+            assertEquals(kotlinx.serialization.json.JsonNull, disabled.getValue("scope"))
+            assertTrue(disabled.getValue("tools").jsonObject.getValue("embedded_mcp_self_check").jsonPrimitive.content
+                in setOf("available", "router_only"))
+        } finally {
+            McpDebugPermissions.setEnabled(original)
+            access.setEnabled(true)
+        }
     }
 
     @Test
@@ -225,6 +259,9 @@ class EmbeddedMonitorMcpToolsTest {
             sample(1007, 3)
             sample(1008, 4)
             pauseEvent("markScopeMcpPause")
+            val fault = CortexFault(0x410FC241, 0x00008200, 0x40000000, null, 0x90001234,
+                3, 0x08001000, null, null, listOf("PRECISERR", "FORCED"), null)
+            receive.invoke(service, EngineEvent.Fault(fault))
             fun recording() = callJson(statusTool, buildJsonObject { put("recordingId", recordingId) })
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
             var completed = recording()
@@ -257,6 +294,11 @@ class EmbeddedMonitorMcpToolsTest {
             val incident = callJson(captureTool, attachArgs)
             assertEquals("2000000", incident.getValue("lastSampleMinusTriggerNs").jsonPrimitive.content)
             val saved = callJson(statusTool, buildJsonObject { put("captureId", captureId) })
+            val savedFault = saved.getValue("timeline").jsonArray.single { it.jsonObject.getValue("kind").jsonPrimitive.content == "FAULT" }.jsonObject
+            assertEquals("HOST_OBSERVED", savedFault.getValue("clock").jsonPrimitive.content)
+            assertEquals(pauseId, savedFault.getValue("pauseId").jsonPrimitive.content)
+            assertEquals("1008000000", savedFault.getValue("anchorNs").jsonPrimitive.content)
+            assertEquals(fault.bfar.toString(), savedFault.getValue("fault").jsonObject.getValue("bfar").jsonPrimitive.content)
             assertEquals("0x08000400", saved.getValue("incident").jsonObject.getValue("clientSuppliedResults").jsonObject
                 .getValue("xdebug_get_registers").jsonObject.getValue("pc").jsonPrimitive.content)
             val persisted = callJson(captureTool, buildJsonObject {
@@ -278,6 +320,8 @@ class EmbeddedMonitorMcpToolsTest {
             })
             assertEquals(samples.getValue("points"),
                 reopened.getValue("channels").jsonArray.single().jsonObject.getValue("points"))
+            val replayed = callJson(statusTool, buildJsonObject { put("recordId", recordId) })
+            assertEquals(saved.getValue("timeline"), replayed.getValue("scope").jsonObject.getValue("timeline"))
         } finally {
             archive?.let { Files.deleteIfExists(it) }
             pauseEvent("clearScopeMcpPause")
@@ -296,6 +340,8 @@ class EmbeddedMonitorMcpToolsTest {
         val channel = checkNotNull(service.addScopeVariable("test_counter", 0x20001000, 4, "unsigned", fixedAddress = true))
         val channelIds = JsonArray(listOf(JsonPrimitive(channel.channelId.toString())))
         val desired = service.javaClass.getDeclaredField("desiredRunning").apply { isAccessible = true }.get(service) as AtomicBoolean
+        val stateChange = service.javaClass.getDeclaredField("lastStateChangeAt").apply { isAccessible = true }
+        val lastStateChange = stateChange.getLong(service)
         val receive = service.javaClass.getDeclaredMethod("onEngineEvent", EngineEvent::class.java).apply { isAccessible = true }
         fun sample(t: Double, value: Byte) = receive.invoke(service,
             EngineEvent.ScopeData(listOf(ScopeRawSample(t, mapOf("0x20001000" to byteArrayOf(value, 0, 0, 0))))))
@@ -310,6 +356,8 @@ class EmbeddedMonitorMcpToolsTest {
             .getValue("points").jsonArray.map { it.jsonObject.getValue("value").jsonPrimitive.content }
 
         access.setEnabled(true)
+        // Keep the production reconnect timer out of this synthetic, sample-only session.
+        stateChange.setLong(service, Long.MAX_VALUE)
         desired.set(true)
         try {
             sample(1.0, 101)
@@ -333,6 +381,16 @@ class EmbeddedMonitorMcpToolsTest {
             val cursor = checkNotNull(read(live).structuredContent).getValue("nextAfterNs").jsonPrimitive.content.toLong()
             sample(1.001, 102)
             assertEquals(listOf("102"), pointValues(read(live, cursor).structuredContent))
+            service.setScopeSelection(live, 1_000_000_000, 1_000_500_000)
+            assertEquals("1000500000", status().getValue("selection").jsonObject.getValue("bounds").jsonObject
+                .getValue("toNs").jsonPrimitive.content)
+            val selectedRead = call(tools.getValue("embedded_scope_read"), buildJsonObject {
+                put("viewId", live)
+                put("channelIds", channelIds)
+                put("useSelection", true)
+                put("rawLimit", 10)
+            })
+            assertEquals(listOf("101"), pointValues(selectedRead.structuredContent))
 
             val timerStarted = access.javaClass.getDeclaredField("timedCaptureRunning")
                 .apply { isAccessible = true }.get(access) as AtomicBoolean
@@ -348,7 +406,10 @@ class EmbeddedMonitorMcpToolsTest {
             assertTrue(timerStarted.get())
             sample(1.25, 104)
             sample(2.002, 105)
-            val timedId = checkNotNull(timed.get(3, TimeUnit.SECONDS).structuredContent)
+            val lastSample = status().getValue("channels").jsonArray.single().jsonObject.getValue("latestNs")
+            assertTrue(lastSample.jsonPrimitive.content.toLong() >= 2_001_000_000L)
+            // Let the capture's own timeout surface on a heavily loaded IDE test runner.
+            val timedId = checkNotNull(timed.get(10, TimeUnit.SECONDS).structuredContent)
                 .getValue("streamId").jsonPrimitive.content
             assertEquals(listOf("104"), pointValues(read(timedId).structuredContent))
 
@@ -356,10 +417,12 @@ class EmbeddedMonitorMcpToolsTest {
             sample(2.003, 103)
             assertTrue(runCatching { read(live, cursor) }.exceptionOrNull() is McpExpectedError)
             val rebound = status().getValue("streamId").jsonPrimitive.content
+            assertEquals("null", status().getValue("selection").toString())
             assertEquals(listOf("103"), pointValues(read(rebound).structuredContent))
             assertEquals(listOf("101"), pointValues(read(capture).structuredContent))
         } finally {
             desired.set(false)
+            stateChange.setLong(service, lastStateChange)
             access.setEnabled(false)
             access.setEnabled(true)
         }
@@ -449,11 +512,13 @@ class EmbeddedMonitorMcpToolsTest {
     private fun discoverTools() = McpToolsProvider.EP.extensionList.flatMap { it.getTools() }
         .associateBy { it.descriptor.name }.filterKeys { it.startsWith("embedded_") }
 
-    private fun call(tool: McpTool, args: JsonObject = JsonObject(emptyMap())): McpToolCallResult {
+    private fun call(
+        tool: McpTool, args: JsonObject = JsonObject(emptyMap()), mode: McpSessionInvocationMode = McpSessionInvocationMode.DIRECT,
+    ): McpToolCallResult {
         val context = McpCallAdditionalDataElement(McpCallInfo(
             callId = 1, clientInfo = ClientInfo("EmbeddedMonitorTest", "1"), project = projectRule.project,
             mcpToolDescriptor = tool.descriptor, rawArguments = args, meta = args,
-            mcpSessionOptions = McpServerService.McpSessionOptions(McpServerService.AskCommandExecutionMode.ASK),
+            mcpSessionOptions = McpServerService.McpSessionOptions(McpServerService.AskCommandExecutionMode.ASK, invocationMode = mode),
         ))
         return runBlocking(context) { tool.call(args) }
     }

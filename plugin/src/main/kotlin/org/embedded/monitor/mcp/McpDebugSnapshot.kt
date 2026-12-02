@@ -3,16 +3,10 @@ package org.embedded.monitor.mcp
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.intellij.mcpserver.McpExpectedError
-import com.intellij.mcpserver.McpSessionInvocationMode
 import com.intellij.mcpserver.McpTool
-import com.intellij.mcpserver.McpToolFilterProvider
-import com.intellij.mcpserver.McpToolInvocationMode
-import com.intellij.mcpserver.McpToolsProvider
-import com.intellij.mcpserver.mcpCallInfo
 import com.intellij.openapi.project.Project
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
@@ -23,6 +17,7 @@ import kotlinx.serialization.json.put
 import org.embedded.monitor.registers.SvdAutoLocator
 import org.embedded.monitor.registers.SvdParser
 import org.embedded.monitor.registers.SvdRegisterReadPolicy
+import org.embedded.monitor.core.ScopeTimelineEvent
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -33,6 +28,7 @@ internal data class ScopeMcpDebuggerSnapshot(
     val debuggerSessionId: String,
     val sections: Map<String, ScopeMcpSnapshotSection>,
     val incident: ScopeMcpIncident? = null,
+    val timeline: List<ScopeTimelineEvent>? = null,
 )
 
 /** Narrow delegation to the IDE's own filtered debugger tools, in the original MCP project context. */
@@ -150,21 +146,13 @@ internal class McpDebugSnapshot(private val tools: Map<String, McpTool>) {
             "session" to "xdebug_get_debugger_status",
             "stack" to "xdebug_get_stack",
             "registers" to "xdebug_get_registers",
+            "fault" to "xdebug_get_fault_status",
             "svd" to "xdebug_read_svd_registers",
             "freertos" to "xdebug_read_freertos_objects",
         )
 
-        suspend fun current(): McpDebugSnapshot {
-            val options = currentCoroutineContext().mcpCallInfo.mcpSessionOptions
-            val routed = options.invocationMode == McpSessionInvocationMode.VIA_ROUTER
-            val mode = if (routed) McpToolInvocationMode.VIA_ROUTER else McpToolInvocationMode.DIRECT
-            val candidates = McpToolsProvider.EP.extensionList.flatMap { it.getTools() }
-                .filter { it.descriptor.name in namesBySection.values && options.toolFilter?.shouldInclude(it) != false }
-            val context = McpToolFilterProvider.McpToolFilterContext(candidates)
-            McpToolFilterProvider.EP.extensionList.forEach { it.applyFilters(context, null, options, mode) }
-            val exposed = if (routed) context.onTools + context.routerOnlyTools else context.onTools
-            return McpDebugSnapshot(exposed.associateBy { it.descriptor.name })
-        }
+        suspend fun current(): McpDebugSnapshot =
+            McpDebugSnapshot(McpToolExposure.current(namesBySection.values.toSet()).available)
 
         private fun JsonObject.string(name: String): String? =
             get(name)?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString

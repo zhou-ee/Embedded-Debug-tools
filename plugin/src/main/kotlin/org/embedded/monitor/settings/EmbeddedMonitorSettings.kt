@@ -15,6 +15,14 @@ data class PersistedWatchItem(
     var declarationFile: String = "",
 )
 
+data class PersistedTuningItem(
+    var expression: String = "",
+    var declarationFile: String = "",
+    var typeName: String = "",
+    var encoding: String = "",
+    var size: Int = 0,
+)
+
 /** 示波通道持久化。 */
 data class PersistedScopeChannel(
     var name: String = "",
@@ -81,6 +89,7 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
         /** 实时变量监视刷新频率（Hz）：2 ~ 15，默认 5 */
         var watchRefreshFreq: Int = 5,
         var watchItems: MutableList<PersistedWatchItem> = mutableListOf(),
+        var tuningItems: MutableList<PersistedTuningItem> = mutableListOf(),
         var scopeChannels: MutableList<PersistedScopeChannel> = mutableListOf(),
         var scopeSplitDisplay: Boolean = false,
         /** 示波数据源：swd（SWD 轮询）/ rtt（RTT 推送）/ uart（串口，待硬件） */
@@ -141,6 +150,7 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
     val registerAutoRefreshPaths: MutableSet<String> get() = state.registerAutoRefreshPaths
     val watchRefreshFreq: Int get() = snapWatchFreq(state.watchRefreshFreq)
     val watchItems: MutableList<PersistedWatchItem> get() = state.watchItems
+    val tuningItems: MutableList<PersistedTuningItem> get() = state.tuningItems
     val scopeChannels: MutableList<PersistedScopeChannel> get() = state.scopeChannels
 
     fun update(block: (State) -> Unit) {

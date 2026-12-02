@@ -22,7 +22,7 @@ internal class ScopeSpectrumChart : JPanel() {
     init {
         preferredSize = Dimension(JBUI.scale(700), JBUI.scale(285))
         background = JBColor.PanelBackground
-        accessibleContext.accessibleName = "FFT 幅度频谱"
+        getAccessibleContext().accessibleName = "FFT 幅度频谱"
         toolTipText = "频率和幅值"
         addMouseWheelListener { event ->
             binAt(event)?.let { zoom(event.wheelRotation < 0, it) }

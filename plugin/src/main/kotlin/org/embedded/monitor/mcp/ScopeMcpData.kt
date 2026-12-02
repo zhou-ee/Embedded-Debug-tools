@@ -2,6 +2,7 @@ package org.embedded.monitor.mcp
 
 import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.ScopeSamples
+import org.embedded.monitor.core.ScopeTimelineEvent
 import org.embedded.monitor.core.ValueFormat
 import java.util.UUID
 
@@ -18,6 +19,10 @@ internal data class ScopeMcpChannel(
 )
 
 internal data class ScopeMcpBounds(val fromNs: Long, val toNs: Long)
+
+internal data class ScopeSelection(val streamId: String, val bounds: ScopeMcpBounds)
+
+internal data class ScopeSelectionState(val streamId: String, val retained: ScopeMcpBounds?, val selection: ScopeSelection?)
 
 internal data class ScopeMcpFrame(
     val id: String,
@@ -40,6 +45,8 @@ internal data class ScopeMcpFrame(
     val sourceStreamId: String? = null,
     val context: ScopeMcpContext? = null,
     val triggerRequest: ScopeMcpTriggerRequest? = null,
+    val timeline: List<ScopeTimelineEvent>? = null,
+    val selection: ScopeSelection? = null,
 ) {
     fun status() = ScopeMcpStatus(
         id, state, paused, selectedSource, configuredRateHz,
@@ -53,6 +60,8 @@ internal data class ScopeMcpFrame(
         sourceStreamId = sourceStreamId,
         context = context,
         triggerRequest = triggerRequest,
+        timeline = timeline,
+        selection = selection,
     )
 }
 
@@ -79,6 +88,8 @@ internal data class ScopeMcpStatus(
     val debuggerCapabilities: Map<String, Boolean>? = null,
     val pluginVersion: String? = null,
     val triggerRequest: ScopeMcpTriggerRequest? = null,
+    val timeline: List<ScopeTimelineEvent>? = null,
+    val selection: ScopeSelection? = null,
 )
 
 internal data class ScopeMcpChannelInfo(
@@ -118,6 +129,22 @@ internal object ScopeMcpData {
     const val MAX_CAPTURE_SECONDS = 30
     private const val RECENT_NS = 2_000_000_000L
 
+    fun selectedRange(frame: ScopeMcpFrame, ids: List<String>, selection: ScopeSelection? = frame.selection, afterNs: Long? = null): ScopeMcpRange {
+        val current = requireNotNull(selection) { "Select a time range in the oscilloscope first." }
+        requireRetainedRange(frame, selectChannels(frame, ids), current)
+        val (from, to) = current.bounds
+        require(afterNs == null || afterNs in 0 until to) { "afterNs must precede the end of the selected range." }
+        return ScopeMcpRange(if (afterNs == null) from else maxOf(from, afterNs + 1), to)
+    }
+
+    internal fun requireRetainedRange(frame: ScopeMcpFrame, channels: List<ScopeMcpChannel>, selection: ScopeSelection) {
+        require(frame.id == selection.streamId && frame.captureBounds == null) { "The selected range belongs to a different waveform stream." }
+        val (from, to) = selection.bounds
+        require(channels.isNotEmpty() && channels.all { channel ->
+            channel.oldestNs?.let { it <= from } == true && channel.latestNs?.let { it >= to } == true
+        }) { "The selected range is no longer fully retained for these channels. Make a new selection." }
+    }
+
     fun capture(frame: ScopeMcpFrame, ids: List<String>, range: ScopeMcpRange): ScopeMcpFrame {
         val end = range.toNs ?: selectChannels(frame, ids).map { it.latestNs }.let { ends ->
             require(ends.none { it == null }) { "Some selected channels have no retained samples." }
@@ -146,6 +173,8 @@ internal object ScopeMcpData {
             captureBounds = bounds,
             debugPause = null,
             sourceStreamId = frame.sourceStreamId ?: frame.id,
+            timeline = frame.timeline?.filter { event -> event.anchorNs?.let { it in bounds.fromNs..bounds.toNs } == true },
+            selection = null,
         )
     }
 

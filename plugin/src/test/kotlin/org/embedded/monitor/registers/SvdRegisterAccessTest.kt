@@ -79,6 +79,20 @@ class SvdRegisterAccessTest {
     }
 
     @Test
+    fun verificationSkipsWriteActionsAndReadSideEffects() {
+        val value = SvdField("VALUE", bitOffset = 4, bitWidth = 2)
+        val clear = SvdField("FLAG", bitOffset = 0, bitWidth = 1, writeAction = SvdWriteAction.ONE_TO_CLEAR)
+        val reg = SvdRegister("MIX", address = 0x40000000, path = "TEST/MIX", fields = listOf(value, clear))
+        val write = SvdRegisterWrite(reg)
+        assertEquals(0x30UL, write.verificationMask(null, true))
+        assertEquals(0x30UL, write.verificationMask(value, true))
+        assertEquals(0UL, write.verificationMask(clear, true))
+        assertEquals(0UL, write.verificationMask(value, false))
+        assertEquals(0UL, write.verificationMask(null,
+            SvdRegisterReadPolicy(listOf(reg.copy(readAction = "clear"))).mayPoll(reg)))
+    }
+
+    @Test
     fun rejectsWriteOutsideConstraintAndUnresolvedRegisterInheritance() {
         val reg = SvdRegister("LIMIT", address = 0x40000000, path = "TEST/LIMIT",
             writeConstraint = SvdWriteConstraint(minimum = 1UL, maximum = 5UL))

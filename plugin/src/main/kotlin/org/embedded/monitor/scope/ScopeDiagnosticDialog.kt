@@ -1,5 +1,6 @@
 package org.embedded.monitor.scope
 
+import com.intellij.icons.AllIcons
 import com.google.gson.GsonBuilder
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
@@ -17,6 +18,7 @@ import org.embedded.monitor.mcp.ScopeMcpData
 import org.embedded.monitor.mcp.ScopeMcpRange
 import java.awt.BorderLayout
 import java.awt.Dimension
+import java.awt.FlowLayout
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -48,7 +50,7 @@ internal class ScopeDiagnosticDialog(
             }
         }
     }
-    private val compare = JButton("对比所选").apply { isEnabled = false }
+    private val compare = JButton().withScopeIcon(AllIcons.Actions.Diff, "对比所选诊断记录", "选择两条记录后对比").apply { isEnabled = false }
     private var loading = false
 
     init {
@@ -66,7 +68,7 @@ internal class ScopeDiagnosticDialog(
         preferredSize = Dimension(JBUI.scale(610), JBUI.scale(320))
         add(JBLabel("选择一条记录回放，或选择两条记录对比。"), BorderLayout.NORTH)
         add(JBScrollPane(list), BorderLayout.CENTER)
-        add(compare, BorderLayout.SOUTH)
+        add(JPanel(FlowLayout(FlowLayout.RIGHT, 0, 0)).apply { add(compare) }, BorderLayout.SOUTH)
     }
 
     override fun getPreferredFocusedComponent(): JComponent = list
@@ -83,8 +85,8 @@ internal class ScopeDiagnosticDialog(
                 val id = index.toLong()
                 channel.id to ScopeVariable(channel.name, id, channel.format.byteSize, channel.format, index, channelId = id)
             }.toMap()
-            ScopeStatisticsDialog(project, rows, variables, checkNotNull(frame.captureBounds),
-                frame.channels.associateBy { it.id }, item.title, details).show()
+            ScopeReplayDialog(project, rows, variables, checkNotNull(frame.captureBounds),
+                frame.channels.associateBy { it.id }, item.title, details, frame.timeline.orEmpty(), frame.incident).show()
         }
     }
 

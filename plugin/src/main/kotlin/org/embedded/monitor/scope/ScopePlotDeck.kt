@@ -1,15 +1,18 @@
 package org.embedded.monitor.scope
 
+import com.intellij.icons.AllIcons
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
 import org.embedded.monitor.core.HoverState
 import org.embedded.monitor.core.SampleSeries
 import org.embedded.monitor.core.ScopeSample
+import org.embedded.monitor.core.ScopeTimelineEvent
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ScopeWaveformPanel
 import org.embedded.monitor.core.ScopeXAxis
 import org.embedded.monitor.mcp.ScopeMcpChannel
+import org.embedded.monitor.mcp.ScopeMcpBounds
 import org.embedded.monitor.mcp.ScopeMcpRange
 import java.awt.BorderLayout
 import java.awt.Dimension
@@ -41,6 +44,8 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
     private var rate = 0.0
     private var grid = true
     private var mode = ScopeWaveformPanel.DisplayMode.LINE
+    private var timelineEvents: List<ScopeTimelineEvent> = emptyList()
+    private var timeSelection: ScopeMcpBounds? = null
 
     var onFollowChange: ((Boolean) -> Unit)? = null
     var onAutoRangeChange: ((Boolean) -> Unit)? = null
@@ -49,6 +54,7 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
     var onRequestSetValuePerDiv: (() -> Unit)? = null
     var onRequestClearData: (() -> Unit)? = null
     var onRequestExportCsv: (() -> Unit)? = null
+    var onTimeSelection: ((ScopeMcpBounds) -> Unit)? = null
 
     init {
         add(pane(0).plot, BorderLayout.CENTER)
@@ -56,9 +62,7 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
 
     private fun pane(lane: Int): Pane = panes.getOrPut(lane) {
         val plot = ScopeWaveformPanel()
-        val auto = JToggleButton("Y 自动", true).apply {
-            accessibleContext.accessibleName = "分区 $lane 的 Y 轴自动量程"
-            toolTipText = "切换此分区的 Y 轴自动量程"
+        val auto = JToggleButton("", true).withScopeIcon(AllIcons.Actions.MoveTo2, "分区 $lane 的 Y 轴自动量程").apply {
             addActionListener {
                 activate(lane)
                 plot.setAutoRange(isSelected)
@@ -78,6 +82,9 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
         plot.setSampleRate(rate)
         plot.showGrid = grid
         plot.displayMode = mode
+        plot.setTimelineEvents(timelineEvents)
+        plot.setTimeSelection(timeSelection)
+        plot.onTimeSelection = { onTimeSelection?.invoke(it) }
         plot.onPlotActivated = { activate(lane) }
         plot.onAutoRangeChange = {
             auto.isSelected = it
@@ -226,13 +233,11 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
         pane(if (split) lane ?: active else 0).plot
 
     fun spectrumSnapshot(): SpectrumSnapshot {
-        val bounds = if (axis != null) null else target().timeRange().let { (from, to) ->
-            (from * 1e9).toLong().coerceAtLeast(0L) to ceil(to * 1e9).toLong().coerceAtLeast(0L)
-        }
+        val bounds = currentTimeBounds()
         val snapshot = channels.filter { it.visible && it.resolved && it.channelId != axis?.channel?.channelId }.mapNotNull { channel ->
             val samples = data[channel.channelId] ?: return@mapNotNull null
-            val points = if (bounds == null) samples else ScopeMcpRange(bounds.first, bounds.second)
-                .select(samples, bounds.first, bounds.second)
+            val points = if (bounds == null) samples else ScopeMcpRange(bounds.fromNs, bounds.toNs)
+                .select(samples, bounds.fromNs, bounds.toNs)
             if (points.isEmpty()) return@mapNotNull null
             ScopeMcpChannel(channel.channelId.toString(), channel.name, channel.format, false, true,
                 points.first().timestampNanos, points.last().timestampNanos, points)
@@ -241,6 +246,19 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
     }
 
     fun setFollowLatest(follow: Boolean) = target().setFollowLatest(follow)
+    fun currentTimeBounds(): ScopeMcpBounds? = if (axis != null) null else target().timeRange().let { (from, to) ->
+        ScopeMcpBounds((from * 1e9).toLong().coerceAtLeast(0L), ceil(to * 1e9).toLong().coerceAtLeast(0L))
+    }
+    fun setTimeSelection(bounds: ScopeMcpBounds?) {
+        timeSelection = bounds
+        panes.values.forEach { it.plot.setTimeSelection(bounds) }
+    }
+    fun cancelTimeSelectionDrag() = panes.values.forEach { it.plot.cancelTimeSelectionDrag() }
+    fun setTimelineEvents(events: List<ScopeTimelineEvent>) {
+        timelineEvents = events
+        panes.values.forEach { it.plot.setTimelineEvents(events) }
+    }
+    fun revealTimelineEvent(timestampNs: Long) = target().revealTimelineEvent(timestampNs)
     fun setAutoRange(auto: Boolean, lane: Int? = null) = target(lane).setAutoRange(auto)
     fun setYRange(min: Double, max: Double, lane: Int? = null) = target(lane).setYRange(min, max)
     fun timePerDivision(): Double = target().timePerDivision()

@@ -23,6 +23,9 @@ import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import org.embedded.monitor.agent.AgentService
+import org.embedded.monitor.agent.TargetWriteVerification
+import org.embedded.monitor.agent.VerificationState
+import org.embedded.monitor.agent.registerWord
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
 import java.awt.BorderLayout
 import java.awt.CardLayout
@@ -90,8 +93,7 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         private set
 
     // SVD 模型与树模型（pooled 线程写、EDT 读，需要 @Volatile 保证可见性）
-    @Volatile
-    private var svdDevice: SvdDevice? = null
+    @Volatile private var svdDevice: SvdDevice? = null
     private var readPolicy = SvdRegisterReadPolicy()
     @Volatile private var disposed = false
     private var svdLoadRevision = 0L
@@ -668,7 +670,9 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
             ) != Messages.YES
         ) return
         if (isCurrentAccess(device, svc, epoch)) {
-            completeRegisterWrite(reg, device, svc.writeMmio(reg.address, reg.size, word))
+            val mask = write.verificationMask(null, readPolicy.mayPoll(reg))
+            completeRegisterWrite(reg, device, svc.writeMmio(reg.address, reg.size, mask, false, epoch,
+                { isCurrentAccess(device, svc, epoch) }) { word })
         }
     }
 
@@ -693,14 +697,9 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         }
         val input = promptHex("写入位域", "${reg.name}.${field.name} ${field.bitsText}\n$hint", currentField) ?: return
         if (!isCurrentAccess(device, svc, epoch)) return
-        val read = if (write.needsCurrentForField(field)) {
-            svc.readMmio(reg.address, reg.size, 1).thenApply { decodeRegister(it, 0, reg.size).toULong() }
-        } else java.util.concurrent.CompletableFuture.completedFuture(null)
-        val operation = read.thenCompose { current ->
-            check(isCurrentAccess(device, svc, epoch)) { "SVD 或调试会话已切换" }
-            val word = write.wordForField(field, input, current, canPoll)
-            svc.writeMmio(reg.address, reg.size, word)
-        }
+        val mask = write.verificationMask(field, canPoll)
+        val operation = svc.writeMmio(reg.address, reg.size, mask, write.needsCurrentForField(field), epoch,
+            { isCurrentAccess(device, svc, epoch) }) { current -> write.wordForField(field, input, current, canPoll) }
         completeRegisterWrite(reg, device, operation)
     }
 
@@ -715,18 +714,20 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
     private fun isCurrentAccess(device: SvdDevice?, svc: AgentService, epoch: Long): Boolean =
         !disposed && svdDevice === device && svc.watchBindingEpoch == epoch
 
-    private fun completeRegisterWrite(reg: SvdRegister, device: SvdDevice?, operation: java.util.concurrent.CompletableFuture<*>) {
-        operation.whenComplete { _, error ->
+    private fun completeRegisterWrite(reg: SvdRegister, device: SvdDevice?, operation: java.util.concurrent.CompletableFuture<TargetWriteVerification>) {
+        operation.whenComplete { result, error ->
             UIUtil.invokeLaterIfNeeded {
                 if (disposed || svdDevice !== device) return@invokeLaterIfNeeded
                 if (error != null) {
-                    Messages.showErrorDialog(project, error.cause?.message ?: error.message, "寄存器写入失败")
-                } else if (readPolicy.mayPoll(reg)) {
-                    readRegisterBlocks(listOf(reg), explicit = true)
+                    Messages.showErrorDialog(project, error.cause?.message ?: error.message, "寄存器写入未确认")
                 } else {
-                    registerValues.remove(reg.path)
+                    val value = result.bytes?.registerWord()?.toLong()
+                    if (value == null) registerValues.remove(reg.path) else registerValues[reg.path] = value
                     updateBitfieldTable()
                     tree.repaint()
+                    val level = if (result.state == VerificationState.MATCH) com.intellij.notification.NotificationType.INFORMATION
+                        else com.intellij.notification.NotificationType.WARNING
+                    agentService?.notify("${reg.path} · ${result.message()}", level)
                 }
             }
         }

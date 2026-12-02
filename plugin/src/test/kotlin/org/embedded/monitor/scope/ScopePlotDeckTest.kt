@@ -4,6 +4,7 @@ import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ScopeWaveformPanel
 import org.embedded.monitor.core.ScopeXAxis
+import org.embedded.monitor.mcp.ScopeMcpBounds
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -16,6 +17,33 @@ import javax.swing.JScrollPane
 import javax.swing.SwingUtilities
 
 class ScopePlotDeckTest {
+    @Test
+    fun shiftDragUsesTheFrozenTimeViewportInEitherDirection() = SwingUtilities.invokeAndWait {
+        val deck = ScopePlotDeck()
+        val signal = ScopeVariable("signal", 0x20000000, 4)
+        val samples = List(51) { index -> ScopeSample(index * 200_000_000L, index.toFloat()) }
+        val selection = mutableListOf<ScopeMcpBounds>()
+        try {
+            deck.setFrame(mapOf(signal.channelId to samples), listOf(signal), null)
+            deck.onTimeSelection = { selection.add(it) }
+            deck.setTimePerDivision(0.4)
+            val plot = deck.components.single() as ScopeWaveformPanel
+            plot.setSize(640, 240)
+            fun mouse(kind: Int, x: Int, button: Int) = plot.dispatchEvent(MouseEvent(plot, kind, 0,
+                InputEvent.SHIFT_DOWN_MASK or InputEvent.BUTTON1_DOWN_MASK, x, 70, 1, false, button))
+            mouse(MouseEvent.MOUSE_PRESSED, 510, MouseEvent.BUTTON1)
+            deck.setFrame(mapOf(signal.channelId to (samples + ScopeSample(11_000_000_000L, 51f))), listOf(signal), null)
+            mouse(MouseEvent.MOUSE_DRAGGED, 170, MouseEvent.NOBUTTON)
+            mouse(MouseEvent.MOUSE_RELEASED, 170, MouseEvent.BUTTON1)
+            val interval = selection.single()
+            assertTrue(interval.fromNs in 6_000_000_000L..9_999_999_999L)
+            assertTrue(interval.toNs in (interval.fromNs + 1)..10_000_000_000L)
+            assertEquals(6.0 to 10.0, plot.timeRange())
+        } finally {
+            deck.stopRepaintTimer()
+        }
+    }
+
     @Test
     fun fftSnapshotUsesDisplayedTimeWindowAndOriginalTimestampsInVariableAxisMode() = SwingUtilities.invokeAndWait {
         val deck = ScopePlotDeck()

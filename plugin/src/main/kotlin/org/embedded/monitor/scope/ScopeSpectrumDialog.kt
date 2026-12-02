@@ -1,5 +1,6 @@
 package org.embedded.monitor.scope
 
+import com.intellij.icons.AllIcons
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.ComboBox
@@ -39,9 +40,9 @@ internal class ScopeSpectrumDialog(project: Project, private val channels: List<
         setSelectionMode(ListSelectionModel.SINGLE_SELECTION)
         accessibleContext.accessibleName = "FFT 峰值频率和幅值"
     }
-    private val zoomIn = JButton("放大").apply { toolTipText = "围绕选中的频率放大" }
-    private val zoomOut = JButton("缩小")
-    private val reset = JButton("全频段")
+    private val zoomIn = JButton().withScopeIcon(AllIcons.Graph.ZoomIn, "放大频谱", "围绕选中的频率放大")
+    private val zoomOut = JButton().withScopeIcon(AllIcons.Graph.ZoomOut, "缩小频谱")
+    private val reset = JButton().withScopeIcon(AllIcons.General.FitContent, "恢复全频段")
     private var peaks = emptyList<Int>()
     private var revision = 0
 

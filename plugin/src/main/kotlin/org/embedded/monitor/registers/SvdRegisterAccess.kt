@@ -154,6 +154,16 @@ internal class SvdRegisterWrite(private val register: SvdRegister) {
     fun needsCurrentForField(field: SvdField): Boolean =
         regions.any { it.field != field && it.writable && it.action == SvdWriteAction.MODIFY }
 
+    /** Verify only declared, readable ordinary-write bits. Status/command/reserved bits may change independently. */
+    fun verificationMask(field: SvdField?, canPoll: Boolean): ULong {
+        if (!canPoll || problem != null) return 0UL
+        return regions.filter {
+            it.writable && it.readable && it.action == SvdWriteAction.MODIFY &&
+                it.field?.writeConstraint?.writeAsRead != true &&
+                (if (field != null) it.field == field else it.field != null || register.fields.isEmpty())
+        }.fold(0UL) { mask, region -> mask or region.mask }
+    }
+
     fun wordForField(field: SvdField, value: ULong, current: ULong?, canPoll: Boolean): ULong {
         val restriction = fieldProblem(field, canPoll)
         check(restriction == null) { restriction.orEmpty() }

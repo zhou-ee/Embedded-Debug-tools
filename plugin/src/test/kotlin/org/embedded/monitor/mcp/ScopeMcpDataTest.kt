@@ -14,6 +14,26 @@ import java.io.StringWriter
 
 class ScopeMcpDataTest {
     @Test
+    fun `selected range is shared by capture and paged reads and rejects replaced data`() {
+        val signal = channel("1", ValueFormat.U32, sample(100, 10), sample(200, 20), sample(300, 30), sample(400, 40))
+        val selection = ScopeSelection("live-test", ScopeMcpBounds(150, 300))
+        val live = frame(signal).copy(selection = selection)
+        val ids = listOf("1")
+        val range = ScopeMcpData.selectedRange(live, ids)
+        val capture = ScopeMcpData.capture(live, ids, range)
+        assertEquals(selection.bounds, capture.captureBounds)
+        assertEquals(listOf(200L, 300L), capture.channels.single().samples.map { it.timestampNanos })
+        assertEquals(ScopeMcpRange(201, 300), ScopeMcpData.selectedRange(live, ids, afterNs = 200))
+        assertThrows(IllegalArgumentException::class.java) {
+            ScopeMcpData.selectedRange(live.copy(id = "live-next"), ids)
+        }
+        val evicted = signal.copy(oldestNs = 200, evictedThroughNs = 150, samples = signal.samples.drop(1))
+        assertThrows(IllegalArgumentException::class.java) {
+            ScopeMcpData.selectedRange(live.copy(channels = listOf(evicted)), ids)
+        }
+    }
+
+    @Test
     fun `raw pages use a common timestamp and cursor for uneven channels`() {
         val frame = frame(
             channel("1", ValueFormat.I32, sample(1, 10), sample(2, 20), sample(4, 40), sample(5, 50)),

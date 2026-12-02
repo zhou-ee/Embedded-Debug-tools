@@ -28,8 +28,11 @@ import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import org.embedded.monitor.agent.AgentService
 import org.embedded.monitor.agent.SymbolNode
+import org.embedded.monitor.agent.VerificationState
 import org.embedded.monitor.cmake.ElfAutoResolver
+import org.embedded.monitor.cmake.ElfMemoryDialog
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
+import org.embedded.monitor.settings.PersistedTuningItem
 import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.Dimension
@@ -1175,6 +1178,12 @@ class LiveWatchPanel(
             icon = AllIcons.Nodes.Artifact
         }
         popup.add(statusItem)
+        popup.add(JMenuItem("构建产物 Flash / RAM 对比…").apply {
+            addActionListener { ElfMemoryDialog(project).show() }
+        })
+        popup.add(JMenuItem("调参列表…").apply {
+            addActionListener { TuningDialog(project, service, EmbeddedMonitorSettings.getInstance(project).tuningItems).show() }
+        })
         popup.addSeparator()
 
         popup.add(JMenuItem("重载当前 ELF 符号表").apply {
@@ -1239,6 +1248,7 @@ class LiveWatchPanel(
             return
         }
         val fullPath = treeNode.data.fullPath
+        val epoch = service.watchBindingEpoch
         val fmtOverride = service.watchFormatOverride(fullPath)
         val currentBytes = treeNode.cachedBytes
         val currentVal = if (currentBytes != null) WatchValueFormatter.formatNativeValue(treeNode.data.node, currentBytes, fmtOverride) else ""
@@ -1265,15 +1275,34 @@ class LiveWatchPanel(
             Messages.showErrorDialog(project, "无效的内存地址 (0x%08X)，无法写入".format(Locale.ROOT, targetAddr), "写入失败")
             return
         }
-        service.writeMem(targetAddr, encoded, binding.entry).whenComplete { _, err ->
+        val verify = !binding.entry.evalOnly && service.staticTuningSymbol(fullPath, binding.entry.declarationFile)?.let {
+            it.address == targetAddr && it.size == encoded.size
+        } == true
+        service.writeMem(targetAddr, encoded, epoch, verify) { service.hasCurrentWatchItem(binding.entry) }.whenComplete { result, err ->
             ApplicationManager.getApplication().invokeLater {
+                if (project.isDisposed) return@invokeLater
                 if (err != null) {
-                    service.notify("写内存失败: ${err.message ?: "未知错误"}")
+                    service.notify("$fullPath · 写入未确认（${err.cause?.message ?: err.message ?: "未知错误"}）")
                 } else {
-                    service.notify("已写入 $fullPath = $input", com.intellij.notification.NotificationType.INFORMATION)
+                    val kind = if (result.state == VerificationState.MATCH) com.intellij.notification.NotificationType.INFORMATION
+                        else com.intellij.notification.NotificationType.WARNING
+                    service.notify("$fullPath = $input · ${result.message()}", kind)
                 }
             }
         }
+    }
+
+    private fun pinForTuning(binding: WatchNodeData) {
+        val node = service.staticTuningSymbol(binding.fullPath, binding.entry.declarationFile)
+        if (node == null) {
+            Messages.showInfoMessage(project, "仅可固定当前 ELF 中地址明确的数值或布尔标量。", "调参列表")
+            return
+        }
+        val list = EmbeddedMonitorSettings.getInstance(project).tuningItems
+        val item = PersistedTuningItem(binding.fullPath, node.declFile.orEmpty(), node.typeName, node.encoding, node.size)
+        list.removeIf { it.expression == item.expression && it.declarationFile == item.declarationFile }
+        list.add(item)
+        TuningDialog(project, service, list).show()
     }
 
     private fun promptViewPointerAsArray(treeNode: LiveWatchTreeNode) {
@@ -1478,6 +1507,12 @@ class LiveWatchPanel(
                 icon = AllIcons.Actions.Edit
                 addActionListener { if (hasCurrentBinding(treeNode, binding)) promptEditValue(treeNode) }
             })
+            if (!binding.entry.evalOnly && !treeNode.isPointer &&
+                service.staticTuningSymbol(binding.fullPath, binding.entry.declarationFile)?.address == physicalAddr) {
+                menu.add(JMenuItem("固定到调参列表…").apply {
+                    addActionListener { if (hasCurrentBinding(treeNode, binding)) pinForTuning(binding) }
+                })
+            }
         }
 
         // 2.5 显示格式切换（解决无 DWARF 的 .symtab 符号默认 uint32_t 或按十六进制/浮点查看）

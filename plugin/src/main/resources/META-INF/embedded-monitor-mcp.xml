@@ -1,5 +1,7 @@
 <idea-plugin>
     <extensions defaultExtensionNs="com.intellij">
+        <applicationService serviceInterface="org.embedded.monitor.mcp.NativeMcpServerStatus"
+                            serviceImplementation="org.embedded.monitor.mcp.ClionNativeMcpServerStatus"/>
         <mcpServer.mcpToolset implementation="org.embedded.monitor.mcp.EmbeddedMonitorMcpTools"/>
         <mcpServer.mcpToolFilterProvider implementation="org.embedded.monitor.mcp.McpDebugToolFilter" order="last"/>
     </extensions>

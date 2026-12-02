@@ -45,6 +45,10 @@
     </extensions>
 
     <actions>
+        <action id="EmbeddedMonitor.OpenScopeFromDebug" class="org.embedded.monitor.actions.OpenScopeFromDebugAction"
+                text="打开 Embedded Monitor 示波器" icon="AllIcons.Toolwindows.ToolWindowPalette">
+            <add-to-group group-id="XDebugger.Settings" anchor="last"/>
+        </action>
         <group id="EmbeddedMonitor.AddGroup" text="Embedded Monitor" description="添加到实时变量监视/示波器" popup="true">
             <add-to-group group-id="EditorPopupMenu" anchor="first"/>
             <action id="EmbeddedMonitor.AddToWatch"

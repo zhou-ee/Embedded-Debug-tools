@@ -34,6 +34,24 @@ data class ProbeInfo(
     val probeType: String = "",
 )
 
+internal data class ConnectionDiagnostics(
+    val agentRunning: Boolean,
+    val targetState: String,
+    val configuredBackend: String,
+    val backend: String?,
+    val attachOnly: Boolean?,
+    val debugSession: String?,
+    val probeSerial: String?,
+    val configuredSource: String,
+    val acknowledgedSource: String?,
+    val actualRateHz: Double,
+    val elfPath: String?,
+    val elfSource: String?,
+    val elfSha256: String?,
+    val bindingPending: Boolean,
+    val error: String?,
+)
+
 data class TargetInfo(
     val name: String = "",
     val vendor: String = "",
@@ -55,6 +73,9 @@ sealed class EngineEvent {
                          val scopeGeneration: Long? = null) : EngineEvent()
     data class Error(val message: String) : EngineEvent()
     data class Log(val message: String) : EngineEvent()
+    data class Breakpoint(val pc: Long, val conditionError: String?) : EngineEvent()
+    data class Watchpoint(val address: Long?, val pc: Long?) : EngineEvent()
+    data class Fault(val snapshot: CortexFault) : EngineEvent()
     data class Unknown(val kind: String) : EngineEvent()
 }
 
@@ -73,6 +94,11 @@ object EngineEventParser {
             "state" -> EngineEvent.State(data.get("state")?.asString ?: "disconnected")
             "error" -> EngineEvent.Error(data.get("message")?.asString ?: "")
             "log" -> EngineEvent.Log(data.get("message")?.asString ?: "")
+            "breakpointHit" -> data.unsignedWord("pc")?.let { pc ->
+                EngineEvent.Breakpoint(pc, data.get("conditionError")?.takeIf { it.isJsonPrimitive }?.asString)
+            } ?: EngineEvent.Unknown(kind)
+            "watchpointHit" -> EngineEvent.Watchpoint(data.unsignedWord("address"), data.unsignedWord("pc"))
+            "fault" -> CortexFault.parse(data.get("snapshot"))?.let { EngineEvent.Fault(it) } ?: EngineEvent.Unknown(kind)
             "watchData" -> {
                 val values = HashMap<String, ByteArray>()
                 val obj = data.getAsJsonObject("values")
@@ -101,6 +127,9 @@ object EngineEventParser {
             else -> EngineEvent.Unknown(kind)
         }
     }
+
+    private fun JsonObject.unsignedWord(name: String): Long? = get(name)?.takeIf { it.isJsonPrimitive }
+        ?.asString?.toLongOrNull()?.takeIf { it in 0..0xffff_ffffL }
 
     /** 通道字节解码：新 agent 用 base64 字符串（解析成本 ~1/5），
      *  旧 agent 兼容 JSON 数字数组（Gson 渲染为 [..] 数字）。 */

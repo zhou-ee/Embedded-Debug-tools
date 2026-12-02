@@ -15,6 +15,10 @@ import org.embedded.monitor.core.SampleSeries
 import org.embedded.monitor.core.ScopeXAxis
 import org.embedded.monitor.core.ScopeSamples
 import org.embedded.monitor.core.ScopeVariable
+import org.embedded.monitor.core.ScopeEventKind
+import org.embedded.monitor.core.ScopeEventClock
+import org.embedded.monitor.core.ScopeTimelineEvent
+import org.embedded.monitor.core.SCOPE_TIMELINE_CAPACITY
 import org.embedded.monitor.core.ValueFormat
 import org.embedded.monitor.mcp.ScopeMcpChannel
 import org.embedded.monitor.mcp.ScopeMcpData
@@ -22,13 +26,19 @@ import org.embedded.monitor.mcp.ScopeMcpFrame
 import org.embedded.monitor.mcp.ScopeMcpDebugPause
 import org.embedded.monitor.mcp.ScopeMcpContext
 import org.embedded.monitor.mcp.ScopeMcpFirmware
+import org.embedded.monitor.mcp.ScopeMcpBounds
+import org.embedded.monitor.mcp.ScopeSelection
+import org.embedded.monitor.mcp.ScopeSelectionState
 import org.embedded.monitor.mcp.WatchMcpFrame
 import org.embedded.monitor.mcp.WatchMcpValue
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
+import org.embedded.monitor.settings.PersistedTuningItem
 import org.embedded.monitor.watch.WatchExpressionParser
 import org.embedded.monitor.watch.WatchItem
 import org.embedded.monitor.watch.WatchValueFormatter
 import com.intellij.xdebugger.XDebugProcess
+import com.intellij.xdebugger.XDebuggerManager
+import com.intellij.xdebugger.breakpoints.XLineBreakpoint
 import com.intellij.openapi.application.PathManager
 import com.intellij.util.PathUtil
 import java.io.File
@@ -60,7 +70,9 @@ class AgentService(private val project: Project) : Disposable {
     private val scopeConfigLock = Any()
     private var scopeConfigRevision = 0L
     private var scopeSourceRevision = 0L
-    private class ScopeSourceRequest(val client: AgentClient, val kind: String, val revision: Long)
+    private class ScopeSourceRequest(val client: AgentClient, val kind: String, val revision: Long) {
+        var acknowledged = false
+    }
     private var configuredScopeSource: ScopeSourceRequest? = null
     @Volatile var agentRunning: Boolean = false
         private set
@@ -397,6 +409,11 @@ class AgentService(private val project: Project) : Disposable {
     private val scopeMcpRunId = UUID.randomUUID().toString()
     private var scopeMcpEpoch = 0L
     private var scopeMcpPause: Pair<com.intellij.xdebugger.XDebugSession, ScopeMcpDebugPause>? = null
+    @Volatile internal var scopeSelection: ScopeSelection? = null
+        private set
+    private val scopeTimeline = ArrayDeque<ScopeTimelineEvent>()
+    private var scopeTimelineSequence = 0L
+    private var observedAgentState: String? = null
     private val scopeDebugKeys = java.util.IdentityHashMap<com.intellij.xdebugger.XDebugSession, String>()
     @Volatile private var scopeMcpFirmware: ScopeMcpFirmware? = null
     private var scopeMcpFirstNanos: Long? = null
@@ -519,6 +536,9 @@ class AgentService(private val project: Project) : Disposable {
         }
         client.request("set_scope_source", params, 4000).whenComplete { reply, error ->
             if (error == null && reply.get("ok")?.asBoolean == true) {
+                synchronized(scopeConfigLock) {
+                    if (configuredScopeSource === request && clientRef.get() === client) request.acknowledged = true
+                }
                 val result = reply.get("result")?.takeIf { it.isJsonObject }?.asJsonObject
                 if (result?.get("rateApplied")?.asBoolean != true) pushScopeFrequency(kind, request)
             } else {
@@ -1132,6 +1152,7 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     private fun onDebugSessionPaused(session: com.intellij.xdebugger.XDebugSession) {
+        requestPausedFault(session)
         if (!settings.pausePollingOnBreakpoint) return
         isHaltedByDebug = true
         watchHalted = true
@@ -1157,6 +1178,11 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     private fun onDebugSessionResumed(session: com.intellij.xdebugger.XDebugSession) {
+        synchronized(bufLock) {
+            if (debugElfProcess?.session === session) {
+                appendScopeEvent(ScopeEventKind.RESUME, "CLion · ${session.sessionName}")
+            }
+        }
         clearScopeMcpPause(session)
         isHaltedByDebug = false
         watchHalted = false
@@ -1480,10 +1506,36 @@ class AgentService(private val project: Project) : Disposable {
         }
     }
 
+    internal fun enumerateProbes(): CompletableFuture<List<ProbeInfo>> = ensureAgent().thenCompose {
+        val client = checkNotNull(clientRef.get()) { "Agent 未启动。" }
+        client.request("list_probes", timeoutMs = 5000).thenApply { response ->
+            check(response.get("ok")?.asBoolean == true) { response.get("error")?.asString ?: "探针枚举失败。" }
+            val rows = checkNotNull(response.get("result")?.takeIf { it.isJsonArray }?.asJsonArray) { "无效的探针清单。" }
+            val gson = com.google.gson.Gson()
+            rows.map { gson.fromJson(it, ProbeInfo::class.java) }
+        }
+    }
+
+    internal fun connectionDiagnostics(): ConnectionDiagnostics {
+        val activeSession = debugElfProcess?.session?.takeUnless { it.isStopped }
+        val (backend, attached, source) = synchronized(scopeConfigLock) {
+            val connected = agentRunning && (engineState == "running" || engineState == "halted")
+            Triple(currentEffectiveBackend.takeIf { connected }, currentEffectiveAttachOnly.takeIf { connected },
+                configuredScopeSource?.takeIf { it.acknowledged && it.client === clientRef.get() && connected }?.kind)
+        }
+        val (firmware, origin, pending) = synchronized(bufLock) {
+            Triple(scopeMcpContext().firmware, elfSource.takeIf(String::isNotBlank), watchBindingsSuspended)
+        }
+        val state = settings.state
+        return ConnectionDiagnostics(agentRunning, engineState, state.backend, backend, attached,
+            activeSession?.sessionName, state.probeSerial.takeIf(String::isNotBlank), state.scopeSource, source, actualRateHz,
+            firmware?.path, origin, firmware?.sha256, pending, lastEngineError ?: lastAgentError)
+    }
+
     // ================= 引擎连接 =================
 
     @Volatile private var inFlightConnectFuture: CompletableFuture<Void>? = null
-    private var engineConnectRevision = 0L
+    @Volatile private var engineConnectRevision = 0L
 
     /** 连接目标（启动监视/示波采样）。异步非阻塞。supervised=true 表示由监督线程发起的自动重连：
      *  不重置退避计数、不启看门狗、失败后保持期望运行态交回监督线程继续重试。 */
@@ -1813,6 +1865,7 @@ class AgentService(private val project: Project) : Disposable {
                 stateListeners.forEach { runCatching { it("connected") } }
             }
             is EngineEvent.Disconnected -> {
+                synchronized(bufLock) { observedAgentState = null }
                 cancelConnectWatchdog()
                 synchronized(scopeConfigLock) {
                     configuredScopeSource = null
@@ -1856,6 +1909,16 @@ class AgentService(private val project: Project) : Disposable {
                 stateListeners.forEach { runCatching { it("disconnected") } }
             }
             is EngineEvent.State -> {
+                synchronized(bufLock) {
+                    val previous = observedAgentState
+                    if (ev.state == "halted" || ev.state == "running") {
+                        observedAgentState = ev.state
+                        if (desiredRunning.get() && debugElfProcess == null && previous != ev.state) {
+                            if (ev.state == "halted") appendScopeEvent(ScopeEventKind.PAUSE, "Agent 观察到目标暂停")
+                            else if (previous == "halted") appendScopeEvent(ScopeEventKind.RESUME, "Agent 观察到目标恢复")
+                        }
+                    } else observedAgentState = null
+                }
                 val isOpenOcdDebugExited = isOpenOcdDebugExited()
                 val isDebugging = org.embedded.monitor.cmake.OpenOcdConfigReader.isDebuggingActive(project)
                 val isDebuggerPaused = org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
@@ -1969,11 +2032,11 @@ class AgentService(private val project: Project) : Disposable {
                             .coerceAtLeast(1)) * 1000
                         // 传输丢帧检测：seq 跳变量 = 引擎已产出但 IPC 丢失的样本数。
                         // seq 回退（引擎重启/新会话）只重同步不计数
-                        ev.seq0?.let { seq0 ->
-                            if (lastScopeSeqNext >= 0 && seq0 > lastScopeSeqNext) {
-                                scopeTransportLostCounter.addAndGet(seq0 - lastScopeSeqNext)
-                            }
+                        val transportLoss = ev.seq0?.let { seq0 ->
+                            val count = if (lastScopeSeqNext >= 0 && seq0 > lastScopeSeqNext) seq0 - lastScopeSeqNext else 0L
+                            if (count > 0) scopeTransportLostCounter.addAndGet(count)
                             lastScopeSeqNext = seq0 + ev.samples.size
+                            count
                         }
                         ev.targetDrops?.let { edtScopeTargetDrops = it }
                         lastScopeDataAt = System.currentTimeMillis()
@@ -1983,7 +2046,9 @@ class AgentService(private val project: Project) : Disposable {
                         // 字符串分配与重复十六进制解析（1kHz 时 ~3000 次/秒）
                         val keyByAddr = HashMap<Long, String>(variables.size * 2)
                         variables.forEach { keyByAddr[it.address] = String.format("0x%08x", it.address) }
-                        for (sample in ev.samples) {
+                        var firstMissingNs: Long? = null
+                        var missingValues = 0
+                        for ((index, sample) in ev.samples.withIndex()) {
                             val rawT = sample.t
                             val isEpochReset = isNewEngineSession || (lastRawTimeSec >= 0.0 && rawT < lastRawTimeSec)
                             if (isEpochReset) {
@@ -2002,6 +2067,8 @@ class AgentService(private val project: Project) : Disposable {
                                     }
                                 } else {
                                     scopeSeries.clear()
+                                    scopeTimeline.removeAll { it.anchorNs != null }
+                                    scopeTimelineSequence++
                                     timeOffsetSec = 0.0
                                     lastEmittedTimestampNanos = 0L
                                 }
@@ -2015,6 +2082,11 @@ class AgentService(private val project: Project) : Disposable {
                             if (lastEmittedTimestampNanos > 0L &&
                                 ScopeSamples.isLongGap(lastEmittedTimestampNanos, tNanos, periodNanos)) {
                                 scopeGapCounter.incrementAndGet()
+                                if (!isEpochReset) appendScopeEvent(ScopeEventKind.GAP, "相邻采样之间存在空档", tNanos, lastEmittedTimestampNanos)
+                            }
+                            if (!isEpochReset && index == 0 && transportLoss != null && transportLoss > 0) {
+                                appendScopeEvent(ScopeEventKind.TRANSPORT_LOSS, "采样序号跳过 $transportLoss 点", tNanos,
+                                    lastEmittedTimestampNanos.takeIf { scopeMcpFirstNanos != null })
                             }
                             lastEmittedTimestampNanos = tNanos
                             if (scopeMcpFirstNanos == null) scopeMcpFirstNanos = tNanos
@@ -2025,6 +2097,10 @@ class AgentService(private val project: Project) : Disposable {
                                 val bytes = if (raw != null && raw.size > variable.size) raw.copyOf(variable.size) else raw
                                 val newBinding = variable.channelId in scopeGapPending
                                 if (newBinding && bytes?.size != variable.size) continue
+                                if (bytes?.size != variable.size) {
+                                    if (firstMissingNs == null) firstMissingNs = tNanos
+                                    missingValues++
+                                }
                                 if (newBinding) scopeGapPending.remove(variable.channelId)
                                 // 返回值=真实缺样周期数（长跳档+显式 NaN）；
                                 // 容量淘汰不计入——否则系列填满后缺样按 1024/秒虚增
@@ -2035,6 +2111,7 @@ class AgentService(private val project: Project) : Disposable {
                                 }
                             }
                         }
+                        firstMissingNs?.let { appendScopeEvent(ScopeEventKind.MISSING, "本批缺少 $missingValues 个通道值", it) }
                         if (ev.samples.isNotEmpty()) {
                             scopeMcpNominalPeriodNs = ev.intervalUs?.takeIf { it in 1..1_000_000 }?.let { periodNanos }
                             if (ev.seq0 != null) scopeMcpSawSequence = true
@@ -2074,6 +2151,22 @@ class AgentService(private val project: Project) : Disposable {
                     lastEngineError = null
                 } else if (ev.message.contains("连接失败") || ev.message.contains("重试") || ev.message.contains("error", ignoreCase = true)) {
                     lastEngineError = ev.message
+                }
+            }
+            is EngineEvent.Breakpoint -> synchronized(bufLock) {
+                if (desiredRunning.get()) appendScopeEvent(ScopeEventKind.BREAKPOINT,
+                    "PC 0x${ev.pc.toString(16)}" + ev.conditionError?.let { " · 条件求值失败" }.orEmpty(),
+                    pause = activeScopeMcpPause())
+            }
+            is EngineEvent.Watchpoint -> synchronized(bufLock) {
+                if (desiredRunning.get()) appendScopeEvent(ScopeEventKind.WATCHPOINT, listOfNotNull(
+                    ev.address?.let { address -> dwtLabels[address] ?: "0x${address.toString(16)}" },
+                    ev.pc?.let { "PC 0x${it.toString(16)}" },
+                ).joinToString(" · ").ifEmpty { "观察点已命中" }, pause = activeScopeMcpPause())
+            }
+            is EngineEvent.Fault -> {
+                synchronized(bufLock) {
+                    if (desiredRunning.get()) rememberFault(ev.snapshot, activeScopeMcpPause())
                 }
             }
             is EngineEvent.Unknown -> {}
@@ -2379,6 +2472,7 @@ class AgentService(private val project: Project) : Disposable {
                     sampleWatchOnceOnPause()
                     refreshEvalOnlyItems()
                 }
+                debug?.session?.let(::requestPausedFault)
                 watchDataListeners.forEach { runCatching { it() } }
                 future.complete(true)
             } catch (e: Exception) {
@@ -2916,6 +3010,8 @@ class AgentService(private val project: Project) : Disposable {
             lastEmittedTimestampNanos = 0L
             scopeFrames.invalidate()
             resetScopeMcpEpoch()
+            scopeTimeline.clear()
+            scopeTimelineSequence++
         }
         scopeSampleCounter.set(0)
         scopeErrorCounter.set(0)
@@ -2930,6 +3026,7 @@ class AgentService(private val project: Project) : Disposable {
         val samples: Map<Long, List<ScopeSample>>,
         val xAxis: ScopeXAxis?,
         val stamp: ScopeFrameState.Stamp,
+        val streamId: String,
     )
 
     internal fun selectScopeXAxis(channelId: Long?): Boolean = synchronized(scopeVariables) {
@@ -2937,6 +3034,7 @@ class AgentService(private val project: Project) : Disposable {
             val selected = channelId?.takeIf { id -> scopeVariables.any { it.channelId == id } }
             if (scopeXAxisChannelId == selected) return false
             scopeXAxisChannelId = selected
+            if (selected != null) scopeSelection = null
             scopeFrames.invalidate()
         }
         persistScope()
@@ -2945,22 +3043,50 @@ class AgentService(private val project: Project) : Disposable {
 
     internal fun scopeSnapshot(projector: ScopeXAxis.Projector? = null): ScopeSnapshot {
         val samples = LinkedHashMap<Long, List<ScopeSample>>()
-        val (channels, xChannelId, stamp) = synchronized(bufLock) {
+        val (snapshot, xChannelId) = synchronized(bufLock) {
             for ((id, series) in scopeSeries) samples[id] = series.freeze()
-            Triple(scopeVariables.map { it.copy() }, scopeXAxisChannelId, scopeFrames.stamp)
+            ScopeSnapshot(scopeVariables.map { it.copy() }, samples, null, scopeFrames.stamp, scopeMcpStreamId()) to scopeXAxisChannelId
         }
-        val xChannel = channels.firstOrNull { it.channelId == xChannelId }
+        val xChannel = snapshot.channels.firstOrNull { it.channelId == xChannelId }
         if (xChannel == null) {
             projector?.clear()
-            return ScopeSnapshot(channels, samples, null, stamp)
+            return snapshot
         }
         val xAxis = projector?.project(samples, xChannel) ?: ScopeXAxis.project(samples, xChannel)
-        return ScopeSnapshot(channels.filter { it.channelId != xChannel.channelId }, samples, xAxis, stamp)
+        return snapshot.copy(channels = snapshot.channels.filter { it.channelId != xChannel.channelId }, xAxis = xAxis)
     }
 
     /** The MCP reader sees only the current binding epoch. Freezing copies tail blocks under the
      * acquisition lock. Searching, statistics and serialization run after the lock is released. */
     private fun scopeMcpStreamId() = "live-$scopeMcpRunId-$scopeMcpEpoch"
+
+    internal fun selectionState(): ScopeSelectionState = synchronized(bufLock) {
+        ScopeSelectionState(scopeMcpStreamId(), selectionBounds(), scopeSelection)
+    }
+
+    private fun selectionBounds(): ScopeMcpBounds? {
+        val first = scopeMcpFirstNanos ?: return null
+        if (scopeXAxisChannelId != null || watchBindingsSuspended) return null
+        val ranges = scopeVariables.filter { it.visible && it.resolved }.mapNotNull { channel ->
+            val series = scopeSeries[channel.channelId] ?: return@mapNotNull null
+            val oldest = series.getOrNull(ScopeSamples.firstAtOrAfter(series, first)) ?: return@mapNotNull null
+            oldest.timestampNanos to checkNotNull(series.lastSample()).timestampNanos
+        }
+        val start = ranges.maxOfOrNull { it.first } ?: return null
+        val end = ranges.minOf { it.second }
+        return ScopeMcpBounds(start, end).takeIf { start <= end }
+    }
+
+    internal fun setScopeSelection(streamId: String, fromNs: Long, toNs: Long, clamp: Boolean = false) = synchronized(bufLock) {
+        require(streamId == scopeMcpStreamId()) { "采样流已更新，请重新选择区间。" }
+        val retained = requireNotNull(selectionBounds()) { "当前没有可选的时间范围。" }
+        val from = if (clamp) maxOf(fromNs, retained.fromNs) else fromNs
+        val to = if (clamp) minOf(toNs, retained.toNs) else toNs
+        require(from >= retained.fromNs && to <= retained.toNs && from < to) { "请选择仍保留的时间范围，结束时间须晚于起点。" }
+        scopeSelection = ScopeSelection(streamId, ScopeMcpBounds(from, to))
+    }
+
+    internal fun clearScopeSelection() = synchronized(bufLock) { scopeSelection = null }
 
     private fun scopeMcpSessionKey(session: com.intellij.xdebugger.XDebugSession): String =
         scopeDebugKeys.getOrPut(session) { java.util.UUID.randomUUID().toString() }
@@ -2968,6 +3094,66 @@ class AgentService(private val project: Project) : Disposable {
     private fun scopeMcpContext() = ScopeMcpContext(project.name, project.basePath,
         scopeMcpFirmware?.takeIf { elfLoaded && !watchBindingsSuspended },
         debugElfProcess?.session?.takeUnless { it.isStopped }?.let(::scopeMcpSessionKey))
+
+    /** Caller holds bufLock. Host notifications are anchored to receipt order, not converted to a device clock. */
+    private fun appendScopeEvent(
+        kind: ScopeEventKind, detail: String, sampleNs: Long? = null, previousNs: Long? = null,
+        pause: ScopeMcpDebugPause? = null, fault: CortexFault? = null,
+    ) {
+        val anchor = sampleNs ?: if (pause != null) pause.lastScopeSampleNs else
+            lastEmittedTimestampNanos.takeIf { scopeMcpFirstNanos != null && !watchBindingsSuspended }
+        scopeTimeline.addLast(ScopeTimelineEvent(++scopeTimelineSequence, pause?.streamId ?: scopeMcpStreamId(), kind,
+            if (sampleNs != null) ScopeEventClock.SAMPLE_TIMELINE else ScopeEventClock.HOST_OBSERVED,
+            System.currentTimeMillis(), anchor, detail, previousNs, pause?.pauseId, fault))
+        if (scopeTimeline.size > SCOPE_TIMELINE_CAPACITY) {
+            val sampleEvent = scopeTimeline.indexOfFirst { it.clock == ScopeEventClock.SAMPLE_TIMELINE }
+            if (sampleEvent >= 0) scopeTimeline.removeAt(sampleEvent) else scopeTimeline.removeFirst()
+        }
+    }
+
+    internal fun scopeTimelineSnapshot(after: Long): Pair<Long, List<ScopeTimelineEvent>>? = synchronized(bufLock) {
+        if (scopeTimelineSequence == after) null else scopeTimelineSequence to scopeTimeline.toList()
+    }
+
+    internal fun scopePauseEvidence(pause: ScopeMcpDebugPause): List<ScopeTimelineEvent> = synchronized(bufLock) {
+        scopeTimeline.filter { it.pauseId == pause.pauseId && it.streamId == pause.streamId }
+    }
+
+    private fun rememberFault(snapshot: CortexFault, pause: ScopeMcpDebugPause?) {
+        val firmware = pause?.context?.firmware ?: scopeMcpContext().firmware
+        val source = snapshot.source?.takeIf { it.elfPath == firmware?.path && it.line > 0 }
+        val fault = snapshot.copy(source = source)
+        if (pause != null && scopeTimeline.any { it.pauseId == pause.pauseId && it.fault == fault }) return
+        val context = when (fault.exception) {
+            3 -> "HardFault"
+            4 -> "MemManage"
+            5 -> "BusFault"
+            6 -> "UsageFault"
+            7 -> "SecureFault"
+            else -> "检测到粘滞故障标志"
+        }
+        val reason = fault.reasons.orEmpty().joinToString(" / ")
+        val detail = listOf(context, reason).filter(String::isNotEmpty).joinToString(" · ")
+        appendScopeEvent(ScopeEventKind.FAULT, detail, pause = pause, fault = fault)
+        logLine("〖故障分析〗$detail")
+    }
+
+    private fun requestPausedFault(session: com.intellij.xdebugger.XDebugSession) {
+        if (currentEffectiveBackend != "openocd" || !currentEffectiveAttachOnly || debugElfProcess?.session !== session) return
+        val client = clientRef.get() ?: return
+        val paused = synchronized(bufLock) { activeScopeMcpPause() } ?: return
+        ApplicationManager.getApplication().executeOnPooledThread {
+            if (synchronized(bufLock) { activeScopeMcpPause()?.pauseId } != paused.pauseId) return@executeOnPooledThread
+            val result = runCatching { client.requestSync("read_fault", JsonObject(), timeoutMs = 2500) }.getOrNull()
+                ?: return@executeOnPooledThread
+            val snapshot = CortexFault.parse(result.get("result")) ?: return@executeOnPooledThread
+            synchronized(bufLock) {
+                val current = activeScopeMcpPause()?.takeIf { it.pauseId == paused.pauseId && clientRef.get() === client }
+                    ?: return@synchronized
+                rememberFault(snapshot, current)
+            }
+        }
+    }
 
     private fun markScopeMcpPause(session: com.intellij.xdebugger.XDebugSession) = synchronized(bufLock) {
         if (debugElfProcess?.session?.let { it !== session } == true) return@synchronized
@@ -2978,6 +3164,17 @@ class AgentService(private val project: Project) : Disposable {
             scopeMcpSessionKey(session),
             scopeMcpContext(),
         )
+        val pause = checkNotNull(scopeMcpPause).second
+        val position = runCatching { session.topFramePosition }.getOrNull()
+        val location = position?.let { " · ${it.file.name}:${it.line + 1}" }.orEmpty()
+        val matchesBreakpoint = position != null && runCatching {
+            XDebuggerManager.getInstance(project).breakpointManager.allBreakpoints.any { bp ->
+                bp is XLineBreakpoint<*> && bp.isEnabled && bp.fileUrl == position.file.url && bp.line == position.line
+            }
+        }.getOrDefault(false)
+        val detail = "CLion · ${session.sessionName}$location"
+        if (matchesBreakpoint) appendScopeEvent(ScopeEventKind.BREAKPOINT, "$detail · 暂停位置与启用的断点重合", pause = pause)
+        else appendScopeEvent(ScopeEventKind.PAUSE, detail, pause = pause)
     }
 
     private fun clearScopeMcpPause(session: com.intellij.xdebugger.XDebugSession) = synchronized(bufLock) {
@@ -3003,11 +3200,17 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     internal fun isScopeMcpPauseSessionUnique(pauseId: String): Boolean {
-        val paused = synchronized(bufLock) { scopeMcpPause?.takeIf { activeScopeMcpPause()?.pauseId == pauseId }?.first }
-            ?: return false
+        val paused = scopePausedSession(pauseId) ?: return false
         val sessions = com.intellij.xdebugger.XDebuggerManager.getInstance(project).debugSessions
         return sessions.any { it === paused } && sessions.count { it.sessionName == paused.sessionName } == 1
     }
+
+    internal fun scopePausedSession(pauseId: String): com.intellij.xdebugger.XDebugSession? = synchronized(bufLock) {
+        scopeMcpPause?.takeIf { !it.first.isStopped && activeScopeMcpPause()?.pauseId == pauseId }?.first
+    }
+
+    internal fun monitoredDebugSession(): com.intellij.xdebugger.XDebugSession? =
+        debugElfProcess?.session?.takeUnless { it.isStopped }
 
     internal fun scopeMcpFrame(ids: Set<String>? = null): ScopeMcpFrame = synchronized(bufLock) {
         val firstNs = scopeMcpFirstNanos.takeUnless { watchBindingsSuspended }
@@ -3028,7 +3231,8 @@ class AgentService(private val project: Project) : Disposable {
         ScopeMcpFrame(scopeMcpStreamId(), engineState, isScopePaused, settings.scopeSource,
             currentScopeFreqHz, scopeDroppedCounter.get(), scopeTransportLostCounter.get(), edtScopeTargetDrops,
             channels, epochStartNs = firstNs, nominalPeriodNs = scopeMcpNominalPeriodNs,
-            transportSequenceObserved = scopeMcpSawSequence, debugPause = activeScopeMcpPause(), context = scopeMcpContext())
+            transportSequenceObserved = scopeMcpSawSequence, debugPause = activeScopeMcpPause(), context = scopeMcpContext(),
+            timeline = scopeTimeline.filter { it.streamId == scopeMcpStreamId() }, selection = scopeSelection)
     }
 
     /** Install an immutable frame only if no invalidation can race its delivery to the panel. */
@@ -3180,63 +3384,119 @@ class AgentService(private val project: Project) : Disposable {
             ByteArray(values.size()) { values[it].asByte }
         }
 
-    internal fun writeMmio(addr: Long, width: Int, value: ULong): CompletableFuture<JsonObject> =
-        requestMmio("write_mmio", JsonObject().apply {
-            addProperty("addr", addr)
-            addProperty("width", width)
-            addProperty("value", value.toString(16))
-        })
-
     private fun requestMmio(method: String, params: JsonObject): CompletableFuture<JsonObject> {
         val client = clientRef.get() ?: return CompletableFuture.failedFuture(IllegalStateException("Agent 未启动"))
         return CompletableFuture.supplyAsync({
             check(!disposed && clientRef.get() === client) { "Agent 会话已切换" }
-            val response = client.requestSync(method, params, 4000)
-            check(response.get("ok")?.asBoolean == true) {
-                val message = response.get("error")?.asString.orEmpty()
-                if (message.contains("未知方法")) "当前 Agent 不支持按宽度访问寄存器，请使用随插件构建的 Agent"
-                else message.ifBlank { "寄存器访问失败" }
-            }
-            response
+            checkedTargetResponse(client.requestSync(method, params, 4000), method)
         }, java.util.concurrent.Executor { ApplicationManager.getApplication().executeOnPooledThread(it) })
     }
 
-    fun writeMem(addr: Long, data: ByteArray, watchItem: WatchItem? = null): CompletableFuture<Void> {
-        if (addr < 0x1000L) {
-            return CompletableFuture.failedFuture(IllegalArgumentException("拒绝写入非法低地址: 0x%08X".format(Locale.ROOT, addr)))
+    private fun checkedTargetResponse(response: JsonObject, method: String): JsonObject {
+        check(response.get("ok")?.asBoolean == true) {
+            val message = response.get("error")?.asString.orEmpty()
+            if (method.endsWith("_mmio") && message.contains("未知方法"))
+                "当前 Agent 不支持按宽度访问寄存器，请使用随插件构建的 Agent"
+            else message.ifBlank { "$method 失败" }
         }
-        val future = CompletableFuture<Void>()
-        val client = clientRef.get()
-        if (client == null) {
-            future.completeExceptionally(IllegalStateException("agent 未启动"))
-            return future
-        }
-        ApplicationManager.getApplication().executeOnPooledThread {
-            try {
-                val p = JsonObject()
-                p.addProperty("addr", addr)
-                val arr = JsonArray()
-                data.forEach { arr.add(it.toInt() and 0xFF) }
-                p.add("data", arr)
-                val response = if (watchItem == null) {
-                    client.request("write_mem", p, 5000)
-                } else synchronized(elfLoadLock) {
-                    check(hasCurrentWatchItem(watchItem)) { "固件或监视项已切换，请重新选择变量" }
-                    client.request("write_mem", p, 5000)
-                }
-                val resp = response.get(6, java.util.concurrent.TimeUnit.SECONDS)
-                val ok = resp.get("ok")?.asBoolean ?: false
-                if (!ok) {
-                    val err = resp.get("error")?.asString ?: "write_mem 失败"
-                    throw IllegalStateException(err)
-                }
-                future.complete(null)
-            } catch (e: Exception) {
-                future.completeExceptionally(e)
-            }
-        }
-        return future
+        return response
     }
+
+    private val targetWriteLock = Any()
+
+    private fun <T> targetAccess(
+        epoch: Long, current: () -> Boolean, work: ((String, JsonObject) -> JsonObject) -> T,
+    ): CompletableFuture<T> {
+        val client = clientRef.get() ?: return CompletableFuture.failedFuture(IllegalStateException("Agent 未启动"))
+        val revision = engineConnectRevision
+        val debug = debugElfProcess
+        return CompletableFuture.supplyAsync({
+            synchronized(targetWriteLock) {
+                work { method, params ->
+                    val response = synchronized(elfLoadLock) {
+                        check(!disposed && clientRef.get() === client && engineConnectRevision == revision &&
+                            debugElfProcess === debug && debug?.session?.isStopped != true &&
+                            watchBindingEpoch == epoch && !watchBindingsSuspended &&
+                            (engineState == "running" || engineState == "halted") && current()) {
+                            "连接、固件或监视项已切换，请重新确认目标"
+                        }
+                        client.request(method, params, 4000)
+                    }
+                    checkedTargetResponse(response.join(), method)
+                }
+            }
+        }, java.util.concurrent.Executor { ApplicationManager.getApplication().executeOnPooledThread(it) })
+    }
+
+    private fun JsonObject.targetBytes(): ByteArray {
+        val values = getAsJsonArray("result") ?: error("Agent 未返回数据")
+        return ByteArray(values.size()) { values[it].asByte }
+    }
+
+    internal fun writeMmio(
+        addr: Long, width: Int, mask: ULong, needsCurrent: Boolean, epoch: Long,
+        current: () -> Boolean, word: (ULong?) -> ULong,
+    ): CompletableFuture<TargetWriteVerification> = targetAccess(epoch, current) { request ->
+        val access = JsonObject().apply {
+            addProperty("addr", addr)
+            addProperty("width", width)
+        }
+        val read = {
+            request("read_mmio", access.deepCopy().apply { addProperty("count", 1) }).targetBytes()
+                .also { check(it.size == width) { "寄存器读取长度不符" } }
+        }
+        val value = word(if (needsCurrent) read().registerWord() else null)
+        request("write_mmio", access.deepCopy().apply { addProperty("value", value.toString(16)) })
+        if (mask == 0UL) TargetWriteVerification(VerificationState.SKIPPED, detail = "SVD 定义中无可安全校验的位")
+        else TargetWriteVerification.readback(width, read) { TargetWriteVerification.register(value, mask, it) }
+    }
+
+    internal fun tuningSymbol(item: PersistedTuningItem): SymbolNode? = synchronized(elfLoadLock) {
+        if (!elfLoaded || watchBindingsSuspended) return@synchronized null
+        staticTuningSymbol(item.expression, item.declarationFile.ifBlank { null })?.takeIf {
+            it.size == item.size && it.encoding == item.encoding && it.typeName == item.typeName
+        }
+    }
+
+    internal fun staticTuningSymbol(expression: String, declarationFile: String?): SymbolNode? = synchronized(elfLoadLock) {
+        if (!elfLoaded || watchBindingsSuspended) return@synchronized null
+        val layout = ScopeTargetResolver.layout(expression, elfSymbolsByName, incompleteScopeRoots, declarationFile)
+            as? ScopeTargetResolver.Layout.Found ?: return@synchronized null
+        if (!layout.isSampleable || layout.pointerOffsets.isNotEmpty() ||
+            layout.symbol.encoding !in setOf("unsigned", "signed", "float", "bool") || layout.symbol.isPointer) return@synchronized null
+        val address = layout.address { null } ?: return@synchronized null
+        if (isKnownMmio(address)) return@synchronized null
+        layout.symbol.copy(address = address, declFile = layout.declarationFile)
+    }
+
+    internal fun writeMem(
+        addr: Long, data: ByteArray, epoch: Long, verify: Boolean, current: () -> Boolean,
+    ): CompletableFuture<TargetWriteVerification> = targetAccess(epoch, current) { request ->
+        require(data.size in listOf(1, 2, 4, 8) && addr in 0x1000L..(0x1_0000_0000L - data.size)) { "无效的内存写入范围" }
+        request("write_mem", JsonObject().apply {
+            addProperty("addr", addr)
+            add("data", JsonArray().apply { data.forEach { add(it.toInt() and 255) } })
+        })
+        if (!verify || isKnownMmio(addr)) {
+            TargetWriteVerification(VerificationState.SKIPPED, detail = "未确认是可安全回读的 ELF 标量")
+        } else TargetWriteVerification.readback(data.size, {
+            request("read_mem", memoryReadParams(addr, data.size)).targetBytes()
+        }) { TargetWriteVerification.memory(data, it) }
+    }
+
+    internal fun readTuningValue(item: PersistedTuningItem, symbol: SymbolNode, epoch: Long): CompletableFuture<ByteArray> =
+        targetAccess(epoch, { tuningSymbol(item) == symbol }) { request ->
+            request("read_mem", memoryReadParams(symbol.address, symbol.size)).targetBytes()
+                .also { check(it.size == symbol.size) { "读取长度不符" } }
+        }
+
+    private fun memoryReadParams(address: Long, size: Int) = JsonObject().apply {
+        addProperty("addr", address)
+        addProperty("size", size)
+    }
+
+    private fun isKnownMmio(address: Long): Boolean =
+        address in 0x4000_0000L..0x5FFF_FFFFL || address >= 0xE000_0000L
 
     // ================= 目标推送（防抖合并，符号树批量添加只产生一次请求） =================
 
@@ -3440,6 +3700,7 @@ class AgentService(private val project: Project) : Disposable {
 
     private fun resetScopeMcpEpoch() {
         scopeMcpEpoch++
+        scopeSelection = null
         scopeMcpFirstNanos = null
         scopeMcpNominalPeriodNs = null
         scopeMcpSawSequence = false

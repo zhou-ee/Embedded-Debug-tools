@@ -148,6 +148,12 @@ The output zip packages will be generated inside the `release/` folder.
 4. Select your preferred refresh rate (**2Hz, 5Hz, 10Hz, or 15Hz**).
 5. Expand pointers or structs in real time; values refresh dynamically with color change highlighting.
 
+Use **Tools → Embedded Monitor** in Settings to refresh the list of USB probes and select or enter a serial number for probe-rs. Connection diagnostics is also available in the scope's records menu. It shows the active CLion session and selected run configuration, connected backend, source acknowledged by the Agent, incoming sample rate, and local ELF. The on-device verification state is displayed separately.
+
+Right-click a statically located ELF scalar in Live Watch and choose **固定到调参列表** to pin it to the project tuning list. Open the list from the Live Watch ELF menu to read or write each parameter and see the readback. Parameters resolve against the current ELF by symbol, declaration, and type. Editing a statically located ELF scalar directly in Live Watch also verifies the written bytes.
+
+The same ELF menu opens **构建产物 Flash / RAM 对比**. Choose two ELF files or freeze the current result as a baseline before rebuilding to the same path. The baseline lasts for the current project session. The view reports total and per-section byte differences from load and runtime addresses, ELF section flags, and `NOBITS`. A section loaded in Flash and run in RAM contributes to both totals. Segment padding, memory-region capacities, and runtime peaks are outside these estimates.
+
 ### 2. High-Frequency Oscilloscope
 1. Right-click any numerical variable or struct field and select:  
    **Embedded Monitor -> Add to Scope**.
@@ -155,11 +161,21 @@ The output zip packages will be generated inside the `release/` folder.
 3. Choose the sampling rate (up to **1,000Hz**) and click **Start Sampling**.
 4. Use mouse drag to pan, scroll wheel to zoom time/voltage scales, place dual measurement cursors, or export data to CSV for offline analysis.
 
+#### Shared time selection
+
+Hold **Shift** and drag on a time-based waveform, or use the toolbar's range menu to choose the viewport or enter exact start and end times. The selection is highlighted across panes and is shared by FFT, diagnostic records, and MCP. A new acquisition stream clears the range.
+
+The CSV menu can export the selection, current time viewport, or all retained samples. Selection and viewport exports use original points from visible channels and preserve nanosecond timestamps, gaps, and unsigned wrap counts. Viewport exports use the interval still retained by all those channels. A selection that has left the buffer must be recreated. The full history export keeps the existing CSV format.
+
+MCP clients can inspect `selection` in `embedded_scope_status` and pass `useSelection=true` to `embedded_scope_read` or `embedded_scope_capture` with the current stream and channels. Capture the selection first to page an immutable interval.
+
 ### 3. Peripheral Register Live Watch
 1. Open the **EmbeddedRegisters** tool window on the right tool window bar.
 2. The plugin will automatically match and locate the corresponding CMSIS-SVD file based on your CMake/CubeMX chip definition.
 3. Check the checkbox next to any register to start real-time polling (1Hz ~ 10Hz).
 4. Click on a register to inspect individual bitfields and descriptions, or double-click value to write new bitfield values to target memory.
+
+Write verification compares the ordinary readable and writable bits in the SVD mask. Command bits such as write-one-to-clear are omitted from comparison, and registers with read side effects are omitted from readback. The result distinguishes mismatches and unavailable readback. Writes are never retried automatically.
 
 ### 4. Analyze waveforms through MCP
 
@@ -181,21 +197,29 @@ Scope queries use the acquisition timeline in nanoseconds. A channel used as the
 
 Use `attachSnapshot` for evidence already returned to the client. Captures bound to a debugger session require the native result's `sessionId`.
 
+#### Fault capture and event timeline
+
+The clock icon opens the scope timeline. Select an event to find its waveform anchor and open its details. Breakpoints, watchpoints, pauses, resumes and faults preserve the host observation time separately from the last received sample used as their anchor. Gap and loss markers indicate sample boundaries. Event details also remain available when a variable is the horizontal axis.
+
+On supported Cortex-M targets the Agent reads fault status while halted and preserves the original `CFSR/HFSR`. It reads `MMFAR/BFAR` only when their valid bits are set. Compatible exception return states and SRAM stack pointers allow recovery of a candidate exception frame. A matching ELF line entry enables source navigation. A sticky status can persist from an earlier fault. For an imprecise bus fault the stacked PC provides execution context. A manually paused MCP snapshot also attempts the native CLion fault tool when available.
+
+Select a fault to save its raw context with up to two seconds of retained pre-fault waveform. Archived records keep the same timeline and event details.
+
 #### Local diagnostic records
 
-The scope **Records** menu saves the most recent two seconds of visible waveforms or the latest completed MCP capture. Open a record to review waveforms and statistics alongside its firmware identity, quality report and paused evidence. Select two records to compare same-name, same-format channels, call stacks, register fields and uniquely named FreeRTOS objects. Debugger section status is included when a snapshot is incomplete.
+The scope toolbar's list icon opens the **Diagnostic Records** menu. It saves the most recent two seconds of visible waveforms or the latest completed MCP capture. Open a record to review waveforms and statistics alongside its firmware identity, quality report and paused evidence. Select two records to compare same-name, same-format channels, call stacks, register fields and uniquely named FreeRTOS objects. Debugger section status is included when a snapshot is incomplete.
 
 Use `embedded_scope_capture(saveRecord={"captureId":"…","title":"…"})` to persist a capture through MCP. Use `embedded_scope_status(listRecords=true)` to find records for the project. Pass `recordId` for details and optionally `compareRecordId` to compare records. The record ID also works as the `viewId` in `embedded_scope_read`. The local ZIP preserves raw sample bits, nanosecond timestamps, gaps, trigger settings, paused evidence and a CSV. Records remain available after reopening the project.
 
-#### Statistics and preview
+#### MCP statistics and preview
 
-Use **Statistics** in the scope toolbar for a snapshot of the latest two seconds of visible channels. Select a channel for its preview, or select two to estimate their delay in table order. MCP clients can request `includeStatistics=true` for mean, population standard deviation, and linear drift per second. Set `previewBuckets` to return the actual minimum and maximum in each time bucket, with gap flags. Statistics and previews cover the requested range independently of raw point pagination.
+MCP clients can request `includeStatistics=true` for mean, population standard deviation, and linear drift per second. Set `previewBuckets` to return the actual minimum and maximum in each time bucket, with gap flags. Statistics and previews cover the requested range independently of raw point pagination.
 
 Use `lagMaxSamples` with two ordered channels for a correlation-based lag estimate. A positive value means the second channel follows the first. The result includes the contiguous interval used, overlap, and correlation. These statistics use double precision, while raw 64-bit integers and preview extrema retain exact decimal values.
 
 #### FFT spectrum
 
-Click **Spectrum (频谱)** in the scope toolbar to analyze a snapshot of the visible time range, or click it in diagnostic replay to analyze the saved samples. When the horizontal axis is a variable, the live spectrum uses the retained samples and their timestamps. Choose a channel, a Hann or rectangular window, and an automatic or explicit FFT size. The chart shows single-sided amplitudes in the channel's original units and lists up to five peaks with their frequencies in Hz. DC is hidden by default.
+Click the frequency-bar icon with the **FFT 频谱分析** tooltip in the scope toolbar to analyze the visible time range, or click it in diagnostic replay to analyze the saved samples. When the horizontal axis is a variable, the live spectrum uses the retained samples and their timestamps. Choose a channel, a Hann or rectangular window, and an automatic or explicit FFT size. The chart shows single-sided amplitudes in the channel's original units and lists up to five peaks with their frequencies in Hz. DC is hidden by default.
 
 The reported sample rate and bin spacing come from the analyzed interval. A gap or missing value splits the interval. Small variations in timestamp spacing are corrected by linear resampling within a continuous segment, which can attenuate high-frequency amplitudes. FFT requires at least 32 consecutive samples. Automatic sizing uses the largest supported power of two within the longest eligible segment.
 
@@ -204,6 +228,10 @@ The reported sample rate and bin spacing come from the analyzed interval. A gap 
 **Settings → Tools → Embedded Monitor** has three independent switches for starting a session, controlling execution and breakpoints, and writing variables or evaluating expressions. They default to off and apply to the native `xdebug_*` tools across projects in the current CLion instance. Client allowlists, approval prompts, and native MCP Server tool restrictions also apply. [CLion agentic debugging](https://www.jetbrains.com/help/clion/agentic-debugging.html)
 
 In CLion 2026.3, attaching to a process uses the session-start permission. Batch breakpoint edits, breakpoint muting, and data-breakpoint changes use the execution and breakpoint permission.
+
+Open **MCP 自检** in Embedded Monitor settings or the scope diagnostics menu for the CLion MCP service status, project data access, debugger permissions, and current session. Call `embedded_mcp_self_check` from a connected client for tool exposure in that direct or router connection. When project data access is disabled, the tool returns configuration and tool states.
+
+The self-check dialog can bring the active CLion Debug view forward. A scope timeline event can open the corresponding debugger tab while its pause is still active. The CLion Debug settings menu provides an action to return to EmbeddedScope.
 
 ---
 

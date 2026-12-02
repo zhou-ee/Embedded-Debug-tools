@@ -1,6 +1,8 @@
 package org.embedded.monitor.mcp
 
 import com.google.gson.JsonObject
+import org.embedded.monitor.core.SCOPE_TIMELINE_CAPACITY
+import org.embedded.monitor.core.ScopeTimelineEvent
 import com.intellij.ide.util.PropertiesComponent
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.diagnostic.Logger
@@ -62,9 +64,10 @@ internal class EmbeddedMonitorMcpAccess(project: Project) : Disposable {
     fun latestCapture(): ScopeMcpFrame? = captures.values.lastOrNull()
 
     @Synchronized
-    fun attachSnapshot(id: String, pause: ScopeMcpDebugPause, tool: String, result: JsonObject, debuggerSessionId: String?): ScopeMcpIncident {
+    fun attachSnapshot(id: String, pause: ScopeMcpDebugPause, tool: String, result: JsonObject, debuggerSessionId: String?,
+                       events: List<ScopeTimelineEvent> = emptyList()): ScopeMcpIncident {
         val updated = ScopeMcpIncidents.attach(capture(id), pause, tool, result, debuggerSessionId)
-        captures[id] = updated
+        captures[id] = updated.withTimeline(events)
         return checkNotNull(updated.incident)
     }
 
@@ -75,9 +78,12 @@ internal class EmbeddedMonitorMcpAccess(project: Project) : Disposable {
         val incident = ScopeMcpIncident(snapshot.pause, offset.takeIf { frame.crossing != null },
             frame.incident?.clientSuppliedResults.orEmpty(), snapshot.debuggerSessionId, snapshot.sections,
             snapshot.pause.lastScopeSampleNs?.minus(offset), offset)
-        captures[id] = frame.copy(incident = incident)
+        captures[id] = frame.copy(incident = incident).withTimeline(snapshot.timeline.orEmpty())
         return snapshot.copy(incident = incident)
     }
+
+    private fun ScopeMcpFrame.withTimeline(events: List<ScopeTimelineEvent>): ScopeMcpFrame =
+        if (events.isEmpty()) this else copy(timeline = (timeline.orEmpty() + events).distinctBy { it.id }.takeLast(SCOPE_TIMELINE_CAPACITY))
 
     @Synchronized
     fun startRecording(

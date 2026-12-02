@@ -11,6 +11,8 @@ import com.intellij.mcpserver.annotations.McpToolHints
 import com.intellij.mcpserver.mcpFail
 import com.intellij.mcpserver.project
 import com.intellij.ide.plugins.cl.PluginAwareClassLoader
+import com.intellij.openapi.application.ApplicationInfo
+import com.intellij.mcpserver.impl.McpServerService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
@@ -25,6 +27,33 @@ import java.io.IOException
 
 @Suppress("unused")
 class EmbeddedMonitorMcpTools : McpToolset {
+    @McpTool(name = "embedded_mcp_self_check", title = "Check Embedded Monitor and CLion MCP capabilities")
+    @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
+    @McpDescription("Report actual tool exposure for this direct or router connection, project data access, and the plugin's debugger permission switches. Includes current scope and pause availability when project data access is allowed. Performs no target I/O and works when project data access is off.")
+    suspend fun selfCheck(): McpToolCallResult {
+        val project = currentCoroutineContext().project
+        val permissions = McpDebugPermission.entries
+        val names = nativeToolNames + embeddedToolNames
+        val exposure = McpToolExposure.current(names)
+        val access = EmbeddedMonitorMcpAccess.getInstance(project)
+        val enabled = access.isEnabled()
+        val frame = if (enabled) AgentService.getInstance(project).scopeMcpFrame() else null
+        val scope = if (access.isEnabled()) frame?.let {
+            mapOf("targetState" to it.state, "hasRetainedSamples" to it.channels.any { channel -> channel.latestNs != null },
+                "pauseId" to it.debugPause?.pauseId, "canOpenNativePause" to (it.debugPause != null))
+        } else null
+        return jsonResult(mapOf(
+            "ideBuild" to ApplicationInfo.getInstance().build.asString(),
+            "pluginVersion" to pluginVersion(),
+            "connectionMode" to exposure.mode,
+            "serverRunning" to McpServerService.getInstance().isRunning,
+            "projectReadAccess" to access.isEnabled(),
+            "debugPermissions" to permissions.associate { it.key to (it in McpDebugPermissions.enabled.value) },
+            "tools" to exposure.states,
+            "scope" to scope,
+        ))
+    }
+
     @McpTool(name = "embedded_scope_status", title = "Inspect Embedded Monitor scope")
     @McpToolHints(readOnlyHint = TRUE, openWorldHint = FALSE)
     @McpDescription("Return live scope state, retained bounds, current CLion debugPause and recent recording IDs. With recordingId, return a background recording or threshold trigger status. With captureId, return a saved capture and its optional paused-debug evidence. Scope time is in nanoseconds. No target I/O.")
@@ -52,7 +81,7 @@ class EmbeddedMonitorMcpTools : McpToolset {
             else -> agent.scopeMcpFrame().status().copy(
                 recordings = access.listRecordings(),
                 debuggerCapabilities = if (includeDebuggerCapabilities) McpDebugSnapshot.current().capabilities() else null,
-                pluginVersion = (javaClass.classLoader as? PluginAwareClassLoader)?.pluginDescriptor?.version,
+                pluginVersion = pluginVersion(),
             )
         }
     }
@@ -85,9 +114,11 @@ class EmbeddedMonitorMcpTools : McpToolset {
         collectSnapshot: JsonObject? = null,
         @McpDescription("Persist a completed capture in this project's diagnostic records. Supply captureId and optional title. Use this argument alone.")
         saveRecord: JsonObject? = null,
+        @McpDescription("Use the current oscilloscope time selection. Omit fromNs, toNs, durationSeconds, background and trigger.")
+        useSelection: Boolean = false,
     ): McpToolCallResult = query { agent, access ->
         val captureOptions = streamId != null || channelIds != null || durationSeconds != null ||
-            fromNs != null || toNs != null || background || exportCsv || trigger != null
+            fromNs != null || toNs != null || background || exportCsv || trigger != null || useSelection
         val actions = listOfNotNull(cancelRecordingId, attachSnapshot, collectSnapshot, saveRecord)
         require(actions.size <= 1 && (actions.isEmpty() || !captureOptions)) { "Use a single capture action." }
         if (cancelRecordingId != null) {
@@ -122,8 +153,9 @@ class EmbeddedMonitorMcpTools : McpToolset {
             val paused = agent.withScopeMcpPause(pauseId) { it }
             capture?.let { ScopeMcpIncidents.verify(access.capture(it), paused) }
             val snapshot = McpDebugSnapshot.current().collect(currentCoroutineContext().project, paused, registers, ::ensureCurrent)
-            return@query agent.withScopeMcpPause(pauseId) {
-                if (capture == null) snapshot else access.attachCollectedSnapshot(capture, snapshot)
+            return@query agent.withScopeMcpPause(pauseId) { pause ->
+                val withEvidence = snapshot.copy(timeline = agent.scopePauseEvidence(pause))
+                if (capture == null) withEvidence else access.attachCollectedSnapshot(capture, withEvidence)
             }
         }
         if (attachSnapshot != null) {
@@ -135,11 +167,14 @@ class EmbeddedMonitorMcpTools : McpToolset {
                 McpDebugSnapshot.current().resolveSession(paused)
             } else null
             return@query agent.withScopeMcpPause(evidence.pauseId) { pause ->
-                access.attachSnapshot(evidence.captureId, pause, evidence.tool, evidence.result, debuggerId)
+                access.attachSnapshot(evidence.captureId, pause, evidence.tool, evidence.result, debuggerId, agent.scopePauseEvidence(pause))
             }
         }
         require(durationSeconds == null || (fromNs == null && toNs == null)) {
             "Use durationSeconds for new samples, or fromNs/toNs for history."
+        }
+        require(!useSelection || (fromNs == null && toNs == null && durationSeconds == null && !background && trigger == null)) {
+            "useSelection cannot be combined with explicit bounds, a duration or a trigger."
         }
         val ids = requireNotNull(channelIds) { "channelIds is required to capture scope data." }
         val frame = liveFrame(agent, requireNotNull(streamId) { "streamId is required to capture scope data." }, ids)
@@ -155,7 +190,8 @@ class EmbeddedMonitorMcpTools : McpToolset {
             return@query access.startRecording(frame, ids, seconds) { agent.scopeMcpFrame(selectedIds) }
         }
         val capture = if (durationSeconds == null) {
-            ScopeMcpData.capture(frame, ids, ScopeMcpRange(fromNs, toNs))
+            val range = if (useSelection) ScopeMcpData.selectedRange(frame, ids) else ScopeMcpRange(fromNs, toNs)
+            ScopeMcpData.capture(frame, ids, range)
         } else {
             access.collectTimedCapture {
                 ScopeMcpTimedCapture.collect(frame, ids, durationSeconds) {
@@ -198,13 +234,19 @@ class EmbeddedMonitorMcpTools : McpToolset {
         previewBuckets: Int? = null,
         @McpDescription("Estimate positive-correlation delay of the second channel relative to the first, with a search radius of 1–128 samples. Requires exactly two ordered channels.")
         lagMaxSamples: Int? = null,
+        @McpDescription("Read the current oscilloscope time selection on the live stream. Omit fromNs and toNs. Freeze it with embedded_scope_capture before paging if the selection may change.")
+        useSelection: Boolean = false,
     ): McpToolCallResult = query { agent, access ->
+        require(!useSelection || fromNs == null && toNs == null && !viewId.startsWith("record-") && !viewId.startsWith("capture-")) {
+            "useSelection requires the live stream and no explicit bounds."
+        }
         val frame = when {
             viewId.startsWith("record-") -> diagnostics { it.replay(viewId) }
             viewId.startsWith("capture-") -> access.capture(viewId)
             else -> liveFrame(agent, viewId, channelIds)
         }
-        ScopeMcpData.read(frame, channelIds, ScopeMcpRange(fromNs, toNs, afterNs), rawLimit,
+        val range = if (useSelection) ScopeMcpData.selectedRange(frame, channelIds, afterNs = afterNs) else ScopeMcpRange(fromNs, toNs, afterNs)
+        ScopeMcpData.read(frame, channelIds, range, rawLimit,
             includeStatistics, previewBuckets, lagMaxSamples)
     }
 
@@ -235,13 +277,21 @@ class EmbeddedMonitorMcpTools : McpToolset {
             try {
                 access.requireEnabled()
                 val result = action(AgentService.getInstance(project), access)
-                val json = gson.toJson(result)
                 access.requireEnabled()
-                McpToolCallResult.text(json, Json.parseToJsonElement(json).jsonObject)
+                val output = jsonResult(result)
+                access.requireEnabled()
+                output
             } catch (error: IllegalArgumentException) {
                 mcpFail(error.message ?: "Invalid Embedded Monitor MCP request.")
             }
         }
+    }
+
+    private fun pluginVersion() = (javaClass.classLoader as? PluginAwareClassLoader)?.pluginDescriptor?.version
+
+    private fun jsonResult(value: Any): McpToolCallResult {
+        val json = gson.toJson(value)
+        return McpToolCallResult.text(json, Json.parseToJsonElement(json).jsonObject)
     }
 
     private suspend fun <T> diagnostics(action: (ScopeDiagnosticStore) -> T): T {
@@ -262,5 +312,9 @@ class EmbeddedMonitorMcpTools : McpToolset {
 
     private companion object {
         val gson = GsonBuilder().serializeNulls().create()
+        val embeddedToolNames = setOf("embedded_mcp_self_check", "embedded_scope_status", "embedded_scope_read",
+            "embedded_scope_capture", "embedded_watch_read")
+        val nativeToolNames = McpDebugSnapshot.namesBySection.values.toSet() +
+            McpDebugPermission.entries.flatMap { it.tools } + setOf("xdebug_get_threads", "xdebug_get_frame_values")
     }
 }

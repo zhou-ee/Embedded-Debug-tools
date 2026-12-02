@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct RecordedState {
     words: HashMap<u64, u32>,
+    registers: HashMap<String, u64>,
     writes: Vec<(u64, u32)>,
     cleared_bps: Vec<u64>,
     resumes: usize,
@@ -100,8 +101,8 @@ impl DebugBackend for RecordingBackend {
         self.state.lock().unwrap().cleared_bps.push(addr);
         Ok(())
     }
-    fn read_core_register(&mut self, _name: &str) -> Result<u64, BackendError> {
-        Ok(0x08001200)
+    fn read_core_register(&mut self, name: &str) -> Result<u64, BackendError> {
+        Ok(self.state.lock().unwrap().registers.get(name).copied().unwrap_or(0x08001200))
     }
     fn scope_burst(
         &mut self,
@@ -122,6 +123,54 @@ impl DebugBackend for RecordingBackend {
         let state = self.state.lock().unwrap();
         Ok((state.burst.clone(), state.watch_burst.clone()))
     }
+}
+
+#[test]
+fn fault_capture_keeps_status_and_recovers_psp_without_target_writes() {
+    let (mut engine, state, events) = engine(true);
+    let sp = 0x2000_0200u64;
+    {
+        let mut state = state.lock().unwrap();
+        state.halted = true;
+        state.words.extend([(0xe000_ed00, 0x410f_c241), (0xe000_ed28, 0x8200),
+            (0xe000_ed2c, 0x4000_0000), (0xe000_ed38, 0x9000_1234)]);
+        state.registers.extend([("xpsr".to_string(), 0x0100_0003), ("lr".to_string(), 0xffff_fffd), ("psp".to_string(), sp)]);
+        for (idx, word) in [1, 2, 3, 4, 12, 0x0800_2101, 0x0800_2120, 0x0100_0000].into_iter().enumerate() {
+            state.words.insert(sp + (idx * 4) as u64, word);
+        }
+    }
+    engine.poll_state();
+    let observed = events.try_iter().find_map(|event| match event { Event::Fault { snapshot } => Some(snapshot), _ => None }).unwrap();
+    let snapshot = fault::capture(engine.backend.as_mut().unwrap().as_mut()).unwrap().unwrap();
+    assert_eq!(observed, snapshot);
+    assert_eq!(snapshot.cfsr, Some(0x8200));
+    assert_eq!(snapshot.hfsr, Some(0x4000_0000));
+    assert_eq!(snapshot.bfar, Some(0x9000_1234));
+    assert_eq!(snapshot.mmfar, None);
+    assert_eq!(snapshot.frame.unwrap().pc, 0x0800_2120);
+    let state = state.lock().unwrap();
+    assert!(!state.reads.iter().any(|&(address, _)| address == 0xe000_ed34));
+    assert!(state.writes.is_empty());
+}
+
+#[test]
+fn fault_capture_rejects_running_target_and_preserves_flags_on_bad_stack() {
+    let (mut engine, state, _) = engine(false);
+    let backend = engine.backend.as_mut().unwrap().as_mut();
+    assert!(fault::capture(backend).is_err());
+    {
+        let mut state = state.lock().unwrap();
+        assert!(state.reads.is_empty());
+        state.halted = true;
+        state.words.extend([(0xe000_ed00, 0x410f_c241), (0xe000_ed2c, 2)]);
+        state.registers.extend([("xpsr".to_string(), 0x0100_0003), ("lr".to_string(), 0xffff_fff9), ("msp".to_string(), 0x4000_0000)]);
+    }
+    let fault = fault::capture(backend).unwrap().unwrap();
+    assert_eq!(fault.reasons, ["VECTTBL"]);
+    assert!(fault.frame.is_none());
+    let state = state.lock().unwrap();
+    assert!(!state.reads.iter().any(|&(address, _)| address == 0x4000_0000));
+    assert!(state.writes.is_empty());
 }
 
 fn engine(shared: bool) -> (Engine, Arc<Mutex<RecordedState>>, Receiver<Event>) {

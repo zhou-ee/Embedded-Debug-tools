@@ -20,17 +20,23 @@ import com.intellij.util.ui.UIUtil
 import org.embedded.monitor.agent.AgentService
 import org.embedded.monitor.agent.ScopeFrameState
 import org.embedded.monitor.core.ScopePalette
+import org.embedded.monitor.core.ScopeTimelineEvent
 import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ScopeWaveformPanel
 import org.embedded.monitor.core.ScopeXAxis
 import org.embedded.monitor.core.SCOPE_LANE_COUNT
 import org.embedded.monitor.core.ValueFormat
-import org.embedded.monitor.mcp.ScopeMcpBounds
 import org.embedded.monitor.mcp.ScopeMcpData
+import org.embedded.monitor.mcp.ScopeMcpBounds
+import org.embedded.monitor.mcp.ScopeMcpCsv
+import org.embedded.monitor.mcp.ScopeMcpFrame
 import org.embedded.monitor.mcp.ScopeMcpRange
+import org.embedded.monitor.mcp.ScopeSelection
 import org.embedded.monitor.mcp.EmbeddedMonitorMcpAccess
 import org.embedded.monitor.mcp.ScopeDiagnostics
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
+import org.embedded.monitor.settings.ConnectionDiagnosticsDialog
+import org.embedded.monitor.settings.McpSelfCheckDialog
 import org.embedded.monitor.settings.ScopeFrequencyField
 import java.awt.BasicStroke
 import java.awt.BorderLayout
@@ -48,6 +54,7 @@ import java.awt.datatransfer.StringSelection
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.event.MouseWheelEvent
+import java.io.Writer
 import java.util.Locale
 import javax.swing.BorderFactory
 import javax.swing.DefaultCellEditor
@@ -91,22 +98,29 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     // 顶部控制条（极简紧凑图标化，适配 1/4 屏幕空间）
     private val scopeFrequency = ScopeFrequencyField()
-    private val followButton = JToggleButton("", true)
-    private val autoRangeButton = JToggleButton("", true)
-    private val gridButton = JToggleButton("", true)
-    private val pauseButton = JToggleButton("")
-    private val startButton = JButton("")
-    private val stopButton = JButton("")
-    private val clearButton = JButton("")
-    private val exportButton = JButton("")
-    private val statisticsButton = JButton("统计")
-    private val spectrumButton = JButton("频谱")
-    private val diagnosticsButton = JButton("记录")
+    private val followButton = JToggleButton("", true).withScopeIcon(AllIcons.General.ArrowRight, "X 轴跟随最新数据")
+    private val autoRangeButton = JToggleButton("", true).withScopeIcon(AllIcons.Actions.MoveTo2, "当前分区的 Y 轴自动量程")
+    private val gridButton = JToggleButton("", true).withScopeIcon(GridIcon(JBUI.scale(14)), "显示或隐藏网格")
+    private val pauseButton = JToggleButton().withScopeIcon(AllIcons.Actions.Pause, "暂停采样更新")
+    private val startButton = JButton().withScopeIcon(AllIcons.Actions.Execute, "开始采样")
+    private val stopButton = JButton().withScopeIcon(AllIcons.Actions.Suspend, "停止采样")
+    private val clearButton = JButton().withScopeIcon(AllIcons.Actions.GC, "清空波形数据")
+    private val exportButton = JButton().withScopeIcon(AllIcons.ToolbarDecorator.Export, "导出 CSV")
+    private val spectrumButton = JButton().withScopeIcon(ScopeSpectrumIcon, "FFT 频谱分析", "FFT 频谱分析 · 当前可见波形")
+    private val diagnosticsButton = JButton().withScopeIcon(AllIcons.Actions.ListFiles, "示波诊断记录", "保存、打开或对比诊断记录")
+    private val timelineButton = JToggleButton().withScopeIcon(AllIcons.General.History, "示波事件时间线")
+    private val rangeButton = JButton().withScopeIcon(AllIcons.Actions.Selectall, "示波时间选区", "设置时间选区 · Shift 拖选")
     private val actualRateLabel = JBLabel("0 Hz")
     private val droppedLabel = JBLabel("")
 
     // 主体画布
     private val waveform = ScopePlotDeck()
+    private val timeline = ScopeTimelinePanel(project, waveform::revealTimelineEvent, evidence = { event ->
+        timelineEvidence(event, EmbeddedMonitorMcpAccess.getInstance(project).latestCapture()?.incident)
+    }, saveFault = ::saveFaultRecord).apply {
+        isVisible = false
+    }
+    private var displayedTimeline = -1L
 
     // 底部通道芯片栏（只占极少垂直空间，水平自适应滚动）
     private val chipsContainer = JPanel(FlowLayout(FlowLayout.LEFT, JBUI.scale(6), JBUI.scale(3))).apply {
@@ -279,7 +293,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         syncScopeFrequency(settings.scopeSource)
 
         add(buildControls(), BorderLayout.NORTH)
-        add(waveform, BorderLayout.CENTER)
+        add(JPanel(BorderLayout()).apply {
+            add(waveform, BorderLayout.CENTER)
+            add(timeline, BorderLayout.SOUTH)
+        }, BorderLayout.CENTER)
         add(buildBottomBar(), BorderLayout.SOUTH)
 
         waveform.onCursorChange = { hover ->
@@ -300,6 +317,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             droppedLabel.text = ""
         }
         waveform.onRequestExportCsv = { exportCsv() }
+        waveform.onTimeSelection = { bounds ->
+            displayedStreamId?.let { applyTimeSelection(it, bounds, clamp = true) }
+        }
 
         // 支持水平鼠标滚轮平滑滚动通道栏
         chipsScrollPane.addMouseWheelListener { e: MouseWheelEvent ->
@@ -319,7 +339,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             waveform.setPaused(pauseButton.isSelected)
             service.isScopePaused = pauseButton.isSelected
             pauseButton.icon = if (pauseButton.isSelected) AllIcons.Actions.Resume else AllIcons.Actions.Pause
-            pauseButton.toolTipText = if (pauseButton.isSelected) "继续采样更新" else "暂停采样更新"
+            val action = if (pauseButton.isSelected) "继续采样更新" else "暂停采样更新"
+            pauseButton.toolTipText = action
+            pauseButton.getAccessibleContext().accessibleName = action
         }
         clearButton.addActionListener {
             service.clearScopeData()
@@ -330,10 +352,17 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         followButton.addActionListener { waveform.setFollowLatest(followButton.isSelected) }
         autoRangeButton.addActionListener { waveform.setAutoRange(autoRangeButton.isSelected) }
         gridButton.addActionListener { waveform.setGrid(gridButton.isSelected) }
-        exportButton.addActionListener { exportCsv() }
-        statisticsButton.addActionListener { showStatistics() }
+        exportButton.addActionListener { showExportActions() }
         spectrumButton.addActionListener { showSpectrum() }
         diagnosticsButton.addActionListener { showDiagnosticActions() }
+        rangeButton.addActionListener { showRangeActions() }
+        timelineButton.addActionListener {
+            timeline.isVisible = timelineButton.isSelected
+            if (timeline.isVisible) {
+                displayedTimeline = -1L
+                refreshTimeline()
+            } else waveform.setTimelineEvents(emptyList())
+        }
         displayModeCombo.addActionListener {
             waveform.setDisplayMode(when (displayModeCombo.selectedIndex) {
                 1 -> ScopeWaveformPanel.DisplayMode.SCATTER
@@ -382,48 +411,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         root.add(bar, java.awt.BorderLayout.NORTH)
         root.add(bar2, java.awt.BorderLayout.CENTER)
 
-        val btnDim = Dimension(JBUI.scale(24), JBUI.scale(22))
-
-        startButton.icon = AllIcons.Actions.Execute
-        startButton.toolTipText = "开始采样"
-        startButton.preferredSize = btnDim
-
-        stopButton.icon = AllIcons.Actions.Suspend
-        stopButton.toolTipText = "停止采样"
-        stopButton.preferredSize = btnDim
-
-        pauseButton.icon = AllIcons.Actions.Pause
-        pauseButton.toolTipText = "暂停/继续更新"
-        pauseButton.preferredSize = btnDim
-
-        clearButton.icon = AllIcons.Actions.GC
-        clearButton.toolTipText = "清空波形数据"
-        clearButton.preferredSize = btnDim
-
-        followButton.icon = AllIcons.General.ArrowRight
-        followButton.toolTipText = "X 轴跟随最新数据 (Follow Latest)"
-        followButton.preferredSize = btnDim
-
-        autoRangeButton.icon = AllIcons.Actions.MoveTo2
-        autoRangeButton.toolTipText = "当前波形分区的 Y 轴自动量程"
-        autoRangeButton.preferredSize = btnDim
-
-        gridButton.icon = GridIcon(JBUI.scale(14))
-        gridButton.toolTipText = "显示/隐藏网格 (Grid)"
-        gridButton.preferredSize = btnDim
-
         scopeFrequency.preferredSize = Dimension(JBUI.scale(85), JBUI.scale(22))
         scopeFrequency.minimumSize = Dimension(JBUI.scale(75), JBUI.scale(22))
-
-        exportButton.icon = AllIcons.ToolbarDecorator.Export
-        exportButton.toolTipText = "导出 CSV"
-        exportButton.preferredSize = btnDim
-        statisticsButton.toolTipText = "查看最近 2 秒的通道统计与保峰预览"
-        statisticsButton.accessibleContext.accessibleName = "示波统计与预览"
-        spectrumButton.toolTipText = "对可见通道的原始采样执行 FFT"
-        spectrumButton.accessibleContext.accessibleName = "FFT 频谱分析"
-        diagnosticsButton.toolTipText = "保存、打开或对比本地诊断记录"
-        diagnosticsButton.accessibleContext.accessibleName = "示波诊断记录"
 
         actualRateLabel.font = JBFont.label().deriveFont(10.5f)
         droppedLabel.font = JBFont.label().deriveFont(10.5f)
@@ -437,17 +426,17 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar.add(autoRangeButton)
         bar.add(gridButton)
         bar.add(separator())
+        bar.add(exportButton)
+        bar.add(spectrumButton)
+        bar.add(rangeButton)
+        bar.add(diagnosticsButton)
+        bar.add(timelineButton)
+        bar.add(separator())
         bar.add(scopeFrequency)
         bar.add(JBLabel("Hz").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar.add(separator())
         bar.add(actualRateLabel)
         bar.add(droppedLabel)
-        bar.add(separator())
-        bar.add(separator())
-        bar.add(exportButton)
-        bar.add(statisticsButton)
-        bar.add(spectrumButton)
-        bar.add(diagnosticsButton)
 
         bar2.add(JBLabel("数据源").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
         bar2.add(scopeSourceCombo)
@@ -1067,9 +1056,73 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         JPopupMenu().apply {
             add(JMenuItem("打开诊断记录…").apply { addActionListener { openDiagnosticRecords() } })
             add(JMenuItem("保存最近一次 MCP 抓取…").apply { addActionListener { saveDiagnosticRecord(latestCapture = true) } })
-            add(JMenuItem("保存最近 2 秒波形…").apply { addActionListener { saveDiagnosticRecord(latestCapture = false) } })
+            add(JMenuItem(if (service.scopeSelection == null) "保存最近 2 秒波形…" else "保存选区波形…").apply {
+                addActionListener { saveDiagnosticRecord(latestCapture = false) }
+            })
+            addSeparator()
+            add(JMenuItem("连接诊断…").apply { addActionListener { ConnectionDiagnosticsDialog(project).show() } })
+            add(JMenuItem("MCP 自检…").apply { addActionListener { McpSelfCheckDialog(project).show() } })
             show(diagnosticsButton, 0, diagnosticsButton.height)
         }
+    }
+
+    private fun showRangeActions() {
+        val state = service.selectionState()
+        val retained = state.retained?.takeIf { it.fromNs < it.toNs }
+        val view = waveform.currentTimeBounds()?.takeIf { displayedStreamId == state.streamId }
+        JPopupMenu().apply {
+            add(JMenuItem("使用当前视窗").apply {
+                isEnabled = retained != null && view != null && maxOf(view.fromNs, retained.fromNs) < minOf(view.toNs, retained.toNs)
+                addActionListener { view?.let { applyTimeSelection(state.streamId, it, clamp = true) } }
+            })
+            add(JMenuItem("输入起止时间…").apply {
+                isEnabled = retained != null
+                addActionListener {
+                    val limits = retained ?: return@addActionListener
+                    val initial = state.selection?.bounds?.takeIf { it.fromNs >= limits.fromNs && it.toNs <= limits.toNs } ?: limits
+                    val dialog = ScopeRangeDialog(project, limits, initial)
+                    if (dialog.showAndGet()) dialog.chosen?.let { applyTimeSelection(state.streamId, it) }
+                }
+            })
+            add(JMenuItem("清除选区").apply {
+                isEnabled = state.selection != null
+                addActionListener { service.clearScopeSelection(); refreshSelection() }
+            })
+            addSeparator()
+            add(JMenuItem("导出时间选区…").apply {
+                isEnabled = state.selection != null
+                addActionListener { state.selection?.let { exportCsv(it) } }
+            })
+            show(rangeButton, 0, rangeButton.height)
+        }
+    }
+
+    private fun applyTimeSelection(streamId: String, bounds: ScopeMcpBounds, clamp: Boolean = false) {
+        runCatching { service.setScopeSelection(streamId, bounds.fromNs, bounds.toNs, clamp) }
+            .onFailure { Messages.showInfoMessage(project, it.message ?: "选区无效。", "示波时间选区") }
+        refreshSelection()
+    }
+
+    private fun refreshSelection() {
+        val selection = service.scopeSelection
+        if (displayedSelection == selection) return
+        displayedSelection = selection
+        waveform.setTimeSelection(selection?.bounds)
+        rangeButton.toolTipText = selection?.bounds?.let { "时间选区 ${scopeSeconds(it.fromNs)} ～ ${scopeSeconds(it.toNs)} s" }
+            ?: "设置时间选区 · Shift 拖选"
+        spectrumButton.toolTipText = if (selection == null) "FFT 频谱分析 · 当前可见波形" else "FFT 频谱分析 · 时间选区"
+        exportButton.toolTipText = if (selection == null) "导出 CSV · 当前视窗或保留采样" else "导出 CSV · 时间选区、当前视窗或保留采样"
+    }
+
+    private fun visibleScopeIds() = service.scopeVariables.filter { it.visible && it.resolved }
+        .mapTo(linkedSetOf()) { it.channelId.toString() }
+
+    private fun captureSelection(selection: ScopeSelection, visibleIds: Set<String>): ScopeMcpFrame {
+        val live = service.scopeMcpFrame(visibleIds)
+        val ids = live.channels.filter { it.oldestNs != null }.map { it.id }
+        require(ids.isNotEmpty()) { "可见通道暂无采样数据。" }
+        val bounds = ScopeMcpData.selectedRange(live, ids, selection)
+        return ScopeMcpData.capture(live, ids, bounds)
     }
 
     private fun openDiagnosticRecords() {
@@ -1081,14 +1134,16 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     }
 
     private fun saveDiagnosticRecord(latestCapture: Boolean) {
+        val selected = service.scopeSelection
         val input = Messages.showInputDialog(project, "输入诊断记录名称", "保存诊断记录", null) ?: return
         val title = input.trim().takeIf { it.isNotEmpty() }
-        val visibleIds = if (latestCapture) emptySet() else
-            service.scopeVariables.filter { it.visible && it.resolved }.mapTo(linkedSetOf()) { it.channelId.toString() }
+        val visibleIds = if (latestCapture) emptySet() else visibleScopeIds()
         val store = ScopeDiagnostics.getInstance(project).store
         runDiagnosticWork({
             val frame = if (latestCapture) {
                 requireNotNull(EmbeddedMonitorMcpAccess.getInstance(project).latestCapture()) { "没有可保存的 MCP 抓取。" }
+            } else if (selected != null) {
+                captureSelection(selected, visibleIds)
             } else {
                 val live = service.scopeMcpFrame(visibleIds)
                 val ids = live.channels.filter { it.latestNs != null }.map { it.id }
@@ -1098,8 +1153,39 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             }
             store.save(frame, title)
         }) { saved ->
-            Messages.showInfoMessage(project, "已保存「${saved.record.title}」。可在「记录」菜单打开。", "保存诊断记录")
+            Messages.showInfoMessage(project, "已保存「${saved.record.title}」。可从工具栏的诊断记录图标打开。", "保存诊断记录")
         }
+    }
+
+    private fun saveFaultRecord(event: ScopeTimelineEvent) {
+        val anchor = event.anchorNs ?: return
+        val visibleIds = service.scopeVariables.filter { it.visible && it.resolved }
+            .mapTo(linkedSetOf()) { it.channelId.toString() }
+        val store = ScopeDiagnostics.getInstance(project).store
+        runDiagnosticWork({
+            val live = service.scopeMcpFrame(visibleIds)
+            require(live.id == event.streamId) { "故障所属采样流已改变。" }
+            val channels = live.channels.filter { channel ->
+                channel.oldestNs?.let { it <= anchor } == true && channel.latestNs?.let { it >= anchor } == true
+            }
+            require(channels.isNotEmpty()) { "故障前的波形已滚出缓冲区。" }
+            require(channels.size <= ScopeMcpData.MAX_CHANNELS) { "请选择最多 ${ScopeMcpData.MAX_CHANNELS} 个可见通道。" }
+            val from = maxOf(anchor - 2_000_000_000L, channels.maxOf { checkNotNull(it.oldestNs) })
+            val captured = ScopeMcpData.capture(live, channels.map { it.id }, ScopeMcpRange(from, anchor))
+            val withFault = captured.copy(timeline = (captured.timeline.orEmpty() + event).distinctBy { it.id }
+                .sortedBy { it.id }.takeLast(org.embedded.monitor.core.SCOPE_TIMELINE_CAPACITY))
+            store.save(withFault, "故障前波形与现场")
+        }) { saved ->
+            Messages.showInfoMessage(project, "已保存「${saved.record.title}」。可从工具栏的诊断记录图标打开。", "故障现场")
+        }
+    }
+
+    private fun refreshTimeline() {
+        if (!timeline.isVisible) return
+        val (sequence, events) = service.scopeTimelineSnapshot(displayedTimeline) ?: return
+        displayedTimeline = sequence
+        timeline.setEvents(events)
+        waveform.setTimelineEvents(events)
     }
 
     private fun <T> runDiagnosticWork(work: () -> T, show: (T) -> Unit) {
@@ -1115,40 +1201,22 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
     }
 
-    private fun showStatistics() {
-        val variables = service.scopeVariables.filter { it.visible && it.resolved }.associateBy { it.channelId.toString() }
-        val app = ApplicationManager.getApplication()
-        statisticsButton.isEnabled = false
-        app.executeOnPooledThread {
-            try {
-                val frame = service.scopeMcpFrame(variables.keys)
-                val channels = frame.channels.filter { it.resolved && !it.xAxis && it.latestNs != null }
-                val latest = channels.mapNotNull { it.latestNs }.maxOrNull()
-                val bounds = latest?.let {
-                    ScopeMcpBounds(maxOf(it - 2_000_000_000L, channels.mapNotNull { c -> c.oldestNs }.min()), it)
-                }
-                val rows = if (bounds == null) emptyList() else channels.chunked(ScopeMcpData.MAX_CHANNELS).flatMap { batch ->
-                    ScopeMcpData.read(frame, batch.map { it.id }, ScopeMcpRange(bounds.fromNs, bounds.toNs), rawLimit = null,
-                        includeStatistics = true, previewBuckets = 64).channels
-                }
-                val selectedChannels = if (bounds == null) emptyMap() else {
-                    val range = ScopeMcpRange(bounds.fromNs, bounds.toNs)
-                    channels.associate { channel ->
-                        channel.id to channel.copy(samples = range.select(channel.samples, bounds.fromNs, bounds.toNs).toList())
-                    }
-                }
-                app.invokeLater {
-                    if (disposed || project.isDisposed) return@invokeLater
-                    if (bounds == null) Messages.showInfoMessage(project, "可见通道暂无采样数据。", "示波统计与预览")
-                    else ScopeStatisticsDialog(project, rows, variables, bounds, selectedChannels).show()
-                }
-            } finally {
-                app.invokeLater { if (!disposed) statisticsButton.isEnabled = true }
-            }
-        }
-    }
-
     private fun showSpectrum() {
+        val selected = service.scopeSelection
+        if (selected != null) {
+            val visibleIds = visibleScopeIds()
+            spectrumButton.isEnabled = false
+            ApplicationManager.getApplication().executeOnPooledThread {
+                val result = runCatching { captureSelection(selected, visibleIds).channels }
+                javax.swing.SwingUtilities.invokeLater {
+                    if (disposed || project.isDisposed) return@invokeLater
+                    spectrumButton.isEnabled = true
+                    result.fold({ ScopeSpectrumDialog(project, it, "时间选区").show() },
+                        { Messages.showInfoMessage(project, it.message ?: "无法读取选区。", "频谱分析") })
+                }
+            }
+            return
+        }
         val snapshot = waveform.spectrumSnapshot()
         if (snapshot.channels.isEmpty()) {
             Messages.showInfoMessage(project, "可见通道在选定区间内暂无采样数据。", "频谱分析")
@@ -1157,37 +1225,81 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         ScopeSpectrumDialog(project, snapshot.channels, if (snapshot.withinTimeWindow) "当前时间窗" else "保留采样").show()
     }
 
-    private fun exportCsv() {
+    private fun showExportActions() {
+        val selected = service.scopeSelection
+        val view = waveform.currentTimeBounds()?.let { bounds ->
+            displayedStreamId?.let { ScopeSelection(it, bounds) }
+        }
+        JPopupMenu().apply {
+            add(JMenuItem("导出时间选区…").apply {
+                isEnabled = selected != null
+                addActionListener { selected?.let { exportCsv(it) } }
+            })
+            add(JMenuItem("导出当前时间视窗…").apply {
+                isEnabled = view != null
+                addActionListener { view?.let { exportCsv(it, clipToRetained = true) } }
+            })
+            add(JMenuItem("导出全部保留采样…").apply { addActionListener { exportCsv(null) } })
+            show(exportButton, 0, exportButton.height)
+        }
+    }
+
+    private fun exportCsv(selected: ScopeSelection? = service.scopeSelection, clipToRetained: Boolean = false) {
+        val visibleIds = if (selected == null) emptySet() else visibleScopeIds()
+        exportButton.isEnabled = false
         ApplicationManager.getApplication().executeOnPooledThread {
-            val frame = service.scopeSnapshot()
-            val (vars, snapshot) = frame
-            if (vars.isEmpty() || snapshot.isEmpty()) {
-                com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
-                    Messages.showInfoMessage(project, "暂无数据可导出。", "导出 CSV")
+            val result = runCatching<((Writer) -> Int)> {
+                if (selected != null) {
+                    val channels = rangeExportChannels(service.scopeMcpFrame(visibleIds), selected, clipToRetained)
+                    val write: (Writer) -> Int = { writer -> ScopeMcpCsv.write(writer, channels).first }
+                    write
+                } else {
+                    val frame = service.scopeSnapshot()
+                    require(frame.channels.isNotEmpty() && frame.samples.isNotEmpty()) { "暂无数据可导出。" }
+                    val write: (Writer) -> Int = { writer ->
+                        org.embedded.monitor.core.ScopeCsv.write(writer, frame.channels, frame.samples, frame.xAxis)
+                    }
+                    write
                 }
-                return@executeOnPooledThread
             }
             com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
+                if (disposed || project.isDisposed) return@invokeLaterIfNeeded
+                exportButton.isEnabled = true
+                val write = result.getOrElse {
+                    Messages.showErrorDialog(project, it.message ?: "无法读取波形。", "导出 CSV")
+                    return@invokeLaterIfNeeded
+                }
                 val chooser = javax.swing.JFileChooser()
                 chooser.dialogTitle = "导出 CSV"
-                chooser.selectedFile = java.io.File("scope_data.csv")
+                chooser.selectedFile = java.io.File(when {
+                    selected == null -> "scope_data.csv"
+                    clipToRetained -> "scope_view.csv"
+                    else -> "scope_selection.csv"
+                })
                 if (chooser.showSaveDialog(this) != javax.swing.JFileChooser.APPROVE_OPTION) return@invokeLaterIfNeeded
                 val path = chooser.selectedFile.path.let { if (it.endsWith(".csv", true)) it else "$it.csv" }
-                writeCsvPooled(frame, path)
+                val replace = java.io.File(path).exists()
+                if (!replace || Messages.showYesNoDialog(project, "覆盖已有文件？\n$path", "导出 CSV",
+                        Messages.getWarningIcon()) == Messages.YES) writeCsvPooled(path, replace, write)
             }
         }
     }
 
-    private fun writeCsvPooled(
-        frame: AgentService.ScopeSnapshot,
-        path: String,
-    ) {
+    private fun writeCsvPooled(path: String, replace: Boolean, write: (Writer) -> Int) {
         ApplicationManager.getApplication().executeOnPooledThread {
             try {
-                val rows = java.io.File(path).bufferedWriter(Charsets.UTF_8).use { writer ->
-                    org.embedded.monitor.core.ScopeCsv.write(writer, frame.channels, frame.samples, frame.xAxis)
+                val destination = java.nio.file.Path.of(path).toAbsolutePath()
+                val partial = java.nio.file.Files.createTempFile(destination.parent, ".scope-", ".csv")
+                val rows = try {
+                    val count = java.nio.file.Files.newBufferedWriter(partial).use(write)
+                    if (replace) java.nio.file.Files.move(partial, destination, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    else java.nio.file.Files.move(partial, destination)
+                    count
+                } finally {
+                    java.nio.file.Files.deleteIfExists(partial)
                 }
                 ApplicationManager.getApplication().invokeLater {
+                    if (disposed || project.isDisposed) return@invokeLater
                     Messages.showInfoMessage(
                         project,
                         "已导出 $rows 行数据到：\n$path",
@@ -1196,6 +1308,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 }
             } catch (e: Exception) {
                 ApplicationManager.getApplication().invokeLater {
+                    if (disposed || project.isDisposed) return@invokeLater
                     Messages.showErrorDialog(project, "导出失败：${e.message}", "导出 CSV")
                 }
             }
@@ -1205,11 +1318,14 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private val axisProjector = ScopeXAxis.Projector()
     private val snapshotInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var displayedScopeFrame: ScopeFrameState.Stamp? = null
+    private var displayedStreamId: String? = null
+    private var displayedSelection: ScopeSelection? = null
     @Volatile private var disposed = false
 
     private fun applyTimeAxisSelection() {
         if (service.selectScopeXAxis(timeAxisChannels.getOrNull(timeAxisCombo.selectedIndex - 1)?.first)) {
             waveform.clear()
+            refreshSelection()
             refreshChannelChips()
         }
     }
@@ -1238,6 +1354,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private fun refreshWaveform() {
         // 工具窗隐藏时跳过轮询（定时器仅在面板可见时有意义）
         if (disposed || !isShowing()) return
+        refreshTimeline()
+        refreshSelection()
         val state = service.engineState
         waveform.setSampleRate(service.actualRateHz)
         if (service.scopeFrameStamp != displayedScopeFrame && snapshotInFlight.compareAndSet(false, true)) {
@@ -1251,9 +1369,13 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                             val snapshot = frame ?: return@invokeLaterIfNeeded
                             if (disposed || !isShowing()) return@invokeLaterIfNeeded
                             val applied = service.applyScopeFrame(snapshot, displayedScopeFrame) {
+                                if (displayedStreamId != snapshot.streamId) waveform.cancelTimeSelectionDrag()
                                 waveform.setFrame(snapshot.samples, snapshot.channels, snapshot.xAxis)
                             }
-                            if (applied) displayedScopeFrame = snapshot.stamp
+                            if (applied) {
+                                displayedScopeFrame = snapshot.stamp
+                                displayedStreamId = snapshot.streamId
+                            }
                         } finally {
                             snapshotInFlight.set(false)
                         }

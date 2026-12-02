@@ -287,15 +287,20 @@ object WatchValueFormatter {
     /** 解析输入文本（十进制 / 0x 十六进制 / 浮点 / 布尔），编码为指定类型的内存字节。 */
     fun encodeValue(text: String, encoding: String, size: Int): ByteArray? {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return null
+        if (trimmed.isEmpty() || size !in listOf(1, 2, 4, 8)) return null
         return runCatching {
             when (encoding.lowercase()) {
                 "float" -> {
                     val d = trimmed.toDouble()
-                    if (size >= 8) {
-                        ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(d).array()
-                    } else {
-                        ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(d.toFloat()).array()
+                    if (!d.isFinite() && trimmed.removePrefix("+").removePrefix("-") !in setOf("NaN", "Infinity")) return null
+                    when (size) {
+                        8 -> ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(d).array()
+                        4 -> {
+                            val f = d.toFloat()
+                            if (d.isFinite() && !f.isFinite()) return null
+                            ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(f).array()
+                        }
+                        else -> null
                     }
                 }
                 "bool" -> {
@@ -304,37 +309,26 @@ object WatchValueFormatter {
                         "false", "0" -> 0.toByte()
                         else -> return null
                     }
-                    byteArrayOf(v)
-                }
-                "pointer" -> {
-                    val addr = if (trimmed.startsWith("0x", ignoreCase = true)) {
-                        java.lang.Long.parseUnsignedLong(trimmed.substring(2), 16)
-                    } else {
-                        java.lang.Long.parseUnsignedLong(trimmed, 10)
-                    }
-                    val buf = ByteBuffer.allocate(if (size <= 4) 4 else 8).order(ByteOrder.LITTLE_ENDIAN)
-                    if (size <= 4) buf.putInt((addr and 0xFFFFFFFFL).toInt()) else buf.putLong(addr)
-                    buf.array()
+                    ByteArray(size).apply { this[0] = v }
                 }
                 else -> {
-                    val isHex = trimmed.startsWith("0x", ignoreCase = true)
-                    val rawVal = if (isHex) {
-                        java.lang.Long.parseUnsignedLong(trimmed.substring(2), 16)
+                    val bits = size * 8
+                    val raw = if (trimmed.startsWith("0x", ignoreCase = true)) {
+                        val value = trimmed.substring(2).toULongOrNull(16) ?: return null
+                        if (bits < 64 && value >= (1UL shl bits)) return null
+                        value.toLong()
                     } else {
-                        trimmed.toLongOrNull()
-                            ?: trimmed.toDoubleOrNull()?.toLong()
-                            ?: return null
+                        val signed = encoding.equals("signed", ignoreCase = true)
+                        val value = trimmed.toBigDecimalOrNull() ?: return null
+                        val limit = java.math.BigInteger.ONE.shiftLeft(if (signed) bits - 1 else bits)
+                        val max = (limit - java.math.BigInteger.ONE).toBigDecimal()
+                        val min = if (signed) limit.negate().toBigDecimal() else java.math.BigDecimal.ZERO
+                        if (value < min || value > max) return null
+                        val integral = value.stripTrailingZeros()
+                        if (integral.scale() > 0) return null
+                        integral.toBigIntegerExact().toLong()
                     }
-                    val byteLen = size.coerceIn(1, 8)
-                    val buf = ByteBuffer.allocate(byteLen).order(ByteOrder.LITTLE_ENDIAN)
-                    when (byteLen) {
-                        1 -> buf.put(rawVal.toByte())
-                        2 -> buf.putShort(rawVal.toShort())
-                        4 -> buf.putInt(rawVal.toInt())
-                        8 -> buf.putLong(rawVal)
-                        else -> buf.putInt(rawVal.toInt())
-                    }
-                    buf.array()
+                    ByteArray(size) { (raw ushr (it * 8)).toByte() }
                 }
             }
         }.getOrNull()

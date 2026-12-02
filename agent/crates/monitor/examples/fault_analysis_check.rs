@@ -1,8 +1,8 @@
-//! 验证：故障分析（CFSR / HFSR / BFAR 解码、上报、写 1 清除）在真机上确实工作。
+//! 验证：故障分析（CFSR / HFSR / BFAR 结构化解码、上报、保全）在真机上确实工作。
 //! 用法: fault_analysis_check [backend: pr|ocd]
 //!
 //! **不需要改固件**：三种**真实故障**注入，做法都是"改 PC + 改寄存器再恢复运行"，
-//! 标志由**硬件**置位（不是伪造标志），且逐一断言引擎解码出的文案：
+//! 标志由**硬件**置位（不是伪造标志），且逐一断言引擎解码出的故障标志：
 //!
 //! | 例 | 注入手法 | 硬件症状 | 期望解码 |
 //! |---|---|---|---|
@@ -14,7 +14,7 @@
 //! 所以只有 load 能稳定产生精确错误；`BFSR.BFARVALID` 又是只读状态位，写 1 无效
 //! （先把 CFSR 写成 BFARVALID|PRECISERR 试过：可写的 PRECISERR 被写 1 清掉，CFSR 直接变 0）。
 //!
-//! 每例还验证"写 1 清除"：随后 resume + halt 不应重复报。
+//! 每例还通过暂停现场读取验证故障状态寄存器保持原值。
 //!
 //! 背景：这条路径与 DWT 观察点是**同一个坑**（调试寄存器走字节访问被静默忽略，
 //! 见 HANDOFF §2），修复后一直没在真机上人为制造过故障，本工具就是补这一刀。
@@ -144,67 +144,46 @@ fn inject_data_fault(pc: u64, base_reg: &str) -> Result<(u32, u32, u32), Backend
     })
 }
 
-struct Report {
-    /// 引擎打印的 〖故障分析〗 原文（None = 没打印）
-    log: Option<String>,
-    /// resume 后再 halt 是否又报了一次（应为 false）
-    repeated: bool,
-}
-
-/// 起一个引擎会话：连接 → halt → 收集 〖故障分析〗 → resume+halt → 再收集 → Reset 恢复。
-fn engine_fault_report(backend: &str) -> Report {
+/// 在真实板卡上比较首次故障事件与随后读取的现场。
+fn engine_fault_report(
+    backend: &str,
+) -> (
+    Option<monitor::fault::FaultSnapshot>,
+    Option<monitor::fault::FaultSnapshot>,
+) {
     let mut handle = monitor::spawn_engine();
     let tx = handle.cmd_tx.clone();
     let rx = handle.event_rx.clone();
-
     tx.send(Command::Connect(connect_params(backend))).unwrap();
+    let mut observed = None;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Event::Connected { description }) => println!("    [Connected] {description}"),
-            Ok(Event::State { state }) => {
-                println!("    [State] {state:?}");
-                if state == TargetState::Halted {
-                    break;
-                }
+            Ok(Event::State {
+                state: TargetState::Running,
+            }) => {
+                let _ = tx.send(Command::Halt);
             }
-            Ok(Event::Log { message }) => println!("    [Log] {message}"),
+            Ok(Event::Fault { snapshot }) => {
+                observed = Some(snapshot);
+                break;
+            }
             Ok(Event::Error { message }) => println!("    [Error] {message}"),
             _ => {}
         }
     }
-    tx.send(Command::Halt).unwrap();
-
-    let mut log = None;
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline && log.is_none() {
-        if let Ok(Event::Log { message }) = rx.recv_timeout(Duration::from_millis(200)) {
-            println!("    [Log] {message}");
-            if message.contains("〖故障分析〗") {
-                log = Some(message);
-            }
-        }
-    }
-
-    // 写 1 清除后再 halt：不应重复报
-    tx.send(Command::Resume).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    tx.send(Command::Halt).unwrap();
-    let mut repeated = false;
-    let deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < deadline {
-        if let Ok(Event::Log { message }) = rx.recv_timeout(Duration::from_millis(200)) {
-            if message.contains("〖故障分析〗") {
-                repeated = true;
-            }
-        }
-    }
-
-    // 恢复：复位让固件重新正常运行
+    let (reply, result) = crossbeam_channel::bounded(1);
+    tx.send(Command::ReadFault { reply }).unwrap();
+    let later = result
+        .recv_timeout(Duration::from_secs(3))
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
     tx.send(Command::Reset).unwrap();
     std::thread::sleep(Duration::from_millis(500));
     handle.shutdown();
-    Report { log, repeated }
+    (observed, later)
 }
 
 fn main() {
@@ -213,15 +192,19 @@ fn main() {
     // (用例名, 期望解码子串, 注入函数)
     type Inj = fn() -> Result<(u32, u32, u32), BackendError>;
     let cases: [(&str, &str, Inj); 3] = [
-        ("A 取指故障 → MemManage/IACCVIOL", "存储器管理错误：指令访问违例", inject_fetch_fault),
+        (
+            "A 取指故障 → MemManage/IACCVIOL",
+            "IACCVIOL",
+            inject_fetch_fault,
+        ),
         (
             "B FPU 存储故障 → BusFault/IMPRECISERR",
-            "总线错误：不精确数据访问",
+            "IMPRECISERR",
             || inject_data_fault(STORE_PC, STORE_BASE_REG),
         ),
         (
             "C 加载故障 → BusFault/PRECISERR + BFAR",
-            "总线错误出错地址",
+            "PRECISERR",
             || inject_data_fault(LOAD_PC, LOAD_BASE_REG),
         ),
     ];
@@ -236,22 +219,27 @@ fn main() {
             if cfsr != 0 { "✔" } else { "✘" },
             if cfsr & (1 << 15) != 0 { "✔" } else { "✘" }
         );
-        let r = engine_fault_report(&backend);
-        let decoded = r.log.as_deref().unwrap_or("");
-        let hit = decoded.contains(expect);
-        println!("    引擎解码: {}", decoded);
-        println!(
-            "    断言「{expect}」: {}    只报新故障: {}",
-            if hit { "✔" } else { "✘" },
-            if r.repeated { "✘ 重复了" } else { "✔" }
-        );
-        let _ = hfsr;
-        all_ok &= cfsr != 0 && hit && !r.repeated;
+        let (observed, later) = engine_fault_report(&backend);
+        let hit = observed
+            .as_ref()
+            .is_some_and(|fault| fault.reasons.contains(&expect));
+        let retained = later.is_some_and(|fault| {
+            fault.cfsr == Some(cfsr)
+                && fault.hfsr == Some(hfsr)
+                && (cfsr & (1 << 15) == 0 || fault.bfar == Some(bfar))
+        });
+        println!("    现场: {observed:?}");
+        println!("    断言「{expect}」: {hit}    保留原始状态: {retained}");
+        all_ok &= cfsr != 0 && hit && retained;
     }
 
     println!(
         "\n===== 结论（后端 {backend}）：{} =====",
-        if all_ok { "✔ 三例全部通过" } else { "✘ 有未通过项" }
+        if all_ok {
+            "✔ 三例全部通过"
+        } else {
+            "✘ 有未通过项"
+        }
     );
     if !all_ok {
         std::process::exit(1);

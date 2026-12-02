@@ -79,7 +79,7 @@ internal class ScopeDiagnosticStore(private val directory: Path) {
         }
         val id = "record-${UUID.randomUUID()}"
         val record = ScopeDiagnosticRecord(id, title ?: "波形记录", System.currentTimeMillis(), frame.id,
-            frame.context, bounds, frame.channels.map { it.name }, frame.incident != null)
+            frame.context, bounds, frame.channels.map { it.name }, frame.incident != null || frame.timeline.orEmpty().any { it.fault != null })
         val manifest = Manifest(SCHEMA, record, frame.copy(channels = frame.channels.map { it.copy(samples = emptyList()) }))
         val metadata = gson.toJson(manifest).toByteArray(Charsets.UTF_8)
         require(metadata.size <= MANIFEST_LIMIT) { "The diagnostic metadata exceeds the archive limit." }
