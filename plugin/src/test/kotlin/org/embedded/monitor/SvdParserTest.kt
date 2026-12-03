@@ -3,12 +3,49 @@ package org.embedded.monitor
 import org.embedded.monitor.registers.SvdParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.File
 
 class SvdParserTest {
+
+    @Test
+    fun rejectsClusterAndRegisterArraysThatExceedTheSharedExpansionBudget() {
+        val nodes = """
+            <cluster>
+                <name>C%s</name><addressOffset>0</addressOffset>
+                <dim>400</dim><dimIncrement>0x1000</dimIncrement>
+                <register>
+                    <name>R%s</name><addressOffset>0</addressOffset>
+                    <dim>400</dim><dimIncrement>4</dimIncrement>
+                </register>
+            </cluster>
+        """.trimIndent()
+        val error = assertThrows(IllegalArgumentException::class.java) { parseWithRegisterNodes(nodes) }
+        assertTrue(error.message.orEmpty().contains("expanded clusters and registers"))
+    }
+
+    @Test
+    fun rejectsDeeplyNestedClusters() {
+        val nodes = buildString {
+            repeat(65) { append("<cluster><name>C</name><addressOffset>0</addressOffset>") }
+            append("<register><name>R</name><addressOffset>0</addressOffset></register>")
+            repeat(65) { append("</cluster>") }
+        }
+        val error = assertThrows(IllegalArgumentException::class.java) { parseWithRegisterNodes(nodes) }
+        assertTrue(error.message.orEmpty().contains("cluster nesting"))
+    }
+
+    private fun parseWithRegisterNodes(nodes: String) = SvdParser.parse(
+        """
+            <device><name>TEST</name><peripherals><peripheral>
+                <name>PER</name><baseAddress>0x40000000</baseAddress>
+                <registers>$nodes</registers>
+            </peripheral></peripherals></device>
+        """.trimIndent().byteInputStream(),
+    )
 
     private val sampleSvdXml = """
         <?xml version="1.0" encoding="utf-8"?>

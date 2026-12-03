@@ -11,6 +11,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
 import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -18,6 +19,20 @@ import java.util.zip.ZipOutputStream
 
 class ScopeDiagnosticStoreTest {
     @get:Rule val temp = TemporaryFolder()
+
+    @Test
+    fun savingPastListLimitKeepsOldArchives() {
+        val store = ScopeDiagnosticStore(temp.newFolder().toPath())
+        val snapshot = capture()
+        val baseline = store.save(snapshot, "Baseline")
+        Files.setLastModifiedTime(Path.of(baseline.path), FileTime.fromMillis(1))
+        repeat(100) { store.save(snapshot, null) }
+
+        assertEquals(100, store.list().size)
+        assertTrue(store.list().none { it.recordId == baseline.record.recordId })
+        assertEquals(baseline.record, store.details(baseline.record.recordId).record)
+        assertEquals(snapshot.context, store.replay(baseline.record.recordId).context)
+    }
 
     @Test
     fun storesRawDataAndDebuggerEvidenceAndCanReopenItFromDisk() {

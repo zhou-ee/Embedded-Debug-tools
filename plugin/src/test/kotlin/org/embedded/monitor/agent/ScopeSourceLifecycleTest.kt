@@ -28,6 +28,26 @@ class ScopeSourceLifecycleTest {
     val projectRule = ProjectRule()
 
     @Test
+    fun exceedingTheChannelLimitKeepsTheCurrentScopeGeneration() {
+        val service = AgentService.getInstance(projectRule.project)
+        service.clearScopeVariables()
+        fun add(index: Int) = service.addScopeVariable("v$index", 0x2000_0000L + 4 * index, 4, "unsigned", fixedAddress = true)
+        try {
+            val channels = List(ScopeTargetState.MAX_TARGETS) { checkNotNull(add(it)) }
+            val generation = service.scopeMcpFrame().id
+
+            assertNull(add(channels.size))
+            assertEquals(generation, service.scopeMcpFrame().id)
+            assertEquals(channels.size, service.scopeMcpFrame().channels.size)
+
+            service.removeScopeVariable(channels.first().channelId)
+            assertTrue(add(channels.size) != null)
+        } finally {
+            service.clearScopeVariables()
+        }
+    }
+
+    @Test
     fun closingPanelsRemovesTheirSourceSubscriptions() {
         val project = projectRule.project
         val service = AgentService.getInstance(project)
@@ -137,6 +157,7 @@ class ScopeSourceLifecycleTest {
 
     private class FakeAgent(private val service: AgentService, running: Boolean = false) : AutoCloseable {
         private val client = AgentClient("")
+        private val process = TestAgentProcess()
         private val clientRef = field<AtomicReference<AgentClient?>>(service, "clientRef")
         private val pending = field<ConcurrentHashMap<Long, CompletableFuture<JsonObject>>>(client, "pending")
         private val sender = field<ScheduledExecutorService>(service, "pushExecutor")
@@ -154,6 +175,10 @@ class ScopeSourceLifecycleTest {
             client.javaClass.getDeclaredField("writer").apply {
                 isAccessible = true
                 set(client, writer)
+            }
+            client.javaClass.getDeclaredField("process").apply {
+                isAccessible = true
+                set(client, process)
             }
             assertTrue(clientRef.compareAndSet(null, client))
             setRunning(running)
@@ -187,6 +212,7 @@ class ScopeSourceLifecycleTest {
         override fun close() {
             clientRef.compareAndSet(client, null)
             setRunning(false)
+            process.destroy()
             client.close()
         }
 

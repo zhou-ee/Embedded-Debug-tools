@@ -438,22 +438,27 @@ class AgentService(private val project: Project) : Disposable {
     @Volatile private var lastScopeSeqNext = -1L
 
     /** DWT 数据观察点：用户武装的地址集 + 地址→变量名（命中通知友好显示） */
-    val dwtWatchpoints = java.util.concurrent.CopyOnWriteArraySet<Long>()
-    private val dwtLabels = java.util.concurrent.ConcurrentHashMap<Long, String>()
+    private val dwtEdits = DwtWatchpointEdits { ApplicationManager.getApplication().executeOnPooledThread(it) }
+    val dwtWatchpoints: Set<Long> get() = dwtEdits.addresses
 
     /** 武装/更新 DWT 数据观察点（异步非阻塞，UI 线程安全调用；全量覆盖，最多 8 个）。 */
     fun setDwtWatchpointsAsync(addrs: List<Long>): CompletableFuture<Boolean> {
+        val targets = addrs.distinct()
+        return editDwtWatchpoints { current -> targets.associateWithTo(linkedMapOf()) { current[it] } }
+    }
+
+    private fun editDwtWatchpoints(
+        edit: (Map<Long, String?>) -> Map<Long, String?>?,
+    ): CompletableFuture<Boolean> {
         val client = clientRef.get() ?: return CompletableFuture.completedFuture(false)
-        val arr = JsonArray(); addrs.forEach { arr.add(it) }
-        return client.request("set_watchpoints", JsonObject().apply { add("addrs", arr) }, 4000)
-            .handle { resp, err ->
-                val ok = err == null && (resp?.get("ok")?.asBoolean == true)
-                if (ok) {
-                    dwtWatchpoints.clear(); dwtWatchpoints.addAll(addrs)
-                    dwtLabels.keys.retainAll { it in dwtWatchpoints }
-                }
-                ok
+        return dwtEdits.enqueue({ targets ->
+            val params = JsonObject().apply {
+                add("addrs", JsonArray().apply { targets.forEach { add(it) } })
             }
+            client.request("set_watchpoints", params, 4000).handle { resp, error ->
+                clientRef.get() === client && error == null && resp?.get("ok")?.asBoolean == true
+            }
+        }) { current -> if (clientRef.get() === client) edit(current) else null }
     }
 
     /** 武装/更新 DWT 数据观察点（同步版，仅供后台线程调用）。 */
@@ -472,14 +477,17 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     /** 异步添加一个 DWT 观察点（地址 + 显示名）；UI 线程安全调用。 */
-    fun armDwtWatchpointAsync(addr: Long, label: String): CompletableFuture<Boolean> {
-        if (addr in dwtWatchpoints) return CompletableFuture.completedFuture(true)
-        if (dwtWatchpoints.size >= 8) return CompletableFuture.completedFuture(false)
-        return setDwtWatchpointsAsync(dwtWatchpoints.toList() + addr).thenApply { ok ->
-            if (ok) dwtLabels[addr] = label
-            ok
+    fun armDwtWatchpointAsync(addr: Long, label: String): CompletableFuture<Boolean> =
+        editDwtWatchpoints { current ->
+            when {
+                addr in current -> current
+                current.size >= 8 -> null
+                else -> current + (addr to label)
+            }
         }
-    }
+
+    fun removeDwtWatchpointAsync(addr: Long): CompletableFuture<Boolean> =
+        editDwtWatchpoints { it - addr }
 
     /** 添加一个 DWT 观察点（同步版，仅供后台线程调用）。 */
     fun armDwtWatchpoint(addr: Long, label: String): Boolean =
@@ -488,10 +496,7 @@ class AgentService(private val project: Project) : Disposable {
 
     /** 异步清除全部 DWT 观察点（UI 线程安全调用）。 */
     fun clearAllDwtWatchpointsAsync(): CompletableFuture<Boolean> =
-        setDwtWatchpointsAsync(emptyList()).thenApply { ok ->
-            if (ok) dwtLabels.clear()
-            ok
-        }
+        setDwtWatchpointsAsync(emptyList())
 
     /** 清除全部 DWT 观察点（同步版，仅供后台线程调用）。 */
     fun clearAllDwtWatchpoints(): Boolean =
@@ -1465,87 +1470,82 @@ class AgentService(private val project: Project) : Disposable {
     @Volatile private var disposed = false
 
     private fun closeAgent() {
-        clientRef.getAndSet(null)?.close()
-        agentRunning = false
-        agentInitFuture = null
+        val client = synchronized(agentInitLock) {
+            agentRunning = false
+            agentInitFuture = null
+            clientRef.getAndSet(null)
+        }
+        client?.close()
+    }
+
+    private fun onAgentExit(client: AgentClient, code: Int?) {
+        synchronized(agentInitLock) {
+            if (!clientRef.compareAndSet(client, null)) return
+            agentRunning = false
+            elfLoaded = false
+            lastAgentError = "agent 进程退出（code=$code）"
+        }
+        client.close()
+        synchronized(scopeConfigLock) {
+            if (clientRef.get() != null || disposed) return
+            cancelConnectWatchdog()
+            configuredScopeSource = null
+            resetRttDiagnostics()
+            inFlightConnectFuture = null
+            if (engineState != "disconnected") {
+                engineState = "disconnected"
+                lastStateChangeAt = System.currentTimeMillis()
+            }
+        }
+        // A retired Agent has no symbols in the next process.
+        synchronized(elfLoadLock) {
+            if (clientRef.get() == null) elfLoaded = false
+        }
+        logLine("agent 进程退出 code=$code")
+        if (clientRef.get() == null && !disposed) {
+            stateListeners.forEach { runCatching { it("disconnected") } }
+        }
     }
 
     /** 确保 agent 进程与连接就绪（幂等且非阻塞，执行在线程池中）。 */
     fun ensureAgent(): CompletableFuture<Void> {
-        val existing = clientRef.get()
-        if (existing != null && agentRunning) return CompletableFuture.completedFuture(null)
         synchronized(agentInitLock) {
-            val cur = clientRef.get()
-            if (cur != null && agentRunning) return CompletableFuture.completedFuture(null)
+            if (disposed) return CompletableFuture.failedFuture(IllegalStateException("工程已关闭，取消 agent 启动"))
+            if (agentRunning && clientRef.get()?.isConnected == true) return CompletableFuture.completedFuture(null)
             val inFlight = agentInitFuture
             if (inFlight != null && !inFlight.isDone) return inFlight
 
             val future = CompletableFuture<Void>()
             agentInitFuture = future
             ApplicationManager.getApplication().executeOnPooledThread {
+                var startingClient: AgentClient? = null
                 try {
-                    if (disposed) {
-                        synchronized(agentInitLock) { if (agentInitFuture === future) agentInitFuture = null }
-                        future.completeExceptionally(IllegalStateException("工程已关闭，取消 agent 启动"))
-                        return@executeOnPooledThread
-                    }
-                    // 仅关闭旧 client；不得调用 closeAgent() 清空当前的 agentInitFuture，否则并发调用会双启 Agent
-                    clientRef.getAndSet(null)?.close()
-                    agentRunning = false
-                    val path = locateAgent(settings.agentPath, project)
-                    if (path == null) {
-                        val msg = "未找到 embedded-clion-agent 可执行文件，请在插件设置中配置路径（先 cargo build --release -p embedded-clion-agent）。"
-                        lastAgentError = msg
-                        synchronized(agentInitLock) { if (agentInitFuture === future) agentInitFuture = null }
-                        future.completeExceptionally(IllegalStateException(msg))
-                        return@executeOnPooledThread
+                    check(!disposed) { "工程已关闭，取消 agent 启动" }
+                    clientRef.get()?.let { onAgentExit(it, null) }
+                    val path = checkNotNull(locateAgent(settings.agentPath, project)) {
+                        "未找到 embedded-clion-agent 可执行文件，请在插件设置中配置路径（先 cargo build --release -p embedded-clion-agent）。"
                     }
                     lateinit var client: AgentClient
                     client = AgentClient(
                         agentPath = path,
                         onEngineEvent = ::onEngineEvent,
-                        onProcessExit = { code ->
-                            if (!clientRef.compareAndSet(client, null)) {
-                                logLine("忽略过期 agent 进程退出回调 code=$code")
-                            } else {
-                                agentRunning = false
-                                synchronized(scopeConfigLock) {
-                                    cancelConnectWatchdog()
-                                    configuredScopeSource = null
-                                    resetRttDiagnostics()
-                                    inFlightConnectFuture = null
-                                    if (engineState != "disconnected") {
-                                        engineState = "disconnected"
-                                        lastStateChangeAt = System.currentTimeMillis()
-                                    }
-                                }
-                                synchronized(elfLoadLock) {
-                                    // 进程重启后新 agent 无符号缓存，必须复位 elfLoaded 以便自动重载
-                                    elfLoaded = false
-                                }
-                                lastAgentError = "agent 进程退出（code=$code）"
-                                logLine("agent 进程退出 code=$code")
-                                stateListeners.forEach { runCatching { it("disconnected") } }
-                            }
-                        },
+                        onProcessExit = { code -> onAgentExit(client, code) },
                         onLog = { logLine(it) },
                     )
+                    startingClient = client
                     client.start()
                     synchronized(agentInitLock) {
-                        if (disposed) {
-                            // start 期间工程已关闭：立即回收，避免孤儿 agent 进程
-                            client.close()
-                            if (agentInitFuture === future) agentInitFuture = null
-                            future.completeExceptionally(IllegalStateException("工程已关闭，agent 已回收"))
-                            return@executeOnPooledThread
-                        }
-                        clientRef.getAndSet(client)?.close()
+                        check(!disposed) { "工程已关闭，取消 agent 启动" }
+                        // The exit callback may have fired while the client was still private.
+                        check(client.isConnected) { "agent 在启动期间断开连接" }
+                        clientRef.set(client)
                         agentRunning = true
                         lastAgentError = null
                         if (agentInitFuture === future) agentInitFuture = null
-                        future.complete(null)
                     }
+                    future.complete(null)
                 } catch (e: Exception) {
+                    startingClient?.close()
                     lastAgentError = "启动 agent 失败: ${e.message}"
                     log.warn(lastAgentError, e)
                     synchronized(agentInitLock) { if (agentInitFuture === future) agentInitFuture = null }
@@ -2092,7 +2092,12 @@ class AgentService(private val project: Project) : Disposable {
                 ) {
                     synchronized(bufLock) {
                         if (isScopePaused || watchBindingsSuspended || !scopeTargetState.stamp.accepts(ev.scopeGeneration)) return
-                        val variables = scopeVariables.filter { it.resolved }
+                        val resolved = scopeVariables.filter { it.resolved }
+                        val variables = if (resolved.size > ScopeTargetState.MAX_TARGETS ||
+                            resolved.any { !ScopeTargetState.validTarget(it.address, it.size) }) {
+                            val active = ScopeTargetState.readSizes(resolved)
+                            resolved.filter { it.address in active && ScopeTargetState.validTarget(it.address, it.size) }
+                        } else resolved
                         // 空档判定周期优先用本批数据自带的采样间隔——配置切换期间的
                         // 在途帧按其真实节拍判定，不按前端当前配置误判
                         val periodNanos = ((ev.intervalUs ?: (1e6 / currentScopeFreqHz).toLong())
@@ -2211,7 +2216,7 @@ class AgentService(private val project: Project) : Disposable {
                     // 命中通知：地址 → 变量名友好显示
                     val addr = Regex("0x([0-9a-fA-F]+)").find(ev.message)
                         ?.groupValues?.get(1)?.toLongOrNull(16)
-                    val label = addr?.let { dwtLabels[it] }
+                    val label = addr?.let(dwtEdits::label)
                     notify(
                         if (label != null) "DWT 观察点命中「$label」@ 0x${addr?.toString(16)}，目标机已暂停"
                         else ev.message,
@@ -2234,7 +2239,7 @@ class AgentService(private val project: Project) : Disposable {
             }
             is EngineEvent.Watchpoint -> synchronized(bufLock) {
                 if (desiredRunning.get()) appendScopeEvent(ScopeEventKind.WATCHPOINT, listOfNotNull(
-                    ev.address?.let { address -> dwtLabels[address] ?: "0x${address.toString(16)}" },
+                    ev.address?.let { address -> dwtEdits.label(address) ?: "0x${address.toString(16)}" },
                     ev.pc?.let { "PC 0x${it.toString(16)}" },
                 ).joinToString(" · ").ifEmpty { "观察点已命中" }, pause = activeScopeMcpPause())
             }
@@ -2882,7 +2887,10 @@ class AgentService(private val project: Project) : Disposable {
         fixedAddress: Boolean = false, formatOverride: Boolean = false,
         declarationFile: String? = null,
     ): ScopeVariable? {
-        if (address < 0x1000L) return null
+        if (!ScopeTargetState.validTarget(address, size)) {
+            notify("无法添加「$name」：地址或采样大小超出 Agent 支持的范围。")
+            return null
+        }
         val expression = ScopeTargetResolver.binding(name, address, fixedAddress = fixedAddress)
         val proposed = ScopeVariable(
             name = name,
@@ -2901,7 +2909,10 @@ class AgentService(private val project: Project) : Disposable {
                 val existing = expression?.let { expr -> scopeVariables.firstOrNull { it.expression == expr } }
                 if (existing != null &&
                     (existing.resolved || declarationFile == null || existing.bindingIssue == null)
-                ) return null
+                ) {
+                    notify("该变量已在示波通道列表中。", com.intellij.notification.NotificationType.INFORMATION)
+                    return null
+                }
 
                 val candidate = existing?.copy(declarationFile = declarationFile, bindingIssue = null) ?: proposed
                 val rebound = if (expression != null && elfLoaded && !watchBindingsSuspended) {
@@ -2910,7 +2921,14 @@ class AgentService(private val project: Project) : Disposable {
                     checkNotNull(ScopeTargetResolver.rebind(candidate, layout, false, target))
                 } else candidate
                 if (existing == null) {
-                    if (scopeVariables.any { it.resolved && it.address == rebound.address }) return null
+                    if (scopeVariables.any { it.resolved && it.address == rebound.address }) {
+                        notify("该地址已在示波通道列表中。", com.intellij.notification.NotificationType.INFORMATION)
+                        return null
+                    }
+                    if (scopeVariables.size >= ScopeTargetState.MAX_TARGETS) {
+                        notify("示波通道已达 ${ScopeTargetState.MAX_TARGETS} 个，无法添加「$name」。")
+                        return null
+                    }
                     synchronized(bufLock) {
                         scopeVariables.add(rebound)
                         advanceScopeGeneration()
@@ -3408,7 +3426,7 @@ class AgentService(private val project: Project) : Disposable {
     /** 带宽预检：(fits, bytesPerSecond)。 */
     fun checkBandwidth(freq: Double): CompletableFuture<Pair<Boolean, Long>> {
         val future = CompletableFuture<Pair<Boolean, Long>>()
-        val targets = if (watchBindingsSuspended) emptyMap() else scopeReadSizes(scopeVariables.filter { it.resolved })
+        val targets = if (watchBindingsSuspended) emptyMap() else ScopeTargetState.readSizes(scopeVariables)
         val client = clientRef.get()
         if (targets.isEmpty()) {
             future.complete(true to 0L)
@@ -3662,6 +3680,8 @@ class AgentService(private val project: Project) : Disposable {
         Unit
     }
 
+    private var omittedScopeChannels = 0
+
     private fun doPushScopeTargets() {
         val (arr, response) = synchronized(elfLoadLock) {
             val client = clientRef.get() ?: return
@@ -3675,7 +3695,18 @@ class AgentService(private val project: Project) : Disposable {
                     lastScopeSeqNext = -1L
                     if (suppress) scopeGapPending.addAll(scopeVariables.map { it.channelId })
                 }
-                scopeTargetState.stamp.generation to if (suppress) emptyMap() else scopeReadSizes(scopeVariables.filter { it.resolved })
+                val targets = if (suppress) emptyMap() else ScopeTargetState.readSizes(scopeVariables)
+                scopeTargetState.stamp.generation to targets
+            }
+            if (!suppress) {
+                // Older project files can contain more targets than the current Agent permits.
+                val omitted = scopeVariables.count {
+                    it.resolved && (it.address !in targets || !ScopeTargetState.validTarget(it.address, it.size))
+                }
+                if (omitted > 0 && omitted != omittedScopeChannels) {
+                    notify("有 $omitted 个示波通道超出 Agent 支持范围，其他通道继续采样。")
+                }
+                omittedScopeChannels = omitted
             }
             val arr = JsonArray()
             for ((address, size) in targets) {
@@ -3693,6 +3724,7 @@ class AgentService(private val project: Project) : Disposable {
             if (error != null) log.warn("set_scope_targets 失败", error)
             else if (reply.get("ok")?.asBoolean != true) {
                 log.warn("set_scope_targets: " + reply.get("error")?.asString)
+                notify("Agent 拒绝了示波通道配置：${reply.get("error")?.asString ?: "未知错误"}")
             }
         }
         checkScopeBandwidth(arr)
@@ -3792,12 +3824,6 @@ class AgentService(private val project: Project) : Disposable {
         }
         if (changed && persist) persistScope()
         return changed
-    }
-
-    private fun scopeReadSizes(channels: List<ScopeVariable>): Map<Long, Int> = buildMap {
-        for (channel in channels) {
-            put(channel.address, maxOf(channel.size, get(channel.address) ?: 0))
-        }
     }
 
     /** The caller holds bufLock. Discard older batches without counting the change as lost IPC. */

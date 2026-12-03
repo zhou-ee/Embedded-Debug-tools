@@ -1480,9 +1480,7 @@ class LiveWatchPanel(
                         formatOverride = formatOverride != null,
                         declarationFile = binding.entry.declarationFile,
                     )
-                    if (added == null) {
-                        service.notify("该地址已在示波通道列表中", com.intellij.notification.NotificationType.INFORMATION)
-                    } else {
+                    if (added != null) {
                         // 通知必须携带解析出的绝对地址：g_chassis_ptr._ctx.seq 与
                         // g_chassis_ctx_ptr.seq 这类同名子树的通道只有靠地址才能一眼区分
                         service.notify(
@@ -1503,9 +1501,8 @@ class LiveWatchPanel(
                     icon = AllIcons.Actions.GC
                     addActionListener {
                         if (!hasCurrentBinding(treeNode, binding)) return@addActionListener
-                        val rest = service.dwtWatchpoints.filter { it != physicalAddr }
                         val fullPath = treeNode.data.fullPath
-                        service.setDwtWatchpointsAsync(rest).whenComplete { ok, _ ->
+                        service.removeDwtWatchpointAsync(physicalAddr).whenComplete { ok, _ ->
                             if (ok == true) {
                                 service.notify("已清除「$fullPath」的 DWT 数据观察点", com.intellij.notification.NotificationType.INFORMATION)
                             }

@@ -41,16 +41,13 @@ class AddToScopeAction : AnAction() {
                 )
                 return@whenComplete
             }
-            val added = service.addScopeVariable(
+            service.addScopeVariable(
                 item.expr,
                 item.address,
                 item.size,
                 item.encoding,
                 declarationFile = item.declarationFile,
             )
-            if (added == null) {
-                service.notify("该地址已在示波通道列表中。", com.intellij.notification.NotificationType.INFORMATION)
-            }
         }
     }
 }

@@ -45,15 +45,20 @@ class AgentClient(
     @Volatile private var closed = false
     private val lostNotified = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    internal val isConnected: Boolean
+        get() = !closed && !lostNotified.get() && writer != null && process?.isAlive == true
+
     /** agent 报告的监听端口。 */
     @Volatile var agentPort: Int = -1
         private set
 
-    fun start() {
-        check(process == null) { "agent 已启动" }
+    fun start() = start(ProcessBuilder::start)
+
+    internal fun start(launch: (ProcessBuilder) -> Process) {
+        check(!closed && process == null) { "agent 已启动或关闭" }
         val pb = ProcessBuilder(listOf(agentPath, "--host", "127.0.0.1", "--port", "0") + extraArgs)
         pb.redirectErrorStream(false)
-        val proc = pb.start()
+        val proc = launch(pb)
         process = proc
 
         // agent 的 stderr 必须在读就绪行之前启动排水泵：若 agent 启动早期向 stderr
@@ -113,30 +118,6 @@ class AgentClient(
             }
         }, "agent-stdout-drain").apply { isDaemon = true }.start()
 
-        // 协议握手：hello 必须是第一条消息（agent 校验 token，不匹配即断开）
-        try {
-            synchronized(writeLock) {
-                val hello = JsonObject().apply {
-                    addProperty("id", 0)
-                    addProperty("method", "hello")
-                    add(
-                        "params",
-                        JsonObject().apply {
-                            if (ready.token != null) addProperty("token", ready.token)
-                        },
-                    )
-                }
-                w.write(gson.toJson(hello))
-                w.write("\n")
-                w.flush()
-            }
-        } catch (e: Exception) {
-            proc.destroyForcibly()
-            process = null
-            try { sock.close() } catch (_: Exception) {}
-            throw IllegalStateException("发送 agent 握手失败: ${e.message}", e)
-        }
-
         Thread({
             runReader(sock)
         }, "agent-reader").apply { isDaemon = true }.start()
@@ -151,6 +132,18 @@ class AgentClient(
                 }
             }
         }, "agent-exit-watch").apply { isDaemon = true }.start()
+
+        // Publish the client only after the Agent has accepted its first request.
+        try {
+            val params = JsonObject().apply { ready.token?.let { addProperty("token", it) } }
+            val reply = requestSync("hello", params, timeoutMs = 5_000)
+            check(reply.get("ok")?.asBoolean == true) {
+                reply.get("error")?.asString ?: "agent 未确认握手"
+            }
+        } catch (e: Exception) {
+            close()
+            throw IllegalStateException("agent 握手失败: ${e.message}", e)
+        }
     }
 
     private class ReadyInfo(val port: Int, val proto: Int, val token: String?)

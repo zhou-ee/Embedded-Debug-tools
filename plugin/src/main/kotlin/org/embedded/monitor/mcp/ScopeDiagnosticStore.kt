@@ -118,31 +118,17 @@ internal class ScopeDiagnosticStore(private val directory: Path) {
             } catch (_: AtomicMoveNotSupportedException) {
                 Files.move(pending, file)
             }
-            pruneOldRecords()
         } finally {
             Files.deleteIfExists(pending)
         }
         return ScopeDiagnosticDetails(record, file.toString(), frame.copy(id = id).status())
     }
 
-    private fun pruneOldRecords() {
-        runCatching {
-            val all = Files.list(directory).use { paths ->
-                paths.filter { Files.isRegularFile(it, NOFOLLOW_LINKS) && RECORD_FILE.matches(it.fileName.toString()) }
-                    .sorted(compareByDescending<Path> { Files.getLastModifiedTime(it).toMillis() })
-                    .toList()
-            }
-            for (stale in all.drop(MAX_RECORDS)) {
-                runCatching { Files.deleteIfExists(stale) }
-            }
-        }
-    }
-
     fun list(): List<ScopeDiagnosticRecord> {
         if (!Files.isDirectory(directory)) return emptyList()
         val newest = Files.list(directory).use { paths ->
             paths.filter { Files.isRegularFile(it, NOFOLLOW_LINKS) && RECORD_FILE.matches(it.fileName.toString()) }
-                .sorted(compareByDescending<Path> { Files.getLastModifiedTime(it).toMillis() }).limit(MAX_RECORDS.toLong()).toList()
+                .sorted(compareByDescending<Path> { Files.getLastModifiedTime(it).toMillis() }).limit(RECORD_LIST_LIMIT).toList()
         }
         return newest.mapNotNull { path ->
             try {
@@ -374,7 +360,7 @@ internal class ScopeDiagnosticStore(private val directory: Path) {
     companion object {
         private val gson = GsonBuilder().serializeNulls().create()
         private const val SCHEMA = 1
-        private const val MAX_RECORDS = 100
+        private const val RECORD_LIST_LIMIT = 100L
         private const val MANIFEST = "manifest.json"
         private const val MANIFEST_LIMIT = 8 * 1024 * 1024
         private const val SAMPLES = "samples.bin"

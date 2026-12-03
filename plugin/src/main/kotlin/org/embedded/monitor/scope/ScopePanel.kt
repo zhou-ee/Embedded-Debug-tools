@@ -1025,9 +1025,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 if (project.isDisposed) return@invokeLater
                 val added = service.addScopeVariable(item.expr, item.address, item.size, item.encoding,
                     declarationFile = item.declarationFile)
-                if (added == null) {
-                    service.notify("该地址已在通道列表中。", com.intellij.notification.NotificationType.INFORMATION)
-                } else {
+                if (added != null) {
                     refreshChannelChips()
                     service.checkBandwidth(scopeFrequency.rateHz).whenComplete { check, checkErr ->
                         if (checkErr == null && check != null && !check.first) {

@@ -16,7 +16,7 @@ pub(crate) fn normalize_com_port(port: &str) -> Result<String, String> {
     let bare = trimmed
         .strip_prefix(r"\\.\")
         .unwrap_or(trimmed);
-    if bare.len() < 4 || !bare[..3].eq_ignore_ascii_case("COM") {
+    if bare.len() < 4 || !bare.as_bytes()[..3].eq_ignore_ascii_case(b"COM") {
         return Err(format!("非法串口名 {port:?}（仅支持 COM<数字> 格式）"));
     }
     let num_part = &bare[3..];
@@ -288,6 +288,8 @@ mod tests {
             "",
             "COM",
             "COM0",
+            "C串口",
+            "é端口",
             "PhysicalDrive0",
             r"\\.\PhysicalDrive0",
             r"pipe\foo",

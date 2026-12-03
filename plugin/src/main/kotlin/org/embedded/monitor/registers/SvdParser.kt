@@ -21,6 +21,17 @@ object SvdParser {
 
     /** dim 展开单项上限：防御畸形/恶意 SVD 的 OOM。 */
     private const val MAX_DIM_EXPAND = 4096
+    private const val MAX_EXPANDED_NODES = 100_000
+    private const val MAX_CLUSTER_DEPTH = 64
+
+    private class ExpansionBudget {
+        private var remaining = MAX_EXPANDED_NODES
+
+        fun reserve(count: Int) {
+            require(count <= remaining) { "SVD exceeds the limit of $MAX_EXPANDED_NODES expanded clusters and registers." }
+            remaining -= count
+        }
+    }
 
     /** dimIncrement 上限（字节），防御地址算术溢出。 */
     private const val MAX_DIM_INCREMENT = 0x1000_0000L
@@ -55,6 +66,7 @@ object SvdParser {
             ?: root.childElements("peripheral")
         val declarations = Declarations(peripherals)
         val deviceDefaults = RegisterDefaults().with(root)
+        val budget = ExpansionBudget()
         return SvdDevice(deviceName, deviceDesc, peripherals.mapNotNull { peripheral ->
             val name = peripheral.childText("name") ?: return@mapNotNull null
             val resolved = declarations.resolve(peripheral)
@@ -62,7 +74,7 @@ object SvdParser {
             val base = baseAddress ?: 0L
             val definition = Definition(resolved.layers, resolved.complete && baseAddress != null)
             val registers = mutableListOf<SvdRegister>()
-            parseRegisterNodes(definition, base, base, name, deviceDefaults, declarations, registers)
+            parseRegisterNodes(definition, base, base, name, deviceDefaults, declarations, registers, budget, depth = 0)
             SvdPeripheral(name, definition.text("description"), definition.text("groupName"), base,
                 registers.sortedBy { it.address })
         }.sortedBy { it.name })
@@ -113,7 +125,8 @@ object SvdParser {
             peripherals.forEach { index(it, "") }
         }
 
-        private fun index(element: Element, parent: String) {
+        private fun index(element: Element, parent: String, depth: Int = 0) {
+            require(depth <= MAX_CLUSTER_DEPTH + 2) { "SVD declaration nesting exceeds the supported depth." }
             val name = element.childText("name") ?: return
             val key = if (parent.isEmpty()) name else "$parent.$name"
             elements[key] = element
@@ -123,7 +136,7 @@ object SvdParser {
                 "peripheral", "cluster" -> registerNodes(element)
                 else -> emptyList()
             }
-            children.forEach { index(it, key) }
+            children.forEach { index(it, key, depth + 1) }
         }
 
         fun resolve(element: Element): Definition {
@@ -153,7 +166,9 @@ object SvdParser {
     private fun parseRegisterNodes(
         parent: Definition, peripheralBase: Long, base: Long, path: String,
         inherited: RegisterDefaults, declarations: Declarations, out: MutableList<SvdRegister>,
+        budget: ExpansionBudget, depth: Int,
     ) {
+        require(depth <= MAX_CLUSTER_DEPTH) { "SVD cluster nesting exceeds $MAX_CLUSTER_DEPTH levels." }
         for (node in parent.children(::registerNodes)) {
             val resolved = declarations.resolve(node)
             val offsetText = resolved.text("addressOffset")
@@ -163,8 +178,9 @@ object SvdParser {
             val name = definition.text("name") ?: continue
             val offset = addressOffset ?: 0L
             val defaults = definition.defaults(inherited)
+            val count = parseNumber(definition.text("dim")).coerceIn(0, MAX_DIM_EXPAND.toLong()).toInt().coerceAtLeast(1)
+            budget.reserve(count)
             if (node.tagName == "cluster") {
-                val count = parseNumber(definition.text("dim")).coerceIn(0, MAX_DIM_EXPAND.toLong()).toInt().coerceAtLeast(1)
                 val increment = (definition.text("dimIncrement")?.let(::parseNumber) ?: 0L)
                     .coerceIn(0, MAX_DIM_INCREMENT)
                 val indices = resolveDimIndices(definition.text("dimIndex"), count)
@@ -179,6 +195,8 @@ object SvdParser {
                         defaults,
                         declarations,
                         out,
+                        budget,
+                        depth + 1,
                     )
                 }
                 continue
@@ -186,7 +204,6 @@ object SvdParser {
             val size = if (defaults.bits in 1..64) ((defaults.bits + 7) / 8).toInt() else 0
             val fields = definition.children { it.childElements("fields").firstOrNull()?.childElements("field").orEmpty() }
                 .mapNotNull { parseField(declarations.resolve(it)) }.sortedBy { it.bitOffset }
-            val count = parseNumber(definition.text("dim")).coerceIn(0, MAX_DIM_EXPAND.toLong()).toInt().coerceAtLeast(1)
             val increment = (definition.text("dimIncrement")?.let(::parseNumber) ?: size.toLong())
                 .coerceIn(0, MAX_DIM_INCREMENT)
             val indices = resolveDimIndices(definition.text("dimIndex"), count)
