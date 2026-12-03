@@ -28,8 +28,7 @@ object ScopeCsv {
             val cells = Array(variables.size) { "" }
             while (cursors.isNotEmpty() && cursors.peek().sample.timestampNanos == timestamp) {
                 val cursor = cursors.remove()
-                val value = cursor.sample.value
-                if (value.isFinite()) cells[cursor.channel] = value.toString()
+                formatSampleCell(cursor.sample, variables[cursor.channel].format)?.let { cells[cursor.channel] = it }
                 cursor.index++
                 if (cursor.index < cursor.series.size) cursors.add(cursor)
             }
@@ -39,5 +38,25 @@ object ScopeCsv {
             rows++
         }
         return rows
+    }
+
+    /** 优先从无损 rawBits + 通道格式还原精确文本，避免 I32/U32/I64/U64/F64 被 Float 截断精度。 */
+    private fun formatSampleCell(sample: ScopeSample, format: ValueFormat): String? {
+        val bits = sample.rawBits
+        if (bits != null) {
+            return when (format) {
+                ValueFormat.I8 -> bits.toByte().toString()
+                ValueFormat.U8 -> (bits and 0xFFL).toString()
+                ValueFormat.I16 -> bits.toShort().toString()
+                ValueFormat.U16 -> (bits and 0xFFFFL).toString()
+                ValueFormat.I32 -> bits.toInt().toString()
+                ValueFormat.U32 -> (bits and 0xFFFF_FFFFL).toString()
+                ValueFormat.I64 -> bits.toString()
+                ValueFormat.U64 -> bits.toULong().toString()
+                ValueFormat.F32 -> Float.fromBits(bits.toInt()).takeIf { it.isFinite() }?.toString()
+                ValueFormat.F64 -> Double.fromBits(bits).takeIf { it.isFinite() }?.toString()
+            }
+        }
+        return sample.value.takeIf { it.isFinite() }?.toString()
     }
 }

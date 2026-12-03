@@ -9,7 +9,7 @@ pub mod edt_uart;
 pub mod fault;
 pub mod thumb;
 
-use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender, TryRecvError};
 use debug_core::openocd::OpenOcdBackend;
 use debug_core::probers_backend::ProbeRsBackend;
 use debug_core::{BackendError, BackendKind, ConnectParams, DebugBackend, TargetState};
@@ -264,10 +264,15 @@ impl Drop for MonitorHandle {
     }
 }
 
+/// 有界事件通道容量：防止客户端读取缓慢时 1kHz 示波样本无限积压导致 OOM。
+/// 遥测事件（ScopeData/WatchData）在高水位以上主动丢弃，为控制/状态/故障事件保留半壁容量。
+const EVENT_CHANNEL_CAPACITY: usize = 4096;
+const EVENT_TELEMETRY_HIGH_WATER: usize = 2048;
+
 pub fn spawn_engine() -> MonitorHandle {
     let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (cmd_tx, cmd_rx) = unbounded::<Command>();
-    let (event_tx, event_rx) = unbounded::<Event>();
+    let (event_tx, event_rx) = bounded::<Event>(EVENT_CHANNEL_CAPACITY);
     let join = std::thread::Builder::new()
         .name("monitor-engine".into())
         .spawn({
@@ -290,7 +295,7 @@ pub fn spawn_engine() -> MonitorHandle {
                 } else {
                     "未知 panic".to_string()
                 };
-                let _ = panic_tx.send(Event::Error {
+                let _ = panic_tx.try_send(Event::Error {
                     message: format!("监视引擎线程异常退出（panic）: {msg}；请重新连接"),
                 });
             }
@@ -458,12 +463,16 @@ struct Engine {
     stream_t0: f64,
     stream_start_instant: Option<Instant>,
     stream_watch: Vec<MemTarget>,
+    /// 流式采样合并并 4 字节对齐后的监视块（与 ScopeStreamPlan.watch_blocks 平行）
+    stream_watch_blocks: Vec<bandwidth::MemBlock>,
     next_pump: Instant,
     /// 步进用临时断点（停住后清除）
     temp_bps: Vec<u64>,
     /// 非致命错误限流（同文本 1 秒内只上报一条）
     last_error_text: String,
     last_error_at: Instant,
+    /// 用户显式发送过 Command::Disconnect；在再次 Connect 前禁止 UART 源自动重开 COM
+    user_disconnected: bool,
     shutdown: bool,
     /// 弃养标志（与会话共享）：被分离的旧引擎收尾时跳过触碰目标的清理
     abandoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -563,17 +572,27 @@ impl Engine {
             stream_t0: 0.0,
             stream_start_instant: None,
             stream_watch: Vec::new(),
+            stream_watch_blocks: Vec::new(),
             next_pump: now,
             temp_bps: Vec::new(),
             // 空文本与任何错误都不同，首条错误必然放行
             last_error_text: String::new(),
             last_error_at: now,
+            user_disconnected: false,
             shutdown: false,
         }
     }
 
     fn emit(&self, ev: Event) {
-        let _ = self.event_tx.send(ev);
+        if matches!(ev, Event::ScopeData { .. } | Event::WatchData { .. }) {
+            if self.event_tx.len() >= EVENT_TELEMETRY_HIGH_WATER {
+                return;
+            }
+            let _ = self.event_tx.try_send(ev);
+            return;
+        }
+        // 非遥测事件（连接/状态/错误/断点/日志）保留高水位以上缓冲，并设有界超时防止对端卡死阻塞 Shutdown
+        let _ = self.event_tx.send_timeout(ev, Duration::from_millis(50));
     }
 
     fn run(&mut self) {
@@ -637,7 +656,7 @@ impl Engine {
             // 却独占 COM"）；句柄被故障丢弃后，**重开入口也必须保持调度**
             // ——用"用户请求的 UART 会话"驱动恢复，而非"当前是否持有句柄"
             //（审查问题 2/3）
-            let uart_session = self.scope_source_kind == 2;
+            let uart_session = self.scope_source_kind == 2 && !self.user_disconnected;
             if self.backend.is_some() || uart_session {
                 // UART 会话内空目标也算"活跃"：CONFIG ACK/日志摄取依赖轮询
                 let scope_active = !self.scope_targets.is_empty() || uart_session;
@@ -783,13 +802,25 @@ impl Engine {
                 track(self.next_pump, stream_running, &mut next_due);
                 track(self.next_scope_flush, scope_flush_active, &mut next_due);
                 track(self.next_state_poll, true, &mut next_due);
-                // 插帧激活时 next_watch 不再推进（监视读在突发内完成），
+                // 插帧激活或流式覆盖监视时 next_watch 不再推进（监视读在突发/流内完成），
                 // 不纳入调度——否则过期截止让 next_due 永远在过去，
                 // 主循环等待分支整体失效 → 满速空转（2026-10-02 复测实锤：
-                // 48s 烧穿 40 万条事件缓冲）
+                // 48s 烧穿 40 万条事件缓冲）。同时把冷却下界纳入 watch_due，
+                // 避免 WriteMemSync 提前置 next_watch=now 时冷却期内 100% 忙等。
+                let stream_covers_watch_after = scope_active
+                    && self.scope_source_kind == 0
+                    && self
+                        .backend
+                        .as_ref()
+                        .is_some_and(|b| b.uses_sampling_pipeline());
+                let watch_due = self
+                    .last_watch_sample
+                    .map_or(self.next_watch, |last| self.next_watch.max(last + min_cooldown));
                 track(
-                    self.next_watch,
-                    !self.watch_targets.is_empty() && !self.watch_interleave_active,
+                    watch_due,
+                    !self.watch_targets.is_empty()
+                        && !self.watch_interleave_active
+                        && !stream_covers_watch_after,
                     &mut next_due,
                 );
             }
@@ -876,6 +907,9 @@ impl Engine {
             }
         }
         self.stream_started = false;
+        self.watch_interleave_active = false;
+        self.stream_watch.clear();
+        self.stream_watch_blocks.clear();
         self.rtt_poller = None;
         self.uart_source = None;
         self.rtt_clock = edt_source::SampleClock::default();
@@ -964,12 +998,14 @@ impl Engine {
     fn handle_command(&mut self, cmd: Command) {
         match cmd {
             Command::Connect(params) => {
+                self.user_disconnected = false;
                 self.disconnect_backend();
                 self.params = Some(params);
                 self.next_reconnect = Instant::now();
                 self.try_reconnect();
             }
             Command::Disconnect => {
+                self.user_disconnected = true;
                 self.disconnect_backend();
                 self.params = None;
                 self.last_state = None;
@@ -1429,7 +1465,25 @@ impl Engine {
             if let Some(mut b) = self.backend.take() {
                 b.disconnect();
             }
+            self.stream_started = false;
+            self.watch_interleave_active = false;
+            self.stream_watch.clear();
+            self.stream_watch_blocks.clear();
+            self.rtt_poller = None;
+            if self.scope_source_kind != 2 {
+                self.rtt_config = None;
+                self.rtt_target_channels.clear();
+                self.rtt_mapping_warning = None;
+                self.clear_edt_stop_state();
+            }
             self.applied_bps.clear();
+            self.temp_bps.clear();
+            self.owned_watchpoints.clear();
+            self.last_watchpoints_reported.clear();
+            self.pending_dwt = None;
+            self.bp_quota = None;
+            self.held_break_addr = None;
+            self.scope_buffer.clear();
             self.last_state = None;
             if self.params.as_ref().is_some_and(|p| p.attach_only) {
                 self.params = None;
@@ -1615,7 +1669,14 @@ impl Engine {
                     watch_hit = Some(format!("{addr:#010x}"));
                     watch_address = Some(addr);
                     self.with_backend(|b| b.write_u32(func, 0));
-                    self.with_backend(|b| b.write_u32(func, dwt::DWT_FN_DATA_RW_4B));
+                    self.with_backend(|b| {
+                        let fn_val = if dwt::is_armv8m(b.as_mut()) {
+                            dwt::DWT_V2_FN_DATA_RW_4B
+                        } else {
+                            dwt::DWT_FN_DATA_RW_4B
+                        };
+                        b.write_u32(func, fn_val)
+                    });
                 }
             }
             // MATCHED 没能定位时，用 dwt::DFSR 兜底（写命中走这条路）
@@ -1627,9 +1688,14 @@ impl Engine {
                     format!("（已武装 {} 个之一）", watchpoints.len())
                 });
             }
-            // 写 1 清除全部调试事件标志
+            // 写 1 清除调试事件标志：共享调试会话中仅清除本引擎处理的 DWTTRAP 位，避免误清外部 GDB 的 BKPT 等标志
             if dwt_trap {
-                self.with_backend(|b| b.write_u32(dwt::DFSR, dfsr));
+                let clear_mask = if self.backend.as_ref().is_some_and(|b| b.is_shared()) {
+                    1 << 2
+                } else {
+                    dfsr
+                };
+                self.with_backend(|b| b.write_u32(dwt::DFSR, clear_mask));
             }
         }
         if let Some(Ok(Some(snapshot))) = self.backend.as_mut().map(|b| fault::capture(b.as_mut())) {
@@ -1644,6 +1710,27 @@ impl Engine {
             return;
         };
 
+        // 若本次停住由 DWT 数据观察点触发，不得被邻近条件断点的假条件自动 resume 吞掉
+        if let Some(desc) = watch_hit {
+            self.emit(Event::Log {
+                message: format!("数据观察点命中 {desc} → 停住 @ 0x{pc:08x}"),
+            });
+            // 观察点语义说明只在**每个会话提示一次**：地址匹配（值不变也停）+
+            // Cortex-M 非精确事件（停止位置在访问之后）。长期说明留在
+            // Watch 面板的提示与 docs，不逐次刷屏。
+            if !self.watch_hint_shown {
+                self.watch_hint_shown = true;
+                self.emit(Event::Log {
+                    message:
+                        "说明：数据观察点按地址匹配（值不变也会停），且停止位置会落在触发访问之后\
+                              若干条指令（Cortex-M 非精确调试事件）—— 本条仅提示一次"
+                            .to_string(),
+                });
+            }
+            self.send_regs_and_stack();
+            return;
+        }
+
         // 匹配断点：PC、PC-2、PC-4（硬件断点偏移）
         let hit = self
             .breakpoints
@@ -1655,29 +1742,10 @@ impl Engine {
             .cloned();
 
         let Some(bp) = hit else {
-            // 非用户断点触发。控制台保持**每次停住一行**：
-            //   命中数据观察点 → 报命中地址 + 停住 PC
-            //   否则           → 只报停住 PC
-            // 刻意不再补"（数据观察点未命中）"：实测那个分支对应的是**武装之前就已存在**
-            // 的停住状态（两个匹配标志都还是 0），报出来只会让人误以为"观察点失效"。
-            let msg = match &watch_hit {
-                Some(desc) => format!("数据观察点命中 {desc} → 停住 @ 0x{pc:08x}"),
-                None => format!("已停住 @ 0x{pc:08x}"),
-            };
-            self.emit(Event::Log { message: msg });
-
-            // 观察点语义说明只在**每个会话提示一次**：地址匹配（值不变也停）+
-            // Cortex-M 非精确事件（停止位置在访问之后）。长期说明留在
-            // Watch 面板的提示与 docs，不逐次刷屏。
-            if watch_hit.is_some() && !self.watch_hint_shown {
-                self.watch_hint_shown = true;
-                self.emit(Event::Log {
-                    message:
-                        "说明：数据观察点按地址匹配（值不变也会停），且停止位置会落在触发访问之后\
-                              若干条指令（Cortex-M 非精确调试事件）—— 本条仅提示一次"
-                            .to_string(),
-                });
-            }
+            // 非用户断点触发。控制台保持**每次停住一行**（观察点命中已在上方提前处理）。
+            self.emit(Event::Log {
+                message: format!("已停住 @ 0x{pc:08x}"),
+            });
             self.send_regs_and_stack();
             return;
         };
@@ -1792,7 +1860,14 @@ impl Engine {
                     }
                 }
                 if !self.applied_bps.contains(&addr) && !self.temp_bps.contains(&addr) {
-                    self.with_backend(|b| b.set_breakpoint(addr));
+                    if self.with_backend(|b| b.set_breakpoint(addr)).is_none() {
+                        // 临时断点写入失败（例如硬件比较器耗尽）：严禁 resume 导致芯片跑飞
+                        self.emit(Event::Log {
+                            message: format!("Step Over 失败：无法在 0x{addr:08x} 设置临时断点，已保持暂停"),
+                        });
+                        self.poll_state();
+                        return;
+                    }
                     self.temp_bps.push(addr);
                 }
                 self.held_break_addr = None;
@@ -1835,7 +1910,13 @@ impl Engine {
             }
         }
         if !self.applied_bps.contains(&lr) && !self.temp_bps.contains(&lr) {
-            self.with_backend(|b| b.set_breakpoint(lr));
+            if self.with_backend(|b| b.set_breakpoint(lr)).is_none() {
+                self.emit(Event::Log {
+                    message: format!("Step Out 失败：无法在 LR 0x{lr:08x} 设置临时断点，已保持暂停"),
+                });
+                self.poll_state();
+                return;
+            }
             self.temp_bps.push(lr);
         }
         self.held_break_addr = None;
@@ -1993,8 +2074,17 @@ impl Engine {
                 .filter(|t| halted || t.auto_refresh)
                 .cloned()
                 .collect();
-            let watch_blocks: Vec<(u64, usize)> =
-                watch.iter().map(|t| (t.addr, t.size as usize)).collect();
+            // 与同步突发路径一致：按 watch_freq 合并并 4 字节对齐监视块，
+            // 避免 u8/u16 或非对齐 Watch 目标导致流式 compose_frame_ex 失败熔断流水线
+            let watch_pairs: Vec<(u64, u64)> = watch
+                .iter()
+                .map(|t| (t.addr, t.size as u64))
+                .collect();
+            let watch_mem_blocks = bandwidth::merge_blocks(&watch_pairs, self.watch_freq);
+            let watch_blocks: Vec<(u64, usize)> = watch_mem_blocks
+                .iter()
+                .map(|b| (b.start, b.size as usize))
+                .collect();
             let watch_every = (self.scope_freq / self.watch_freq).round().max(1.0) as u64;
             let plan = debug_core::ScopeStreamPlan {
                 blocks,
@@ -2009,6 +2099,7 @@ impl Engine {
                     self.stream_t0 = self.epoch.elapsed().as_secs_f64();
                     self.stream_start_instant = Some(Instant::now());
                     self.stream_watch = watch;
+                    self.stream_watch_blocks = watch_mem_blocks;
                     self.perf_bursts += 1; // 流（重）启动计一次
                 }
                 Err(e) => {
@@ -2039,8 +2130,14 @@ impl Engine {
             .iter()
             .map(|b| (b.start, b.size as usize))
             .collect();
+        let expected_frame_bytes: usize = blocks
+            .iter()
+            .fold(0usize, |acc, (_, sz)| acc.saturating_add(*sz));
         for (offset, data) in &pump.frames {
             self.perf_frames += 1;
+            if data.len() < expected_frame_bytes {
+                self.perf_frames_degraded += 1;
+            }
             let t = self.stream_t0 + offset.as_secs_f64();
             // 预热丢弃窗：帧实际时刻 < discard_until → 丢弃
             if let Some(until) = self.scope_discard_until {
@@ -2048,16 +2145,16 @@ impl Engine {
                     continue;
                 }
             }
-            // 按块切分拼接数据 + 值提取：耗时计入 perf_extract_us（测量项，
-            // 为提取是否需移出突发返回路径提供数据）
+            // 按块切分拼接数据 + 值提取：降级空帧或短帧须钳位边界，禁止多块切片 panic
             let extract_start = Instant::now();
             let mut off = 0usize;
             let block_data: Vec<(u64, Vec<u8>)> = blocks
                 .iter()
                 .map(|(addr, size)| {
-                    let end = (off + size).min(data.len());
-                    let slice = data[off..end].to_vec();
-                    off += size;
+                    let start = off.min(data.len());
+                    let end = off.saturating_add(*size).min(data.len());
+                    let slice = data[start..end].to_vec();
+                    off = off.saturating_add(*size);
                     (*addr, slice)
                 })
                 .collect();
@@ -2071,16 +2168,28 @@ impl Engine {
             self.scope_buffer.push(ScopeSample { t, values });
             self.perf_extract_us += extract_start.elapsed().as_micros() as u64;
         }
-        // 监视帧 → WatchData（只推最新一帧）
+        // 监视帧 → WatchData（只推最新一帧，按合并块边界安全切片）
         if let Some((w_offset, w_data)) = pump.watch.last() {
             let mut off = 0usize;
+            let block_data: Vec<(u64, Vec<u8>)> = self
+                .stream_watch_blocks
+                .iter()
+                .map(|b| {
+                    let sz = b.size as usize;
+                    let start = off.min(w_data.len());
+                    let end = off.saturating_add(sz).min(w_data.len());
+                    let slice = w_data[start..end].to_vec();
+                    off = off.saturating_add(sz);
+                    (b.start, slice)
+                })
+                .collect();
             let mut values = HashMap::new();
             for target in &self.stream_watch {
-                let end = (off + target.size as usize).min(w_data.len());
-                if end > off {
-                    values.insert(target.id.clone(), w_data[off..end].to_vec());
+                if let Some(bytes) =
+                    extract_from_blocks(&block_data, target.addr, target.size as usize)
+                {
+                    values.insert(target.id.clone(), bytes);
                 }
-                off += target.size as usize;
             }
             if !values.is_empty() {
                 let halted = self.last_state.unwrap_or(false);
@@ -2482,35 +2591,10 @@ impl Engine {
         out
     }
 
-    /// 同 [`Self::edt_uart_selection_list`]，但顺带按 UART 选择重建通道映射
-    /// （下发选择前的映射准备）。
-    fn edt_uart_requested_targets(&mut self) -> Vec<(u32, u32)> {
-        let mut out: Vec<(u32, u32)> = Vec::new();
-        let push = |addr: u64, size: u32, out: &mut Vec<(u32, u32)>| {
-            let Ok(addr) = u32::try_from(addr) else { return };
-            if !(addr >= 0x1000 && matches!(size, 1 | 2 | 4 | 8)) {
-                return;
-            }
-            if addr.checked_add(size).is_none() {
-                return;
-            }
-            if !out.contains(&(addr, size)) && out.len() < 8 {
-                out.push((addr, size));
-            }
-        };
-        for t in &self.scope_targets {
-            push(t.addr, t.size, &mut out);
-        }
-        // 通道映射按 UART 选择重建（scope 变量的取值走同一映射）
-        self.rtt_target_channels = self
-            .scope_targets
-            .iter()
-            .map(|target| {
-                out.iter()
-                    .position(|(a, sz)| *a as u64 == target.addr && *sz == target.size)
-            })
-            .collect();
-        out
+    /// UART 下行选择目标列表（仅下发清单，不提前覆写 `rtt_target_channels`——
+    /// 通道映射严格以目标端回传的已确认 `CONFIG` 为准，避免改配间隙旧帧越界 panic）。
+    fn edt_uart_requested_targets(&self) -> Vec<(u32, u32)> {
+        self.edt_uart_selection_list()
     }
 
     /// UART 下行服务：脏选择经 COM 口下发。**确认制**（对齐 RTT 语义）：
@@ -2601,11 +2685,9 @@ impl Engine {
         match self.edt_stop_link {
             2 => {
                 if let Some(u) = self.uart_source.as_mut() {
-                    let frame = edt_source::selection_frame(
-                        self.rtt_request_generation.wrapping_add(1),
-                        1000,
-                        &[],
-                    );
+                    let stop_gen = self.rtt_request_generation.wrapping_add(1).max(1);
+                    self.rtt_request_generation = stop_gen;
+                    let frame = edt_source::selection_frame(stop_gen, 1000, &[]);
                     return u.send_selection(&frame).map(|_| true);
                 }
                 // UART 源已不在（引擎早前已断）：无从停止，按"无事发生"
@@ -2626,8 +2708,9 @@ impl Engine {
         let Some(b) = self.backend.as_mut() else {
             return Err("后端不可用".into());
         };
-        let frame =
-            edt_source::selection_frame(self.rtt_request_generation.wrapping_add(1), 1000, &[]);
+        let stop_gen = self.rtt_request_generation.wrapping_add(1).max(1);
+        self.rtt_request_generation = stop_gen;
+        let frame = edt_source::selection_frame(stop_gen, 1000, &[]);
         match ctrl.send_down(b.as_mut(), &frame) {
             Ok(Some(published)) => {
                 self.edt_stop_ctrl = None;
@@ -2652,6 +2735,10 @@ impl Engine {
             return;
         }
         self.next_host_hb = now + Duration::from_secs(2);
+        // 停止命令仍在途时不得继续续命心跳，避免不断重置目标 6s 看门狗阻止其自停
+        if self.edt_stop_pending {
+            return;
+        }
         // 引擎未连接且无健康 UART 链路时无保活对象：静默跳过本拍
         //（attach-only 致命错误会清 params，但健康 UART 仍须保活——问题 3）
         if self.params.is_none() && self.uart_source.is_none() {
@@ -2818,7 +2905,7 @@ impl Engine {
                     .position(|(ci, addr)| {
                         *addr != 0
                             && u64::from(*addr) == target.addr
-                            && config.sizes[ci] == target.size
+                            && config.sizes.get(ci) == Some(&target.size)
                     })
             })
             .collect();
@@ -2982,13 +3069,14 @@ impl Engine {
                             continue;
                         }
                         let generation = u32::from_le_bytes(f.payload[4..8].try_into().unwrap());
-                        if config.generation != Some(generation)
+                        let require_gen_match = self.scope_source_kind == 2
                             || (self.scope_source_kind == 1
                                 && self
                                     .rtt_poller
                                     .as_ref()
-                                    .is_some_and(|p| p.control.is_some())
-                                && generation != self.rtt_request_generation)
+                                    .is_some_and(|p| p.control.is_some()));
+                        if config.generation != Some(generation)
+                            || (require_gen_match && generation != self.rtt_request_generation)
                         {
                             self.edt_drop_gen = self.edt_drop_gen.saturating_add(1);
                             continue;
@@ -3027,9 +3115,14 @@ impl Engine {
                         self.scope_targets.iter().zip(&self.rtt_target_channels)
                     {
                         let value = channel
-                            .map(|ci| {
-                                let offset = config.sizes[..ci].iter().sum::<u32>() as usize;
-                                data[offset..offset + config.sizes[ci] as usize].to_vec()
+                            .and_then(|ci| {
+                                let sz = usize::try_from(*config.sizes.get(ci)?).ok()?;
+                                let offset = config.sizes.get(..ci)?.iter().try_fold(
+                                    0usize,
+                                    |acc, &s| acc.checked_add(usize::try_from(s).ok()?),
+                                )?;
+                                let end = offset.checked_add(sz)?;
+                                data.get(offset..end).map(|s| s.to_vec())
                             })
                             .unwrap_or_default();
                         values.insert(format!("0x{:08x}", target.addr), value);
@@ -3251,7 +3344,10 @@ impl Engine {
         self.mark_edt_selection_changed();
         self.service_edt_control();
         if self.scope_targets.is_empty() {
+            self.watch_interleave_active = false;
+            self.stream_started = false;
             if let Some(backend) = self.backend.as_mut() {
+                backend.scope_stream_stop();
                 let _ = backend.configure_buffered_scope(false);
             }
         }

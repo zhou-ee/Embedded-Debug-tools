@@ -26,25 +26,30 @@ class AddToScopeAction : AnAction() {
             Messages.showInfoMessage(project, "请把光标放在标识符上。", "添加到示波器")
             return
         }
-        AgentService.getInstance(project).addWatch(ident).whenComplete { item, err ->
+        val service = AgentService.getInstance(project)
+        service.resolveExpressionForScope(ident).whenComplete { item, err ->
+            if (project.isDisposed) return@whenComplete
             if (err != null) {
-                AgentService.getInstance(project).notify("添加到示波器失败: ${err.message ?: "未知错误"}")
+                val msg = AgentService.extractError(err) ?: err.cause?.message ?: err.message ?: "未知错误"
+                service.notify("添加到示波器失败: $msg")
                 return@whenComplete
             }
             if (item.address < 0x1000L) {
-                AgentService.getInstance(project).removeWatch(item.id)
-                AgentService.getInstance(project).notify(
+                service.notify(
                     "添加到示波器失败：变量「${item.expr}」地址无效或指针尚未有效解引用，请在实时变量监视中展开后右键添加到示波器",
                     com.intellij.notification.NotificationType.WARNING,
                 )
                 return@whenComplete
             }
-            val added = AgentService.getInstance(project)
-                .addScopeVariable(item.expr, item.address, item.size, item.encoding, declarationFile = item.declarationFile)
+            val added = service.addScopeVariable(
+                item.expr,
+                item.address,
+                item.size,
+                item.encoding,
+                declarationFile = item.declarationFile,
+            )
             if (added == null) {
-                // 地址已是示波通道：回收本次为解析地址而添加的 watch，避免列表残留
-                AgentService.getInstance(project).removeWatch(item.id)
-                AgentService.getInstance(project).notify("该地址已在示波通道列表中。", com.intellij.notification.NotificationType.INFORMATION)
+                service.notify("该地址已在示波通道列表中。", com.intellij.notification.NotificationType.INFORMATION)
             }
         }
     }

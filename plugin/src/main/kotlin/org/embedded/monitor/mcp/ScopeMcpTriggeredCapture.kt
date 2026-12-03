@@ -1,10 +1,13 @@
 package org.embedded.monitor.mcp
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import org.embedded.monitor.core.ScopeSample
 import org.embedded.monitor.core.ScopeSamples
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -34,20 +37,24 @@ internal class ScopeMcpTriggeredCapture(
         "The trigger channel must be in channelIds."
     }
     private val cancelled = AtomicBoolean()
+    private val revoked = AtomicBoolean()
     private var previous = initial.channels.first { it.id == request.channelId }.samples.lastOrNull()
     private var inspectedThrough = requireNotNull(previous?.timestampNanos) { "The trigger channel needs at least one retained sample." }
     private val retained = channels.associate { it.id to mutableListOf<ScopeSample>() }
     private val quality = ScopeMcpQualityAccumulator(channels)
     private var captureFromNs = 0L
     private var captureThroughNs = 0L
-    private var crossingFrame = initial.copy(channels = emptyList())
+    // 保留通道元信息（含 latestNs），仅丢弃 samples 列表，确保 ScopeMcpLossObservation 计算有效观测起止时间
+    private var crossingFrame = initial.copy(channels = initial.channels.map { it.copy(samples = emptyList()) })
     private var latestFrame = crossingFrame
     private val recordingId = "trigger-${UUID.randomUUID()}"
+    @Volatile
+    private var tempCsvPath: Path? = null
 
     @Volatile
     var status = ScopeMcpTriggerStatus(recordingId, initial.id, "armed", request)
         private set
-    val active get() = status.state == "armed" || status.state == "triggered"
+    val active get() = status.state == "armed" || status.state == "triggered" || status.state == "cancelling"
 
     init {
         require(request.threshold.isFinite() && request.beforeMs in 0..15_000 && request.afterMs in 0..15_000 &&
@@ -58,10 +65,29 @@ internal class ScopeMcpTriggeredCapture(
         require(channels.all { it.latestNs != null }) { "Wait for samples on all selected channels before arming." }
     }
 
+    @Synchronized
     fun cancel(): ScopeMcpTriggerStatus {
-        if (active) cancelled.set(true)
-        val current = status
-        return if (active) current.copy(state = "cancelling") else current
+        cancelled.set(true)
+        if (status.state == "armed" || status.state == "triggered") {
+            status = status.copy(state = "cancelling")
+        }
+        return status
+    }
+
+    @Synchronized
+    internal fun abortForRevocation() {
+        revoked.set(true)
+        cancelled.set(true)
+        if (active) {
+            status = status.copy(state = "cancelled", csv = null, interruption = "MCP access disabled.")
+        }
+        deleteTempFile()
+    }
+
+    internal fun deleteTempFile() {
+        val path = tempCsvPath
+        tempCsvPath = null
+        if (path != null) runCatching { Files.deleteIfExists(path) }
     }
 
     suspend fun record(snapshot: () -> ScopeMcpFrame, publish: (ScopeMcpFrame) -> Unit) {
@@ -69,7 +95,7 @@ internal class ScopeMcpTriggeredCapture(
         var timedOut = false
         try {
             val detected = withTimeoutOrNull(request.waitSeconds * 1000L) {
-                while (!cancelled.get() && status.crossing == null) {
+                while (!cancelled.get() && !revoked.get() && status.crossing == null) {
                     inspect(snapshot())
                     if (status.crossing == null) delay(POLL_MS)
                 }
@@ -77,9 +103,9 @@ internal class ScopeMcpTriggeredCapture(
             }
             if (detected == null) timedOut = true
             val crossing = status.crossing
-            if (crossing != null && !cancelled.get() && captureThroughNs < crossing.requestedBounds.toNs) {
+            if (crossing != null && !cancelled.get() && !revoked.get() && captureThroughNs < crossing.requestedBounds.toNs) {
                 val ended = withTimeoutOrNull(request.afterMs + 5000L) {
-                    while (!cancelled.get() && captureThroughNs < crossing.requestedBounds.toNs) {
+                    while (!cancelled.get() && !revoked.get() && captureThroughNs < crossing.requestedBounds.toNs) {
                         delay(POLL_MS)
                         collectTail(snapshot(), crossing)
                     }
@@ -87,16 +113,20 @@ internal class ScopeMcpTriggeredCapture(
                 }
                 if (ended == null) interruption = "The post-trigger samples did not reach the requested end."
             }
+        } catch (ce: CancellationException) {
+            retained.values.forEach { it.clear() }
+            throw ce
         } catch (error: IllegalArgumentException) {
             interruption = error.message ?: "Scope trigger was interrupted."
+        }
+        if (revoked.get()) {
+            retained.values.forEach { it.clear() }
+            return
         }
         val current = status
         val crossing = current.crossing
         if (crossing == null) {
-            status = current.copy(
-                state = if (cancelled.get()) "cancelled" else if (timedOut) "timed_out" else "failed",
-                interruption = interruption,
-            )
+            finishWithoutCrossing(timedOut, interruption)
             return
         }
         val bounds = ScopeMcpBounds(captureFromNs, captureThroughNs)
@@ -107,26 +137,57 @@ internal class ScopeMcpTriggeredCapture(
         )
         retained.values.forEach { it.clear() }
         publish(captured)
+        if (revoked.get()) return
         var csvError: String? = null
-        val csv = if (exportCsv) try {
-            ScopeMcpCsv.export(captured)
+        val csv = if (exportCsv && !revoked.get()) try {
+            ScopeMcpCsv.export(captured).also { tempCsvPath = Path.of(it.path) }
         } catch (_: IOException) {
             csvError = "Could not write the trigger CSV to the local temporary directory."
             null
         } else null
-        status = current.copy(
+        if (!finishWithCrossing(captured.id, bounds, crossing, csv, csvError, interruption)) {
+            csv?.let { runCatching { Files.deleteIfExists(Path.of(it.path)) } }
+            tempCsvPath = null
+        }
+    }
+
+    @Synchronized
+    private fun finishWithoutCrossing(timedOut: Boolean, interruption: String?) {
+        if (revoked.get()) return
+        status = status.copy(
+            state = if (cancelled.get()) "cancelled" else if (timedOut) "timed_out" else "failed",
+            interruption = interruption,
+        )
+    }
+
+    @Synchronized
+    private fun finishWithCrossing(
+        captureId: String,
+        bounds: ScopeMcpBounds,
+        crossing: ScopeMcpCrossing,
+        csv: ScopeMcpCsvExport?,
+        csvError: String?,
+        interruption: String?,
+    ): Boolean {
+        if (revoked.get()) return false
+        status = status.copy(
             state = if (captureThroughNs == crossing.requestedBounds.toNs && !crossing.preTriggerClipped) "completed" else "partial",
-            captureId = captured.id, captureBounds = bounds,
-            csv = csv, csvError = csvError,
+            captureId = captureId,
+            captureBounds = bounds,
+            csv = csv,
+            csvError = csvError,
             interruption = interruption ?: when {
                 cancelled.get() && captureThroughNs < crossing.requestedBounds.toNs -> "Trigger recording cancelled after crossing."
                 crossing.preTriggerClipped -> "Part of the requested pre-trigger interval was not retained."
                 else -> null
             },
         )
+        return true
     }
 
+    @Synchronized
     fun fail() {
+        if (revoked.get()) return
         if (active) status = status.copy(state = "failed", interruption = "Background trigger ended unexpectedly.")
     }
 
@@ -197,7 +258,7 @@ internal class ScopeMcpTriggeredCapture(
         batch.forEach { retained.getValue(it.id).addAll(it.samples) }
         quality.append(batch, frame.nominalPeriodNs)
         captureThroughNs = to
-        latestFrame = frame.copy(channels = emptyList())
+        latestFrame = frame.copy(channels = frame.channels.map { it.copy(samples = emptyList()) })
     }
 
     private fun requireSampling(frame: ScopeMcpFrame) {

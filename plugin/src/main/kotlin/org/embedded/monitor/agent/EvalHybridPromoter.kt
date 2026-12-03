@@ -67,16 +67,26 @@ object EvalHybridPromoter {
             v.isPointer && v.members.isNotEmpty() && matchType(v.pointeeType, pointeeName)
         }
         if (ptrVar != null) {
+            val rebasedMembers = ptrVar.members.map { rebase(it, addr) }
+            val maxEnd = (rebasedMembers.maxOf { it.address + it.size } - addr).toInt()
+            val resolvedSize = (if (ptrVar.pointeeSize > 0) ptrVar.pointeeSize else maxEnd).coerceIn(4, 4096)
+            val resolvedType = ptrVar.pointeeType.ifEmpty { pointeeName }
+            val resolvedEncoding = ptrVar.pointeeEncoding.ifEmpty { "composite" }
             val node = ptrVar.copy(
                 name = "",
+                typeName = resolvedType,
                 address = addr,
-                members = ptrVar.members.map { rebase(it, addr) },
+                size = resolvedSize,
+                encoding = resolvedEncoding,
+                isPointer = false,
+                pointeeSize = 0,
+                pointeeType = "",
+                pointeeEncoding = "unsigned",
+                members = rebasedMembers,
             )
-            val maxEnd = (node.members.maxOf { it.address + it.size } - addr).toInt()
-            val size = if (ptrVar.pointeeSize > 0) ptrVar.pointeeSize else maxEnd
             return Result(
-                addr, size.coerceIn(4, 4096), node,
-                ptrVar.pointeeType.ifEmpty { pointeeName }, ptrVar.pointeeEncoding, true,
+                addr, resolvedSize, node,
+                resolvedType, resolvedEncoding, true,
                 "指针全局 ${ptrVar.name}",
             )
         }

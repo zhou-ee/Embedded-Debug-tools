@@ -61,11 +61,13 @@ fn main() {
     // 协议无传输层加密，仅面向本机插件：拒绝绑定非回环地址，
     // 防止调试通道（读/写目标内存、halt/resume）暴露给局域网
     let loopback = host == "localhost"
-        || host == "::1"
-        || host == "127.0.0.1"
-        || host.starts_with("127.");
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
     if !loopback {
-        debug_core::log_line(format!("[agent] 拒绝绑定非回环地址 {host}（agent 无鉴权加密，仅允许 127.0.0.1/localhost/::1）"));
+        debug_core::log_line(format!(
+            "[agent] 拒绝绑定非回环地址 {host}（agent 无鉴权加密，仅允许 127.0.0.1/localhost/::1）"
+        ));
         std::process::exit(2);
     }
 
@@ -77,6 +79,12 @@ fn main() {
         }
     };
     let bound = listener.local_addr().expect("local_addr");
+    if !bound.ip().is_loopback() {
+        debug_core::log_line(format!(
+            "[agent] 解析结果 {bound} 非回环地址，拒绝监听"
+        ));
+        std::process::exit(2);
+    }
 
     // 一次性连接令牌：本机其它用户的进程即使扫到端口，没有 token 也无法下发命令
     let token = session::generate_token();

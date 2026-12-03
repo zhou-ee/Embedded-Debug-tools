@@ -8,6 +8,10 @@ import com.intellij.xdebugger.frame.XValuePlace
 import com.intellij.xdebugger.frame.presentation.XValuePresentation
 import com.intellij.util.ui.UIUtil
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import javax.swing.SwingUtilities
 
 /**
  * CLion 原生求值桥接：把平台 XValue 呈现/子项协议转换为本插件树可用的纯数据。
@@ -31,11 +35,14 @@ object ClionEvalBridge {
      * 调用线程会被闩锁阻塞至多 [timeoutMs]，务必在后台线程调用。
      */
     fun capturePresentation(value: XValue, timeoutMs: Long = 5000L): Presentation? {
+        if (SwingUtilities.isEventDispatchThread()) return null
         val latch = CountDownLatch(1)
-        var captured: Presentation? = null
+        val obsolete = AtomicBoolean(false)
+        val captured = AtomicReference<Presentation?>(null)
         val node = object : XValueNode {
             override fun setPresentation(icon: javax.swing.Icon?, type: String?, value: String, hasChildren: Boolean) {
-                captured = Presentation(type?.takeIf { it.isNotBlank() }, value.takeIf { it.isNotBlank() }, hasChildren)
+                if (obsolete.get()) return
+                captured.set(Presentation(type?.takeIf { it.isNotBlank() }, value.takeIf { it.isNotBlank() }, hasChildren))
                 latch.countDown()
             }
 
@@ -44,6 +51,7 @@ object ClionEvalBridge {
                 presentation: XValuePresentation,
                 hasChildren: Boolean,
             ) {
+                if (obsolete.get()) return
                 val type = runCatching { presentation.type }.getOrNull()?.takeIf { it.isNotBlank() }
                 val sb = StringBuilder()
                 runCatching {
@@ -59,19 +67,27 @@ object ClionEvalBridge {
                         override fun renderError(text: String) { sb.append(text) }
                     })
                 }
-                captured = Presentation(type, sb.toString().trim().takeIf { it.isNotEmpty() }, hasChildren)
+                captured.set(Presentation(type, sb.toString().trim().takeIf { it.isNotEmpty() }, hasChildren))
                 latch.countDown()
             }
 
             override fun setFullValueEvaluator(fullValueEvaluator: com.intellij.xdebugger.frame.XFullValueEvaluator) {}
-            override fun isObsolete(): Boolean = false
+            override fun isObsolete(): Boolean = obsolete.get()
         }
         UIUtil.invokeLaterIfNeeded {
+            if (obsolete.get()) {
+                latch.countDown()
+                return@invokeLaterIfNeeded
+            }
             runCatching { value.computePresentation(node, XValuePlace.TREE) }
                 .onFailure { latch.countDown() }
         }
-        latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-        return captured
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } finally {
+            obsolete.set(true)
+        }
+        return captured.get()
     }
 
     /**
@@ -79,14 +95,28 @@ object ClionEvalBridge {
      * 调用线程会被闩锁阻塞至多 [timeoutMs]，务必在后台线程调用。
      */
     fun computeChildren(value: XValue, timeoutMs: Long = 5000L, onError: (String) -> Unit = {}): List<Child>? {
+        if (SwingUtilities.isEventDispatchThread()) {
+            onError("不能在 EDT 阻塞等待子项展开")
+            return null
+        }
         val latch = CountDownLatch(1)
-        var children: List<Child>? = null
+        val obsolete = AtomicBoolean(false)
+        val accLock = Any()
+        val accumulated = ArrayList<Child>()
+        val receivedAny = AtomicBoolean(false)
         val node = object : XCompositeNode {
             override fun addChildren(childrenList: XValueChildrenList, last: Boolean) {
-                children = (0 until childrenList.size()).map { i ->
-                    Child(childrenList.getName(i), childrenList.getValue(i))
+                if (obsolete.get()) return
+                synchronized(accLock) {
+                    receivedAny.set(true)
+                    for (i in 0 until childrenList.size()) {
+                        accumulated.add(Child(childrenList.getName(i), childrenList.getValue(i)))
+                    }
                 }
-                latch.countDown()
+                // 严格遵循 XCompositeNode 分批契约：仅在 last == true 时结束等待
+                if (last) {
+                    latch.countDown()
+                }
             }
 
             override fun setAlreadySorted(sorted: Boolean) {}
@@ -97,12 +127,12 @@ object ClionEvalBridge {
             }
 
             override fun setErrorMessage(errorMessage: String) {
-                onError(errorMessage)
+                if (!obsolete.get()) onError(errorMessage)
                 latch.countDown()
             }
 
             override fun setErrorMessage(errorMessage: String, link: com.intellij.xdebugger.frame.XDebuggerTreeNodeHyperlink?) {
-                onError(errorMessage)
+                if (!obsolete.get()) onError(errorMessage)
                 latch.countDown()
             }
 
@@ -112,17 +142,27 @@ object ClionEvalBridge {
                 attributes: com.intellij.ui.SimpleTextAttributes,
                 link: com.intellij.xdebugger.frame.XDebuggerTreeNodeHyperlink?,
             ) {
-                onError(message)
+                if (!obsolete.get()) onError(message)
                 latch.countDown()
             }
 
-            override fun isObsolete(): Boolean = false
+            override fun isObsolete(): Boolean = obsolete.get()
         }
         UIUtil.invokeLaterIfNeeded {
+            if (obsolete.get()) {
+                latch.countDown()
+                return@invokeLaterIfNeeded
+            }
             runCatching { value.computeChildren(node) }
                 .onFailure { onError(it.message ?: it.javaClass.simpleName); latch.countDown() }
         }
-        latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
-        return children
+        try {
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } finally {
+            obsolete.set(true)
+        }
+        return synchronized(accLock) {
+            if (receivedAny.get()) accumulated.toList() else null
+        }
     }
 }

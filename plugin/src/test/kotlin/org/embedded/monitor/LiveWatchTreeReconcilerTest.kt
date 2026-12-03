@@ -123,6 +123,40 @@ class LiveWatchTreeReconcilerTest {
         }
     }
 
+    @Test
+    fun refreshedEvalXValueReplacesHandleAndClearsStaleLazyChildren() {
+        SwingUtilities.invokeAndWait {
+            val root = DefaultMutableTreeNode("root")
+            val model = DefaultTreeModel(root)
+            val tree = JTree(model).apply { isRootVisible = false }
+            val firstHandle = Any()
+            val secondHandle = Any()
+            val item = WatchItem("e1", "get_state()", 0L, 0, "eval", "CLion eval").apply {
+                evalOnly = true
+                evalXValue = firstHandle
+                evalHasChildren = true
+            }
+            reconcileWatchTree(tree, listOf(item))
+            val top = child(root)
+            assertSame(firstHandle, top.evalXValue)
+            // 模拟第一次断点展开产生的懒加载子节点
+            val staleChild = LiveWatchTreeNode(
+                org.embedded.monitor.watch.WatchNodeData(
+                    "e1", "field", SymbolNode("field", "int", 0L, 0, "eval"),
+                    "get_state().field", false, false, item,
+                )
+            ).apply { evalXValue = Any() }
+            model.insertNodeInto(staleChild, top, 0)
+            assertEquals(1, top.childCount)
+
+            // 第二次断点停住：evalXValue 更新，重调 reconcileWatchTree 必须更新句柄并清掉旧懒子节点
+            item.evalXValue = secondHandle
+            reconcileWatchTree(tree, listOf(item))
+            assertSame(secondHandle, top.evalXValue)
+            assertEquals(0, top.childCount)
+        }
+    }
+
     private fun child(parent: DefaultMutableTreeNode, index: Int = 0) =
         parent.getChildAt(index) as LiveWatchTreeNode
 

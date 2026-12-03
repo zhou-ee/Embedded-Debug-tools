@@ -30,7 +30,14 @@ class EmbeddedMonitorWidget(private val project: Project) : StatusBarWidget, Sta
         timer.start()
     }
 
+    private fun serviceIfCreated(): AgentService? =
+        if (project.isDisposed) null else project.getServiceIfCreated(AgentService::class.java)
+
     private fun update() {
+        if (project.isDisposed) {
+            timer.stop()
+            return
+        }
         val t = text()
         if (t != lastText) {
             lastText = t
@@ -38,7 +45,7 @@ class EmbeddedMonitorWidget(private val project: Project) : StatusBarWidget, Sta
         }
     }
 
-    private fun text(): String = when (AgentService.getInstance(project).engineState) {
+    private fun text(): String = when (serviceIfCreated()?.engineState) {
         "running" -> "EM [ON] 监视中"
         "halted" -> "EM [PAUSE] 已暂停"
         "connecting" -> "EM [...] 连接中"
@@ -54,16 +61,16 @@ class EmbeddedMonitorWidget(private val project: Project) : StatusBarWidget, Sta
     }
 
     override fun getTooltipText(): String {
-        val s = AgentService.getInstance(project)
+        val s = serviceIfCreated()
         return buildString {
             append("Embedded Monitor\n")
-            append(when (s.engineState) {
+            append(when (s?.engineState) {
                 "running" -> "监视中 | ${s.engineDescription}"
                 "halted" -> "目标已暂停"
                 "connecting" -> "连接中..."
                 else -> "未连接"
             })
-            s.elfPath?.let { append("\nELF: ").append(java.io.File(it).name) }
+            s?.elfPath?.let { append("\nELF: ").append(java.io.File(it).name) }
             append("\n点击打开实时变量监视")
         }
     }
@@ -74,6 +81,7 @@ class EmbeddedMonitorWidget(private val project: Project) : StatusBarWidget, Sta
 
     /** 点击：优先激活当前调试会话中的「实时变量监视」标签页；若不在调试中，则打开右侧工具窗口。 */
     fun click(): Runnable? = Runnable {
+        if (project.isDisposed) return@Runnable
         val currentSession = com.intellij.xdebugger.XDebuggerManager.getInstance(project)?.currentSession
         val ui = currentSession?.ui
         val content = ui?.let(DebugMonitorTab.LiveWatch::find)
@@ -94,5 +102,6 @@ class EmbeddedMonitorWidget(private val project: Project) : StatusBarWidget, Sta
 
     override fun dispose() {
         timer.stop()
+        statusBar = null
     }
 }

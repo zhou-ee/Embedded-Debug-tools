@@ -492,22 +492,29 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 }
             desired.add(empty)
         }
+        var sizeChanged = false
         for (channel in vars) {
             val last = lastValues[channel.channelId]
             val chip = existing[channel.channelId] ?: ChannelChipPanel(channel, last)
             chip.variable = channel
             chip.lastValue = last
             chip.updateTooltip()
+            if (chip.width > 0 && chip.width != chip.preferredSize.width) {
+                sizeChanged = true
+            }
             chip.repaint()
             desired.add(chip)
         }
         desired.add(chipsContainer.components.filterIsInstance<AddChannelChip>().firstOrNull() ?: AddChannelChip())
-        if (chipsContainer.components.toList() != desired) {
+        val structureChanged = chipsContainer.components.toList() != desired
+        if (structureChanged) {
             chipsContainer.components.filterNot { it in desired }.forEach { chipsContainer.remove(it) }
             desired.forEachIndexed { index, component ->
                 if (component.parent !== chipsContainer) chipsContainer.add(component, index)
                 else if (chipsContainer.getComponentZOrder(component) != index) chipsContainer.setComponentZOrder(component, index)
             }
+        }
+        if (structureChanged || sizeChanged) {
             chipsContainer.revalidate()
             chipsContainer.repaint()
         }
@@ -573,6 +580,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                             val newVal = !variable.visible
                             service.setScopeVariableVisible(variable.channelId, newVal)
                             variable.visible = newVal
+                            refreshWaveform()
                             waveform.repaint()
                             updateTooltip()
                             repaint()
@@ -596,10 +604,16 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             }
             val addrStr = if (variable.resolved && !service.watchBindingsSuspended)
                 String.format(Locale.ROOT, "0x%08X", variable.address) else "待定位"
-            toolTipText = "<html><b>${variable.name}</b> ($visStr)<br/>" +
+            val escName = com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(variable.name)
+            val escVis = com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(visStr)
+            val escIssue = variable.bindingIssue?.let {
+                "${com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(it)}<br/>"
+            } ?: ""
+            val escVal = com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(valStr)
+            toolTipText = "<html><b>$escName</b> ($escVis)<br/>" +
                 "地址: $addrStr (${variable.size}B, ${variable.format})<br/>" +
-                (variable.bindingIssue?.let { "$it<br/>" } ?: "") +
-                "末值: $valStr<br/>" +
+                escIssue +
+                "末值: $escVal<br/>" +
                 "<hr/>" +
                 (if (isXAxis) "" else "• 左键单击：切换显示/隐藏<br/>") +
                 "• 右击：分配分区 / 更改颜色 / 调节 Y 轴 / 数据格式<br/>" +
@@ -790,6 +804,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 val newVal = !variable.visible
                 service.setScopeVariableVisible(variable.channelId, newVal)
                 variable.visible = newVal
+                refreshWaveform()
                 waveform.repaint()
                 refreshChannelChips()
             }
@@ -805,6 +820,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 addActionListener {
                     service.setScopeDisplayLane(variable.channelId, lane)
                     if (plotLayoutCombo.selectedIndex != 1) plotLayoutCombo.selectedIndex = 1
+                    refreshWaveform()
                     refreshChannelChips()
                 }
             })
@@ -826,6 +842,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 addActionListener {
                     service.setScopeVariableColor(variable.channelId, c)
                     variable.customColor = c
+                    refreshWaveform()
                     waveform.repaint()
                     refreshChannelChips()
                 }
@@ -846,6 +863,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 if (chosen != null) {
                     service.setScopeVariableColor(variable.channelId, chosen)
                     variable.customColor = chosen
+                    refreshWaveform()
                     waveform.repaint()
                     refreshChannelChips()
                 }
@@ -861,6 +879,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             formatMenu.add(JMenuItem(if (variable.formatOverride) "自动（跟随固件类型）" else "自动（跟随固件类型）  ✓").apply {
                 addActionListener {
                     service.setScopeVariableFormat(variable.channelId, null)
+                    refreshWaveform()
+                    waveform.repaint()
                     refreshChannelChips()
                 }
             })
@@ -873,6 +893,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 isEnabled = variable.expression == null || fmt.byteSize == variable.size
                 addActionListener {
                     service.setScopeVariableFormat(variable.channelId, fmt)
+                    refreshWaveform()
                     waveform.repaint()
                     refreshChannelChips()
                 }
@@ -986,13 +1007,14 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             null,
         )?.trim() ?: return
         if (expr.isEmpty()) return
-        service.addWatch(expr).whenComplete { item, err ->
+        service.resolveExpressionForScope(expr).whenComplete { item, err ->
+            if (project.isDisposed) return@whenComplete
             if (err != null) {
-                service.notify("添加通道失败: ${err.message ?: "未知错误"}")
+                val msg = org.embedded.monitor.agent.AgentService.extractError(err) ?: err.cause?.message ?: err.message ?: "未知错误"
+                service.notify("添加通道失败: $msg")
                 return@whenComplete
             }
             if (item.address < 0x1000L) {
-                service.removeWatch(item.id)
                 service.notify(
                     "添加通道失败：表达式「${item.expr}」地址无效或指针尚未有效解引用，请在实时变量监视中展开后右键添加到示波器",
                     com.intellij.notification.NotificationType.WARNING,
@@ -1000,19 +1022,22 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 return@whenComplete
             }
             ApplicationManager.getApplication().invokeLater {
+                if (project.isDisposed) return@invokeLater
                 val added = service.addScopeVariable(item.expr, item.address, item.size, item.encoding,
                     declarationFile = item.declarationFile)
                 if (added == null) {
                     service.notify("该地址已在通道列表中。", com.intellij.notification.NotificationType.INFORMATION)
                 } else {
                     refreshChannelChips()
-                    service.checkBandwidth(scopeFrequency.rateHz).whenComplete { check, _ ->
-                        if (!check.first) {
+                    service.checkBandwidth(scopeFrequency.rateHz).whenComplete { check, checkErr ->
+                        if (checkErr == null && check != null && !check.first) {
                             ApplicationManager.getApplication().invokeLater {
-                                service.notify(
-                                    String.format(Locale.ROOT, "带宽预警：估计带宽 %.2f MB/s 超过上限", check.second / 1024.0 / 1024.0),
-                                    com.intellij.notification.NotificationType.WARNING,
-                                )
+                                if (!project.isDisposed) {
+                                    service.notify(
+                                        String.format(Locale.ROOT, "带宽预警：估计带宽 %.2f MB/s 超过上限", check.second / 1024.0 / 1024.0),
+                                        com.intellij.notification.NotificationType.WARNING,
+                                    )
+                                }
                             }
                         }
                     }
@@ -1207,7 +1232,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             val visibleIds = visibleScopeIds()
             spectrumButton.isEnabled = false
             ApplicationManager.getApplication().executeOnPooledThread {
-                val result = runCatching { captureSelection(selected, visibleIds).channels }
+                // 桌面端 FFT 选区直接走本地环形历史（不套用 MCP 的 32k 点响应上限）
+                val result = runCatching {
+                    rangeExportChannels(service.scopeMcpFrame(visibleIds), selected, clipToRetained = false)
+                }
                 javax.swing.SwingUtilities.invokeLater {
                     if (disposed || project.isDisposed) return@invokeLater
                     spectrumButton.isEnabled = true

@@ -10,7 +10,7 @@
         CLion 原生调试器，本插件通过 embedded-clion-agent（probe-rs / OpenOCD Tcl RPC）
         在目标运行中读取内存，提供：</p>
         <ul>
-            <li><b>实时变量监视</b>：全局/静态变量、结构体成员链（a.b.c）、裸地址，5Hz 运行中刷新</li>
+            <li><b>实时变量监视</b>：全局/静态变量、结构体成员链（a.b.c）、裸地址，2~15Hz 可调运行中刷新</li>
             <li><b>寄存器实时监视</b>：CMSIS-SVD 外设与寄存器树形浏览，可选刷新频率（1Hz~10Hz）与按寄存器独立动态刷新，支持位域提取</li>
             <li><b>示波器</b>：变量高频采样（probe-rs / OpenOCD 实测均可达成 1kHz）、缩放/游标/CSV 导出</li>
             <li><b>CLion 原生求值监视</b>：复杂 C 表达式（强转/函数调用）在断点期由 IDE 自带 GDB 求值，指针结果自动升级为固定地址实时监视</li>
@@ -34,7 +34,6 @@
         <toolWindow id="EmbeddedLog" anchor="bottom" factoryClass="org.embedded.monitor.log.LogToolWindowFactory"
                     icon="AllIcons.Toolwindows.ToolWindowConsole"/>
         <projectService serviceImplementation="org.embedded.monitor.agent.AgentService"/>
-        <projectService serviceImplementation="org.embedded.monitor.settings.EmbeddedMonitorSettings"/>
         <projectConfigurable parentId="tools" instance="org.embedded.monitor.settings.EmbeddedMonitorConfigurable"
                              id="org.embedded.monitor.settings" displayName="Embedded Monitor"
                              nonDefaultProject="true"/>

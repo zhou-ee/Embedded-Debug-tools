@@ -81,10 +81,22 @@ internal class McpDebugSnapshot(private val tools: Map<String, McpTool>) {
             ?: return@withContext ScopeMcpSnapshotSection("unavailable", message = "Select a CMSIS-SVD file in the register view.")
         var pending: Path? = null
         try {
-            require(file.length() in 1..32_000_000) { "The selected SVD file is empty or exceeds 32 MB." }
             val copy = Files.createTempFile("embedded-monitor-snapshot-", ".svd")
             pending = copy
-            Files.newOutputStream(copy).use { output -> file.inputStream().use { it.copyTo(output) } }
+            var copied = 0L
+            val buffer = ByteArray(16 * 1024)
+            Files.newOutputStream(copy).use { output ->
+                file.inputStream().use { input ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        copied += read
+                        require(copied <= MAX_SVD_BYTES) { "The selected SVD file is empty or exceeds 32 MB." }
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+            require(copied > 0L) { "The selected SVD file is empty or exceeds 32 MB." }
             val device = SvdParser.parse(copy.toFile())
             val registers = device.peripherals.flatMap { it.registers }
             val byPath = registers.groupBy { it.path.replace('/', '.') }
@@ -142,6 +154,7 @@ internal class McpDebugSnapshot(private val tools: Map<String, McpTool>) {
         message = "$tool is unavailable for this CLion MCP connection.")
 
     companion object {
+        private const val MAX_SVD_BYTES = 32_000_000L
         val namesBySection = linkedMapOf(
             "session" to "xdebug_get_debugger_status",
             "stack" to "xdebug_get_stack",

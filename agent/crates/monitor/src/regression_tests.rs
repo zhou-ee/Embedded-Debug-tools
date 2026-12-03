@@ -1751,10 +1751,18 @@ fn edt_uart_selection_is_scope_only_watch_link_removed() {
         vec![(0x20005000, 4)],
         "selection must contain scope targets only (watch link removed)"
     );
+    // 未收到目标 CONFIG 确认前不得提前覆写通道映射，避免改配间隙旧帧越界 panic
+    assert_eq!(
+        e.rtt_target_channels,
+        vec![None],
+        "channel map must remain unconfirmed until target CONFIG arrives"
+    );
+    let gen = e.rtt_request_generation;
+    e.ingest_scope_edt(vec![raw_config(gen, 1000, &[(0x20005000, 4)])]);
     assert_eq!(
         e.rtt_target_channels,
         vec![Some(0)],
-        "scope var maps to channel 0 (watch var not in selection)"
+        "scope var maps to channel 0 after target CONFIG confirmation"
     );
 }
 
@@ -2116,4 +2124,140 @@ fn scope_binding_generation_drops_buffered_samples_even_when_addresses_are_reuse
     let encoded = serde_json::to_value(data).unwrap();
     assert_eq!(encoded["scopeGeneration"], 5);
     assert_eq!(encoded["samples"][0]["t"], 2.0);
+}
+
+struct StreamingMockBackend {
+    active: bool,
+    last_plan: Arc<Mutex<Option<debug_core::ScopeStreamPlan>>>,
+    next_pump: Arc<Mutex<debug_core::ScopeStreamPump>>,
+    stops: Arc<Mutex<usize>>,
+}
+
+impl DebugBackend for StreamingMockBackend {
+    fn connect(&mut self) -> Result<(), BackendError> { Ok(()) }
+    fn disconnect(&mut self) {}
+    fn is_connected(&self) -> bool { true }
+    fn read_bytes(&mut self, _addr: u64, len: usize) -> Result<Vec<u8>, BackendError> { Ok(vec![0; len]) }
+    fn write_bytes(&mut self, _addr: u64, _data: &[u8]) -> Result<(), BackendError> { Ok(()) }
+    fn halt(&mut self) -> Result<(), BackendError> { Ok(()) }
+    fn resume(&mut self) -> Result<(), BackendError> { Ok(()) }
+    fn step(&mut self) -> Result<(), BackendError> { Ok(()) }
+    fn reset(&mut self) -> Result<(), BackendError> { Ok(()) }
+    fn reset_and_halt(&mut self) -> Result<(), BackendError> { Ok(()) }
+    fn is_halted(&mut self) -> Result<bool, BackendError> { Ok(false) }
+    fn set_breakpoint(&mut self, _addr: u64) -> Result<(), BackendError> { Ok(()) }
+    fn clear_breakpoint(&mut self, _addr: u64) -> Result<(), BackendError> { Ok(()) }
+    fn read_core_register(&mut self, _name: &str) -> Result<u64, BackendError> { Ok(0) }
+    fn uses_sampling_pipeline(&self) -> bool { true }
+    fn scope_stream_start(&mut self, plan: &debug_core::ScopeStreamPlan) -> Result<(), BackendError> {
+        *self.last_plan.lock().unwrap() = Some(plan.clone());
+        self.active = true;
+        Ok(())
+    }
+    fn scope_stream_pump(&mut self, _max_wait: Duration) -> Result<debug_core::ScopeStreamPump, BackendError> {
+        Ok(std::mem::take(&mut *self.next_pump.lock().unwrap()))
+    }
+    fn scope_stream_stop(&mut self) {
+        self.active = false;
+        *self.stops.lock().unwrap() += 1;
+    }
+    fn scope_stream_active(&self) -> bool { self.active }
+}
+
+#[test]
+fn stream_degraded_multi_block_frame_does_not_panic_and_aligns_subword_watch() {
+    let last_plan = Arc::new(Mutex::new(None));
+    let next_pump = Arc::new(Mutex::new(debug_core::ScopeStreamPump {
+        // 空字节降级帧 + 2 个分离的示波块：旧实现 off=4 > data.len()=0 会 panic
+        frames: vec![(Duration::from_millis(1), Vec::new())],
+        // 监视块覆盖 0x2000_0200..0x2000_0204，其中 u8 目标在 0x2000_0201，u16 目标在 0x2000_0202
+        watch: vec![(Duration::from_millis(1), vec![0x11, 0x22, 0x33, 0x44])],
+        submitted: 1,
+        degraded: 1,
+        ..Default::default()
+    }));
+    let stops = Arc::new(Mutex::new(0));
+    let (mut e, _, events) = engine(true);
+    e.backend = Some(Box::new(StreamingMockBackend {
+        active: false,
+        last_plan: last_plan.clone(),
+        next_pump: next_pump.clone(),
+        stops: stops.clone(),
+    }));
+    e.handle_command(Command::UpdateScopeTargets(vec![
+        ScopeTarget { addr: 0x2000_0000, size: 4 },
+        ScopeTarget { addr: 0x2000_8000, size: 4 },
+    ]));
+    e.handle_command(Command::UpdateWatchTargets(vec![
+        MemTarget { id: "b".into(), addr: 0x2000_0201, size: 1, auto_refresh: true },
+        MemTarget { id: "h".into(), addr: 0x2000_0202, size: 2, auto_refresh: true },
+    ]));
+    e.scope_discard_until = None;
+    e.sample_scope();
+
+    let plan = last_plan.lock().unwrap().clone().expect("stream started");
+    assert_eq!(plan.watch_blocks, vec![(0x2000_0200, 4)]);
+    assert_eq!(e.scope_buffer.len(), 1);
+    assert!(e.scope_buffer[0].values["0x20000000"].is_empty());
+    assert!(e.scope_buffer[0].values["0x20008000"].is_empty());
+
+    let watch_ev = events
+        .try_iter()
+        .find_map(|ev| match ev {
+            Event::WatchData { values, .. } => Some(values),
+            _ => None,
+        })
+        .expect("watch data emitted from merged stream watch block");
+    assert_eq!(watch_ev["b"], vec![0x22]);
+    assert_eq!(watch_ev["h"], vec![0x33, 0x44]);
+
+    // H7：清空示波目标必须停止流式采样并复位 watch_interleave_active
+    e.watch_interleave_active = true;
+    e.handle_command(Command::UpdateScopeTargets(Vec::new()));
+    assert!(!e.watch_interleave_active);
+    assert!(!e.stream_started);
+    assert!(*stops.lock().unwrap() >= 2);
+}
+
+#[test]
+fn uart_target_change_with_inflight_old_frame_does_not_panic() {
+    let (mut e, _, _) = engine(true);
+    e.backend = None;
+    e.handle_command(Command::SetScopeSource {
+        kind: 2,
+        port: "COM9".into(),
+        baud: 921600,
+    });
+    e.handle_command(Command::UpdateScopeTargets(vec![ScopeTarget {
+        addr: 0x2000_5000,
+        size: 4,
+    }]));
+    let old_gen = e.rtt_request_generation;
+    e.ingest_scope_edt(vec![raw_config(old_gen, 1000, &[(0x2000_5000, 4)])]);
+    assert_eq!(e.rtt_target_channels, vec![Some(0)]);
+
+    // 用户新增第二个目标（触发 generation 递增）并准备下发选择；此时旧 gen 的 4 字节在途帧到达
+    e.handle_command(Command::UpdateScopeTargets(vec![
+        ScopeTarget { addr: 0x2000_5000, size: 4 },
+        ScopeTarget { addr: 0x2000_5004, size: 4 },
+    ]));
+    let _ = e.edt_uart_requested_targets();
+    e.ingest_scope_edt(vec![raw_sample(old_gen, 1, &42u32.to_le_bytes())]);
+    assert!(e.scope_buffer.is_empty(), "stale generation UART frame must be dropped");
+    assert_eq!(e.edt_drop_gen, 1);
+}
+
+#[test]
+fn disconnect_marks_user_disconnected_for_uart_session() {
+    let (mut e, _, _) = engine(true);
+    e.handle_command(Command::SetScopeSource {
+        kind: 2,
+        port: "COM9".into(),
+        baud: 921600,
+    });
+    assert!(!e.user_disconnected);
+    e.handle_command(Command::Disconnect);
+    assert!(e.user_disconnected);
+    assert!(e.uart_source.is_none());
+    assert!(e.params.is_none());
 }

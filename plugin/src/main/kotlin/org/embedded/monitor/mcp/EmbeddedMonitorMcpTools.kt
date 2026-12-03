@@ -24,6 +24,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import org.embedded.monitor.agent.AgentService
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
 
 @Suppress("unused")
 class EmbeddedMonitorMcpTools : McpToolset {
@@ -202,13 +204,20 @@ class EmbeddedMonitorMcpTools : McpToolset {
         }
         val summary = ScopeMcpData.read(capture, ids, ScopeMcpRange(null, null), rawLimit = null).channels
         val csv = if (exportCsv) withContext(Dispatchers.IO) {
+            access.requireEnabled()
             try {
                 ScopeMcpCsv.export(capture)
             } catch (_: IOException) {
                 mcpFail("Could not write the capture CSV to the local temporary directory.")
             }
         } else null
-        access.keep(capture)
+        val csvPath = csv?.let { Path.of(it.path) }
+        try {
+            access.keep(capture, csvPath)
+        } catch (error: Throwable) {
+            csvPath?.let { runCatching { Files.deleteIfExists(it) } }
+            throw error
+        }
         capture.status().copy(summary = summary, csv = csv)
     }
 

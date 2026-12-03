@@ -1,7 +1,19 @@
 #include "edt_scope.h"
 #include "edt_rtt.h"
-#include "edt_uart.h"
 #include <string.h>
+
+#ifndef EDT_RAM_START
+#define EDT_RAM_START 0x20000000u
+#endif
+#ifndef EDT_RAM_END
+#define EDT_RAM_END 0x20008000u
+#endif
+#ifndef EDT_FLASH_START
+#define EDT_FLASH_START 0x08000000u
+#endif
+#ifndef EDT_FLASH_END
+#define EDT_FLASH_END 0x08020000u
+#endif
 
 #define EDT_SYNC0 0xA5u
 #define EDT_SYNC1 0x5Au
@@ -16,7 +28,17 @@
  * 收到 SELECT/心跳即恢复。RTT 与 UART 下行统一语义。 */
 #define EDT_TYPE_HEARTBEAT 0x12u
 #define EDT_HOST_TIMEOUT_MS 6000u
+#define EDT_DISCOVERY_RTT_RETRY_MS 200u
 #define EDT_MAX_PAYLOAD 200u
+
+/* 可选 UART 链路钩子：纯 RTT 工程或宿主离线测试无需包含 STM32 HAL 头文件，
+ * 未链接 edt_uart.cpp 时自动退化为空操作；链接 edt_uart.cpp 时强符号覆盖生效。 */
+__attribute__((weak)) size_t edt_uart_send(const uint8_t* data, size_t len) {
+  (void)data;
+  (void)len;
+  return 0;
+}
+__attribute__((weak)) void edt_uart_poll_control(void) {}
 
 static uint8_t ch_count;
 static uint32_t rate_hz = 1000;
@@ -26,6 +48,10 @@ static uint8_t scope_seq, log_seq;
 static uint32_t start_ms, last_config_ms, sample_index;
 static uint8_t sent_config;
 static uint8_t config_dirty;
+/* 发现期（host_link == 0）记录 RTT 侧是否已成功写入当前 CONFIG，
+ * 防止 UART 悬空发送成功掩盖 RTT 缓冲满导致 RTT 主机漏收首帧 CONFIG。 */
+static uint8_t rtt_cfg_sent;
+static uint32_t last_rtt_cfg_try_ms;
 static uint8_t dynamic_scope;
 static uint32_t generation, ch_addr[8], ch_size[8];
 /* 每条链路独立装配缓冲：共享缓冲会让一条链路的半帧混入另一链路的
@@ -34,10 +60,11 @@ static uint8_t ctrl_rtt[128];
 static size_t ctrl_rtt_len;
 static uint8_t ctrl_uart[128];
 static size_t ctrl_uart_len;
-/* 主机保活：最近收到下行帧（心跳/SELECT）的 tick；0=从未收到 */
+/* 主机保活：用独立标志 host_seen 区分"从未收到"与 tick==0（开机第 0ms 或 49.7 天回绕） */
 static uint32_t last_host_ms;
+static uint8_t host_seen;
 static uint8_t host_hb_seen;       /* control_parse 置位，任务态消费（无 now 上下文） */
-static uint8_t host_link_down;     /* 超时后置位：完全静默，SELECT 到达即清零 */
+static uint8_t host_link_down;     /* 超时后置位：完全静默，SELECT/心跳到达即清零 */
 /* 主机活动链路：0=未知（双路发现帧）/1=RTT/2=UART——下行帧从哪条链路来，
  * 上行帧（SCOPE/CONFIG/LOG）就只往哪条链路发（V1.2.85 链路统一：
  * 换源后旧链路立即静默，不再双路镜像空发） */
@@ -64,15 +91,26 @@ static uint32_t get_u32(const uint8_t* d) {
 __attribute__((weak)) int edt_scope_address_valid(uint32_t addr, uint32_t size) {
   if (!size || addr > UINT32_MAX - size) return 0;
   uint32_t end = addr + size;
-  return (addr >= 0x20000000u && end <= 0x20008000u)
-      || (addr >= 0x08000000u && end <= 0x08020000u);
+  return (addr >= EDT_RAM_START && end <= EDT_RAM_END)
+      || (addr >= EDT_FLASH_START && end <= EDT_FLASH_END);
 }
 __attribute__((weak)) int edt_scope_read_target(uint32_t addr, uint8_t* data, uint32_t size) {
-  /* 对齐地址使用原子宽度读取防止撕裂；未对齐或非常规大小退回逐字节。
-   * 注意：32 位机上没有无写方配合的原子 64 位读（LDREXD 不在
-   * ARMv7-M 中，裸双读也无法保证一致），8 字节变量当前可能读到
-   * 撕裂值——依赖 64 位防撕裂的场合请覆写本函数（如屏蔽中断或
-   * 双缓冲+序号）。1/2/4 字节对齐读取不受影响 */
+  /* 对齐地址使用原子宽度读取防止撕裂；Cortex-M 下对 4 字节对齐的 8 字节变量使用极短
+   * PRIMASK 临界区（~6 周期）连读双字防止 ISR/主循环并发写撕裂；未对齐退回逐字节。 */
+#if defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || defined(__ARM_ARCH_7EM__) \
+    || defined(__ARM_ARCH_8M_BASE__) || defined(__ARM_ARCH_8M_MAIN__)
+  if (size == 8 && (addr & 3u) == 0u) {
+    const volatile uint32_t* w = (const volatile uint32_t*)(uintptr_t)addr;
+    uint32_t primask, lo, hi;
+    __asm__ volatile("mrs %0, primask\n\tcpsid i" : "=r"(primask) : : "memory");
+    lo = w[0];
+    hi = w[1];
+    __asm__ volatile("msr primask, %0" : : "r"(primask) : "memory");
+    put_u32(data, lo);
+    put_u32(data + 4, hi);
+    return 1;
+  }
+#endif
   if (size == 4 && (addr & 3u) == 0u) {
     const volatile uint32_t* w = (const volatile uint32_t*)(uintptr_t)addr;
     uint32_t v = *w;
@@ -92,8 +130,9 @@ __attribute__((weak)) int edt_scope_read_target(uint32_t addr, uint8_t* data, ui
 }
 
 /* SKIP mode applies to one complete frame, never header/payload/CRC separately.
- * The caller is the main loop, not an ISR; frame order and SEQ are serialized. */
-static int send_frame(uint8_t type, const uint8_t* payload, uint16_t len) {
+ * The caller is the main loop, not an ISR; frame order and SEQ are serialized.
+ * link_override: 0=按 host_link 路由（未知时双发），1=仅 RTT，2=仅 UART。 */
+static int send_frame_link(uint8_t link_override, uint8_t type, const uint8_t* payload, uint16_t len) {
   if (len > EDT_MAX_PAYLOAD) return 0;
   const int is_log = type == EDT_TYPE_LOG;
   uint8_t frame[EDT_MAX_PAYLOAD + 8];
@@ -104,21 +143,25 @@ static int send_frame(uint8_t type, const uint8_t* payload, uint16_t len) {
   uint16_t crc = crc16(frame + 2, (uint32_t)(4u + len));
   frame[6 + len] = (uint8_t)crc;
   frame[7 + len] = (uint8_t)(crc >> 8);
-  /* 上行只发主机当前活动链路（host_link 由下行帧来源驱动）：
-   * 未知=双路（首次发现的 CONFIG 探测帧），RTT=仅 RTT，UART=仅 UART。
-   * 换源后旧链路立即静默——心跳让"主机在线"成立但链路已切换。 */
+  const uint8_t route = link_override ? link_override : host_link;
+  const size_t total = (size_t)len + 8u;
   size_t n = 0;
-  if (host_link != 2u)
-    n = is_log ? edt_rtt_write_log(frame, len + 8u) : edt_rtt_write(frame, len + 8u);
+  if (route != 2u)
+    n = is_log ? edt_rtt_write_log(frame, total) : edt_rtt_write(frame, total);
   size_t u = 0;
-  if (host_link != 1u) u = edt_uart_send(frame, len + 8u);
-  /* 双路全拒才算丢：活动链路满/失败时 CONFIG 重试门与 config_dirty
-   * 语义不能被否决 */
-  if (n != len + 8u && u != len + 8u) {
+  if (route != 1u) u = edt_uart_send(frame, total);
+  if (type == EDT_TYPE_CONFIG && route != 2u && n == total) {
+    rtt_cfg_sent = 1;
+  }
+  if (n != total && u != total) {
     if (is_log) ++edt_log_dropped_frames; else ++edt_scope_dropped_frames;
     return 0;
   }
   return 1;
+}
+
+static int send_frame(uint8_t type, const uint8_t* payload, uint16_t len) {
+  return send_frame_link(0u, type, payload, len);
 }
 
 void edt_scope_init(uint32_t hz, uint8_t m) {
@@ -131,18 +174,26 @@ void edt_scope_init(uint32_t hz, uint8_t m) {
   sample_index = start_ms = last_config_ms = 0;
   sent_config = 0;
   config_dirty = 1;
+  rtt_cfg_sent = 0;
+  last_rtt_cfg_try_ms = 0;
   dynamic_scope = m == 0;
   generation = 0;
   memset(ch_addr, 0, sizeof(ch_addr));
   memset(ch_size, 0, sizeof(ch_size));
   ctrl_rtt_len = 0;
   ctrl_uart_len = 0;
+  last_host_ms = 0;
+  host_seen = 0;
+  host_hb_seen = 0;
+  host_link_down = 0;
+  host_link = 0;
   edt_scope_dropped_frames = edt_log_dropped_frames = 0;
 }
 void edt_scope_bind_channel(uint8_t idx, const volatile float* source) {
   if (idx < ch_count && ch_source[idx] != source) {
     ch_source[idx] = source;
     config_dirty = 1;
+    rtt_cfg_sent = 0;
   }
 }
 void edt_scope_set_channel(uint8_t idx, float v) {
@@ -186,6 +237,7 @@ static void apply_selection(const uint8_t* p, size_t n) {
     sent_config = 0; sample_index = 0;
   }
   config_dirty = 1; /* Retry is idempotent; re-ACK without restarting time. */
+  rtt_cfg_sent = 0;
 }
 static void control_parse(uint8_t *buf, size_t *len_io, uint8_t src) {
   /* Preserve fragmented frames and resync on CRC. */
@@ -204,9 +256,10 @@ static void control_parse(uint8_t *buf, size_t *len_io, uint8_t src) {
       memmove(buf, buf + 1, --len); continue;
     }
     if (buf[2] == EDT_TYPE_SELECT) {
-      apply_selection(buf + 6, payload_len);
-      host_link = src; /* 有效 SELECT 才切换上行链路（噪声/半帧不算） */
+      /* CRC 已通过：先切上行链路再应用选择，确保非法参数的 CONTROL_ERROR 回往新链路 */
+      host_link = src;
       host_hb_seen = 1; /* SELECT 同样证明主机在线 */
+      apply_selection(buf + 6, payload_len);
     } else if (buf[2] == EDT_TYPE_HEARTBEAT) {
       host_link = src; /* 有效心跳同样切换（CRC 已过） */
       host_hb_seen = 1;
@@ -225,52 +278,61 @@ static void poll_control(void) {
   }
 }
 void edt_scope_control_feed(const uint8_t *data, size_t len) {
-  /* PYRo UART 驱动回调链喂入：独立装配缓冲 + 共用解析器。
+  /* PYRo UART 驱动回调链喂入：独立装配缓冲 + 共用解析器，循环消费避免截断尾部有效帧。
    * host_link 只在完整有效帧（CRC 通过的 SELECT/HEARTBEAT）时切换。 */
-  if (!len) return;
-  size_t space = sizeof(ctrl_uart) - ctrl_uart_len;
-  size_t take = len < space ? len : space;
-  memcpy(ctrl_uart + ctrl_uart_len, data, take);
-  ctrl_uart_len += take;
-  control_parse(ctrl_uart, &ctrl_uart_len, 2u);
+  if (!data || !len) return;
+  while (len > 0) {
+    size_t space = sizeof(ctrl_uart) - ctrl_uart_len;
+    if (space == 0) {
+      memmove(ctrl_uart, ctrl_uart + 1, --ctrl_uart_len);
+      space = 1;
+    }
+    size_t take = len < space ? len : space;
+    memcpy(ctrl_uart + ctrl_uart_len, data, take);
+    ctrl_uart_len += take;
+    data += take;
+    len -= take;
+    control_parse(ctrl_uart, &ctrl_uart_len, 2u);
+  }
+}
+static uint16_t encode_config_payload(uint8_t* cfg) {
+  memset(cfg, 0, 12u + 8u * 8u);
+  cfg[0] = ch_count;
+  cfg[5] = dynamic_scope ? 2 : 1;
+  cfg[6] = dynamic_scope ? 8 : 4;
+  put_u32(cfg + 1, rate_hz);
+  if (dynamic_scope) {
+    put_u32(cfg + 8, generation);
+    for (unsigned i = 0; i < ch_count; ++i) {
+      put_u32(cfg + 12 + 8 * i, ch_addr[i]); put_u32(cfg + 16 + 8 * i, ch_size[i]);
+    }
+    return (uint16_t)(12u + 8u * ch_count);
+  }
+  for (unsigned i = 0; i < ch_count; ++i) put_u32(cfg + 8 + 4 * i, (uint32_t)(uintptr_t)ch_source[i]);
+  return (uint16_t)(8u + 4u * ch_count);
 }
 void edt_scope_task(uint32_t now_ms) {
   poll_control();
-  { /* UART 下行（PYRo 驱动 ISR 环 → 任务态解析），与 RTT 下行同一解析器 */
-    extern void edt_uart_poll_control(void);
-    edt_uart_poll_control();
-  }
+  /* UART 下行（PYRo 驱动 ISR 环 → 任务态解析），与 RTT 下行同一解析器 */
+  edt_uart_poll_control();
   if (host_hb_seen) {
     host_hb_seen = 0;
+    host_seen = 1;
     last_host_ms = now_ms;
     host_link_down = 0; /* 主机恢复：SELECT/心跳到达即解除静默 */
   }
-  if (last_host_ms && now_ms - last_host_ms > EDT_HOST_TIMEOUT_MS) {
+  if (host_seen && (uint32_t)(now_ms - last_host_ms) > EDT_HOST_TIMEOUT_MS) {
     /* 主机断连：完全静默（CONFIG/LOG 心跳一并停止）。**配置保持不变**
      * （超时与配置解耦）：心跳恢复后按原配置继续采样——协议承诺
      * "SELECT/心跳即恢复"。空闲态同样适用（换源/停止后旧链路 6s 静默）。 */
     host_link_down = 1;
   }
   if (host_link_down) {
-    return; /* 完全静默（下行解析已在上方运行，SELECT 可随时唤醒） */
+    return; /* 完全静默（下行解析已在上方运行，SELECT/心跳可随时唤醒） */
   }
-  if (!sent_config || config_dirty || (ch_count && now_ms - last_config_ms >= 1000u)) {
-    uint8_t cfg[12 + 8 * 8] = {0};
-    cfg[0] = ch_count;
-    cfg[5] = dynamic_scope ? 2 : 1;
-    cfg[6] = dynamic_scope ? 8 : 4;
-    put_u32(cfg + 1, rate_hz);
-    uint16_t length;
-    if (dynamic_scope) {
-      put_u32(cfg + 8, generation);
-      for (unsigned i = 0; i < ch_count; ++i) {
-        put_u32(cfg + 12 + 8 * i, ch_addr[i]); put_u32(cfg + 16 + 8 * i, ch_size[i]);
-      }
-      length = (uint16_t)(12u + 8u * ch_count);
-    } else {
-      for (unsigned i = 0; i < ch_count; ++i) put_u32(cfg + 8 + 4 * i, (uint32_t)(uintptr_t)ch_source[i]);
-      length = (uint16_t)(8u + 4u * ch_count);
-    }
+  if (!sent_config || config_dirty || (ch_count && (uint32_t)(now_ms - last_config_ms) >= 1000u)) {
+    uint8_t cfg[12 + 8 * 8];
+    uint16_t length = encode_config_payload(cfg);
     int ok = send_frame(EDT_TYPE_CONFIG, cfg, length);
     if (!sent_config) {
       if (!ok) return; // Retry CONFIG; never silently drop it at startup.
@@ -282,6 +344,14 @@ void edt_scope_task(uint32_t now_ms) {
     if (!ok && config_dirty) return;
     if (ok) config_dirty = 0;
     last_config_ms = now_ms;
+    last_rtt_cfg_try_ms = now_ms;
+  } else if (host_link == 0u && !rtt_cfg_sent &&
+             (uint32_t)(now_ms - last_rtt_cfg_try_ms) >= EDT_DISCOVERY_RTT_RETRY_MS) {
+    /* 发现阶段若 UART 悬空发成功但 RTT 缓冲瞬态满，单独按节拍补发 RTT CONFIG（不打扰 UART） */
+    uint8_t cfg[12 + 8 * 8];
+    uint16_t length = encode_config_payload(cfg);
+    (void)send_frame_link(1u, EDT_TYPE_CONFIG, cfg, length);
+    last_rtt_cfg_try_ms = now_ms;
   }
   if (!ch_count) return;
   uint32_t index = (uint32_t)(((uint64_t)(now_ms - start_ms) * rate_hz) / 1000u);

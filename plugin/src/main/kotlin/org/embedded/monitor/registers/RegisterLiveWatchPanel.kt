@@ -504,9 +504,11 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         // 监听底层引擎目标状态变化（halted 暂停时单次刷新，running 时恢复定时器）
         val listener: (String) -> Unit = { state ->
             UIUtil.invokeLaterIfNeeded {
+                if (disposed || project.isDisposed) return@invokeLaterIfNeeded
                 when (state) {
                     "halted" -> {
-                        refreshVisible()
+                        syncTimer()
+                        if (isShowing) refreshVisible()
                         updateStatusLabel()
                     }
                     "running" -> {
@@ -526,6 +528,7 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
 
     private fun updateStatusLabel() {
         UIUtil.invokeLaterIfNeeded {
+            if (disposed || project.isDisposed) return@invokeLaterIfNeeded
             val hasAuto = autoRefreshAll || autoRefreshPaths.isNotEmpty()
             if (hasAuto) {
                 val countText = if (autoRefreshAll) "可自动读取的展开项" else "${autoRefreshPaths.size} 项已勾选"
@@ -871,8 +874,8 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
 
         treeModel.reload()
         if (currentFilter.isNotEmpty()) {
-            // 搜索过滤时自动展开匹配项
-            for (i in 0 until tree.rowCount) {
+            // 搜索过滤时倒序展开所有匹配父节点（正序展开会动态增加 rowCount，漏展开后半部分）
+            for (i in tree.rowCount - 1 downTo 0) {
                 tree.expandRow(i)
             }
         }
@@ -963,11 +966,19 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         refreshTimer?.stop()
         refreshTimer = null
 
+        if (disposed || project.isDisposed) return
         val hasTargets = autoRefreshAll || autoRefreshPaths.isNotEmpty()
         if (!hasTargets) return
+        // 仅在引擎处于运行态时启动定时 MMIO 轮询，断连或暂停态禁止空转轮询风暴
+        if (agentService?.engineState != "running") return
 
         val interval = (1000 / autoRefreshFreq.coerceIn(1, 10)).coerceIn(100, 2000)
         refreshTimer = Timer(interval) {
+            if (disposed || project.isDisposed) {
+                refreshTimer?.stop()
+                refreshTimer = null
+                return@Timer
+            }
             refreshAuto()
         }.apply {
             isRepeats = true

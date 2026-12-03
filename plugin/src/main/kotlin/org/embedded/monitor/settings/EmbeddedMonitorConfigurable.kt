@@ -21,11 +21,11 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
 
     private val settings get() = EmbeddedMonitorSettings.getInstance(project)
 
-    private val agentPathField = JBTextField(360)
+    private val agentPathField = JBTextField(32)
     private val backendCombo = JComboBox(DefaultComboBoxModel(arrayOf("openocd", "probe-rs", "sim")))
-    private val chipTargetField = JBTextField(200)
-    private val openocdPathField = JBTextField(280)
-    private val scriptsDirField = JBTextField(280)
+    private val chipTargetField = JBTextField(24)
+    private val openocdPathField = JBTextField(28)
+    private val scriptsDirField = JBTextField(28)
     private val tclPortSpinner = javax.swing.JSpinner(javax.swing.SpinnerNumberModel(6666, 1, 65535, 1))
     private val probeSelector = ProbeSelector(project)
     private val attachOnlyCheck = JBCheckBox("attach-only：仅连接已运行的 OpenOCD（与 CLion 调试共存）", true)
@@ -43,7 +43,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         McpDebugPermission.WRITE to JBCheckBox("允许写入目标变量和求值（表达式可能调用目标函数）"),
     )
     private var loadedDebugPermissions = emptySet<McpDebugPermission>()
-    private val elfOverrideField = JBTextField(360)
+    private val elfOverrideField = JBTextField(32)
     private val elfAutoCheck = JBCheckBox("自动从 CLion 构建路径探测 ELF（CMake File API / 构建目录扫描）", true)
     private val detectedLabel = JBLabel("")
 
@@ -87,17 +87,19 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             .addComponent(JBLabel("本插件经 OpenOCD 的 Tcl RPC(6666) 读内存，不抢占调试器。断点/寄存器用 CLion 原生调试。"))
             .addComponent(JBLabel("（注意：CLion 默认禁用了 Tcl 端口，请务必在板级 .cfg 文件末尾添加一行「tcl_port 6666」）。"))
             .panel
-            applyFromSettings()
+        backendCombo.addActionListener { updateBackendFieldStates() }
+        applyFromSettings()
 
         // 扫描构建目录/CMake File API 是磁盘 IO，不能在 EDT 同步做（设置页卡顿）
         refreshDetectedLabelAsync()
-        backendCombo.addActionListener {
-            val isOcd = backendCombo.selectedItem == "openocd"
-            attachOnlyCheck.isEnabled = isOcd
-            tclPortSpinner.isEnabled = isOcd
-            chipTargetField.isEnabled = backendCombo.selectedItem == "probe-rs"
-        }
         return panel ?: JBLabel("设置初始化失败")
+    }
+
+    private fun updateBackendFieldStates() {
+        val isOcd = backendCombo.selectedItem == "openocd"
+        attachOnlyCheck.isEnabled = isOcd
+        tclPortSpinner.isEnabled = isOcd
+        chipTargetField.isEnabled = backendCombo.selectedItem == "probe-rs"
     }
 
     private fun detectCandidatesText(): String {
@@ -135,6 +137,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         loadDebugPermissions()
         elfOverrideField.text = s.elfOverride
         elfAutoCheck.isSelected = s.elfAuto
+        updateBackendFieldStates()
     }
 
     override fun isModified(): Boolean {

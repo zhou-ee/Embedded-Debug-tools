@@ -356,6 +356,7 @@ pub(crate) fn index_dwarf<'a>(
                     type_ref_resolved(&units, &unit_ranges, dref.unit_idx, &e)
                 });
 
+                let mut in_progress: HashMap<DieRef, usize> = HashMap::new();
                 let node = if let Some(tref) = type_die_ref {
                     build_type_node(
                         dwarf,
@@ -364,9 +365,11 @@ pub(crate) fn index_dwarf<'a>(
                         &global_type_defs,
                         &die_qualified_names,
                         &mut global_type_cache,
+                        &mut in_progress,
                         tref,
                         0,
                     )
+                    .map(|(n, _)| n)
                 } else {
                     None
                 };
@@ -519,13 +522,19 @@ fn static_address<'a>(
         return None;
     };
 
-    if let Some(&op) = rest.first() {
+    let mut trailing = rest;
+    if let Some(&op) = trailing.first() {
         if op == gimli::DW_OP_plus_uconst.0 {
-            let mut reader = gimli::EndianSlice::new(&rest[1..], endian);
-            if let Ok(off) = reader.read_uleb128() {
-                addr = addr.saturating_add(off);
-            }
+            let mut reader = gimli::EndianSlice::new(&trailing[1..], endian);
+            let off = reader.read_uleb128().ok()?;
+            addr = addr.checked_add(off)?;
+            trailing = reader.slice();
         }
+    }
+    // 尾部存在 DW_OP_stack_value / DW_OP_deref / DW_OP_piece 等指令说明表达式
+    // 不是静态存储地址（如 -O2 下的常量指针值），绝不能误当 RAM 变量地址
+    if !trailing.is_empty() {
+        return None;
     }
     Some(addr)
 }
@@ -643,6 +652,17 @@ fn die_name_resolved<'a>(
 }
 
 /// 递归构建类型节点（地址为相对 0 的偏移，最后由外层 rebase）。
+fn merge_cycle(a: Option<usize>, b: Option<usize>) -> Option<usize> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+/// 递归构建类型节点；返回 `(SymbolNode, cycle_depth)`。
+/// `cycle_depth` 表示构建过程中命中的最浅在途祖先深度：若 `< depth`，说明当前节点依赖
+/// 尚未完成的外层结构体占位（例如自引用链表 `Node *next`），**不得写入全局缓存**，
+/// 避免污染后续同类型指针变量（如 `Node *g_head`）。
 #[allow(clippy::too_many_arguments)]
 fn build_type_node<'a>(
     dwarf: &Dwarf<R<'a>>,
@@ -651,14 +671,15 @@ fn build_type_node<'a>(
     global_type_defs: &HashMap<String, DieRef>,
     die_qualified_names: &HashMap<DieRef, String>,
     cache: &mut HashMap<DieRef, SymbolNode>,
+    in_progress: &mut HashMap<DieRef, usize>,
     die_ref: DieRef,
     depth: usize,
-) -> Option<SymbolNode> {
+) -> Option<(SymbolNode, Option<usize>)> {
     if depth > MAX_DEPTH {
         return None;
     }
     if let Some(cached) = cache.get(&die_ref) {
-        return Some(cached.clone());
+        return Some((cached.clone(), None));
     }
 
     let unit = &units[die_ref.unit_idx];
@@ -681,6 +702,39 @@ fn build_type_node<'a>(
         .unwrap_or(0) as u32;
     let name = die_name_resolved(dwarf, units, unit_ranges, die_ref);
 
+    if let Some(&ancestor_depth) = in_progress.get(&die_ref) {
+        let type_name = die_qualified_names
+            .get(&die_ref)
+            .cloned()
+            .or(name)
+            .unwrap_or_else(|| {
+                if tag == gimli::DW_TAG_union_type {
+                    "union".into()
+                } else {
+                    "struct".into()
+                }
+            });
+        return Some((
+            SymbolNode {
+                name: String::new(),
+                type_name,
+                address: 0,
+                size: byte_size,
+                encoding: ValueEncoding::Composite,
+                is_pointer: false,
+                pointee_size: 0,
+                pointee_type: String::new(),
+                pointee_encoding: ValueEncoding::Unsigned,
+                enum_values: Vec::new(),
+                members: Vec::new(),
+                decl_file: None,
+                decl_line: None,
+            },
+            Some(ancestor_depth),
+        ));
+    }
+
+    let mut cycle_depth: Option<usize> = None;
     let node = match tag {
         gimli::DW_TAG_base_type => {
             let encoding = match entry.attr_value(gimli::DW_AT_encoding).ok().flatten() {
@@ -713,21 +767,22 @@ fn build_type_node<'a>(
         | gimli::DW_TAG_volatile_type
         | gimli::DW_TAG_restrict_type => {
             let tref_opt = type_ref_resolved(units, unit_ranges, die_ref.unit_idx, &entry);
-            let inner = tref_opt
-                .and_then(|tref| {
-                    build_type_node(
-                        dwarf,
-                        units,
-                        unit_ranges,
-                        global_type_defs,
-                        die_qualified_names,
-                        cache,
-                        tref,
-                        depth + 1,
-                    )
-                });
+            let inner = tref_opt.and_then(|tref| {
+                build_type_node(
+                    dwarf,
+                    units,
+                    unit_ranges,
+                    global_type_defs,
+                    die_qualified_names,
+                    cache,
+                    in_progress,
+                    tref,
+                    depth + 1,
+                )
+            });
             match inner {
-                Some(mut node) => {
+                Some((mut node, cyc)) => {
+                    cycle_depth = merge_cycle(cycle_depth, cyc);
                     if tag == gimli::DW_TAG_typedef {
                         if let Some(n) = die_qualified_names.get(&die_ref).cloned().or(name) {
                             node.type_name = n;
@@ -760,9 +815,11 @@ fn build_type_node<'a>(
                 }
             }
         }
-        gimli::DW_TAG_pointer_type | gimli::DW_TAG_reference_type | gimli::DW_TAG_rvalue_reference_type => {
-            let pointee = type_ref_resolved(units, unit_ranges, die_ref.unit_idx, &entry)
-                .and_then(|tref| {
+        gimli::DW_TAG_pointer_type
+        | gimli::DW_TAG_reference_type
+        | gimli::DW_TAG_rvalue_reference_type => {
+            let pointee =
+                type_ref_resolved(units, unit_ranges, die_ref.unit_idx, &entry).and_then(|tref| {
                     build_type_node(
                         dwarf,
                         units,
@@ -770,12 +827,16 @@ fn build_type_node<'a>(
                         global_type_defs,
                         die_qualified_names,
                         cache,
+                        in_progress,
                         tref,
                         depth + 1,
                     )
                 });
             let (ptype, psize, penc, members) = match pointee {
-                Some(p) => (p.type_name, p.size, p.encoding, p.members),
+                Some((p, cyc)) => {
+                    cycle_depth = merge_cycle(cycle_depth, cyc);
+                    (p.type_name, p.size, p.encoding, p.members)
+                }
                 None => ("void".into(), 0, ValueEncoding::Unsigned, Vec::new()),
             };
             Some(SymbolNode {
@@ -795,8 +856,8 @@ fn build_type_node<'a>(
             })
         }
         gimli::DW_TAG_array_type => {
-            let elem = type_ref_resolved(units, unit_ranges, die_ref.unit_idx, &entry)
-                .and_then(|tref| {
+            let (elem, cyc) =
+                type_ref_resolved(units, unit_ranges, die_ref.unit_idx, &entry).and_then(|tref| {
                     build_type_node(
                         dwarf,
                         units,
@@ -804,59 +865,18 @@ fn build_type_node<'a>(
                         global_type_defs,
                         die_qualified_names,
                         cache,
+                        in_progress,
                         tref,
                         depth + 1,
                     )
                 })?;
+            cycle_depth = merge_cycle(cycle_depth, cyc);
             let counts = array_counts(unit, &entry);
-            // 畸形 DWARF 防护：upper+1 / 多维计数相乘在 u64::MAX 附近会溢出
-            // （debug panic 杀 elf_load 线程、release 回绕出荒谬 size）。
-            // 溢出按"未知大小"处理（total_count=0 → size=0），展开上限不受影响
-            let total_count: u64 = if counts.is_empty() {
-                0
-            } else {
-                counts
-                    .iter()
-                    .try_fold(1u64, |acc, &c| acc.checked_mul(c))
-                    .unwrap_or(0)
-            };
-            let expand_count = total_count.min(MAX_ARRAY_EXPAND);
-            let total = if byte_size > 0 {
-                byte_size
-            } else {
-                // size 用真实元素数（饱和乘 + 结果钳到 u32）；截断只影响展开
-                (elem.size as u64)
-                    .saturating_mul(total_count)
-                    .min(u32::MAX as u64) as u32
-            };
-            let mut members = Vec::new();
-            for i in 0..expand_count {
-                let mut m = elem.clone();
-                m.name = format!("[{i}]");
-                let elem_offset = i * elem.size as u64;
-                shift_addresses(&mut m, elem_offset);
-                members.push(m);
+            let mut node = build_array_dimensions(&elem, &counts, MAX_ARRAY_EXPAND);
+            if byte_size > 0 {
+                node.size = byte_size;
             }
-            let type_suffix = if counts.is_empty() {
-                "[]".into()
-            } else {
-                counts.iter().map(|c| format!("[{c}]")).collect::<String>()
-            };
-            Some(SymbolNode {
-                name: String::new(),
-                type_name: format!("{}{}", elem.type_name, type_suffix),
-                address: 0,
-                size: total,
-                encoding: ValueEncoding::Composite,
-                is_pointer: false,
-                pointee_size: 0,
-                pointee_type: String::new(),
-                pointee_encoding: ValueEncoding::Unsigned,
-                enum_values: Vec::new(),
-                members,
-                decl_file: None,
-                decl_line: None,
-            })
+            Some(node)
         }
         gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type | gimli::DW_TAG_union_type => {
             let is_decl = matches!(
@@ -870,18 +890,21 @@ fn build_type_node<'a>(
                     .or_else(|| name.as_ref().and_then(|sn| global_type_defs.get(sn)));
                 if let Some(&def_ref) = target_def {
                     if def_ref != die_ref {
-                        if let Some(node) = build_type_node(
+                        if let Some((node, cyc)) = build_type_node(
                             dwarf,
                             units,
                             unit_ranges,
                             global_type_defs,
                             die_qualified_names,
                             cache,
+                            in_progress,
                             def_ref,
                             depth + 1,
                         ) {
-                            cache.insert(die_ref, node.clone());
-                            return Some(node);
+                            if cyc.is_none_or(|d| d >= depth) {
+                                cache.insert(die_ref, node.clone());
+                            }
+                            return Some((node, cyc.filter(|&d| d < depth)));
                         }
                     }
                 }
@@ -897,21 +920,24 @@ fn build_type_node<'a>(
                             "struct".into()
                         }
                     });
-                return Some(SymbolNode {
-                    name: String::new(),
-                    type_name: decl_name,
-                    address: 0,
-                    size: 0,
-                    encoding: ValueEncoding::Composite,
-                    is_pointer: false,
-                    pointee_size: 0,
-                    pointee_type: String::new(),
-                    pointee_encoding: ValueEncoding::Unsigned,
-                    enum_values: Vec::new(),
-                    members: Vec::new(),
-                    decl_file: None,
-                    decl_line: None,
-                });
+                return Some((
+                    SymbolNode {
+                        name: String::new(),
+                        type_name: decl_name,
+                        address: 0,
+                        size: 0,
+                        encoding: ValueEncoding::Composite,
+                        is_pointer: false,
+                        pointee_size: 0,
+                        pointee_type: String::new(),
+                        pointee_encoding: ValueEncoding::Unsigned,
+                        enum_values: Vec::new(),
+                        members: Vec::new(),
+                        decl_file: None,
+                        decl_line: None,
+                    },
+                    None,
+                ));
             }
 
             let type_name = die_qualified_names
@@ -925,34 +951,21 @@ fn build_type_node<'a>(
                         "struct".into()
                     }
                 });
-            cache.insert(
-                die_ref,
-                SymbolNode {
-                    name: String::new(),
-                    type_name: type_name.clone(),
-                    address: 0,
-                    size: byte_size,
-                    encoding: ValueEncoding::Composite,
-                    is_pointer: false,
-                    pointee_size: 0,
-                    pointee_type: String::new(),
-                    pointee_encoding: ValueEncoding::Unsigned,
-                    enum_values: Vec::new(),
-                    members: Vec::new(),
-                    decl_file: None,
-                    decl_line: None,
-                },
-            );
-            let members = collect_members(
+            in_progress.insert(die_ref, depth);
+            let (members, cyc) = collect_members(
                 dwarf,
                 units,
                 unit_ranges,
                 global_type_defs,
                 die_qualified_names,
                 cache,
+                in_progress,
                 die_ref,
                 depth,
-            ).unwrap_or_default();
+            )
+            .unwrap_or_default();
+            in_progress.remove(&die_ref);
+            cycle_depth = merge_cycle(cycle_depth, cyc);
             Some(SymbolNode {
                 name: String::new(),
                 type_name,
@@ -992,6 +1005,28 @@ fn build_type_node<'a>(
                     }
                 }
             }
+            let underlying_signed = type_ref_resolved(units, unit_ranges, die_ref.unit_idx, &entry)
+                .and_then(|tref| {
+                    let (n, cyc) = build_type_node(
+                        dwarf,
+                        units,
+                        unit_ranges,
+                        global_type_defs,
+                        die_qualified_names,
+                        cache,
+                        in_progress,
+                        tref,
+                        depth + 1,
+                    )?;
+                    cycle_depth = merge_cycle(cycle_depth, cyc);
+                    Some(n.encoding == ValueEncoding::Signed)
+                })
+                .unwrap_or(false);
+            let encoding = if underlying_signed || enum_values.iter().any(|(v, _)| *v < 0) {
+                ValueEncoding::Signed
+            } else {
+                ValueEncoding::Unsigned
+            };
             let type_name = die_qualified_names
                 .get(&die_ref)
                 .cloned()
@@ -1002,7 +1037,7 @@ fn build_type_node<'a>(
                 type_name,
                 address: 0,
                 size: byte_size.max(1),
-                encoding: ValueEncoding::Unsigned,
+                encoding,
                 is_pointer: false,
                 pointee_size: 0,
                 pointee_type: String::new(),
@@ -1016,18 +1051,20 @@ fn build_type_node<'a>(
         gimli::DW_TAG_subroutine_type => {
             let ret_type = type_ref_resolved(units, unit_ranges, die_ref.unit_idx, &entry)
                 .and_then(|tref| {
-                    build_type_node(
+                    let (n, cyc) = build_type_node(
                         dwarf,
                         units,
                         unit_ranges,
                         global_type_defs,
                         die_qualified_names,
                         cache,
+                        in_progress,
                         tref,
                         depth + 1,
-                    )
+                    )?;
+                    cycle_depth = merge_cycle(cycle_depth, cyc);
+                    Some(n.type_name)
                 })
-                .map(|n| n.type_name)
                 .unwrap_or_else(|| "void".into());
             Some(SymbolNode {
                 name: String::new(),
@@ -1063,26 +1100,31 @@ fn build_type_node<'a>(
             })
         }
         _ => {
-            type_ref_resolved(units, unit_ranges, die_ref.unit_idx, &entry)
-                .and_then(|tref| {
-                    build_type_node(
-                        dwarf,
-                        units,
-                        unit_ranges,
-                        global_type_defs,
-                        die_qualified_names,
-                        cache,
-                        tref,
-                        depth + 1,
-                    )
-                })
+            type_ref_resolved(units, unit_ranges, die_ref.unit_idx, &entry).and_then(|tref| {
+                let (n, cyc) = build_type_node(
+                    dwarf,
+                    units,
+                    unit_ranges,
+                    global_type_defs,
+                    die_qualified_names,
+                    cache,
+                    in_progress,
+                    tref,
+                    depth + 1,
+                )?;
+                cycle_depth = merge_cycle(cycle_depth, cyc);
+                Some(n)
+            })
         }
     };
 
     if let Some(n) = &node {
-        cache.insert(die_ref, n.clone());
+        // 仅当未依赖外层未完成祖先（cycle_depth >= depth 或 None）时写入缓存
+        if cycle_depth.is_none_or(|d| d >= depth) {
+            cache.insert(die_ref, n.clone());
+        }
     }
-    node
+    node.map(|n| (n, cycle_depth.filter(|&d| d < depth)))
 }
 
 /// 提取成员 DIE 的 DW_AT_type，支持沿 specification 追溯。
@@ -1115,10 +1157,12 @@ fn collect_members<'a>(
     global_type_defs: &HashMap<String, DieRef>,
     die_qualified_names: &HashMap<DieRef, String>,
     cache: &mut HashMap<DieRef, SymbolNode>,
+    in_progress: &mut HashMap<DieRef, usize>,
     die_ref: DieRef,
     depth: usize,
-) -> Option<Vec<SymbolNode>> {
+) -> Option<(Vec<SymbolNode>, Option<usize>)> {
     let mut members = Vec::new();
+    let mut cycle_depth: Option<usize> = None;
     let unit = &units[die_ref.unit_idx];
     let mut tree = unit.entries_tree(Some(die_ref.offset)).ok()?;
     let root = tree.root().ok()?;
@@ -1140,29 +1184,31 @@ fn collect_members<'a>(
             continue;
         }
 
-        let mem_offset = member_offset(entry);
+        let mem_offset = member_offset(&units[die_ref.unit_idx], entry);
         let Some(type_ref) = member_type_ref(units, unit_ranges, die_ref.unit_idx, entry) else {
             continue;
         };
-        let Some(mut node) = build_type_node(
+        let Some((mut node, cyc)) = build_type_node(
             dwarf,
             units,
             unit_ranges,
             global_type_defs,
             die_qualified_names,
             cache,
+            in_progress,
             type_ref,
             depth + 1,
         ) else {
             continue;
         };
+        cycle_depth = merge_cycle(cycle_depth, cyc);
 
         if tag == gimli::DW_TAG_inheritance {
             shift_addresses(&mut node, mem_offset);
             for m in node.members {
                 members.push(m);
                 if members.len() >= MAX_MEMBERS {
-                    return Some(members);
+                    return Some((members, cycle_depth));
                 }
             }
             continue;
@@ -1177,10 +1223,68 @@ fn collect_members<'a>(
             break;
         }
     }
-    Some(members)
+    Some((members, cycle_depth))
 }
 
-fn member_offset(entry: &Die<'_, '_>) -> u64 {
+/// 递归保留多维数组层级结构（如 `int[2][3]` 展开为 `[0]..[1]` 下各含 `[0]..[2]`），
+/// 同时按总预算上限封顶避免超大数组引发内存膨胀。
+fn build_array_dimensions(elem: &SymbolNode, counts: &[u64], budget: u64) -> SymbolNode {
+    if counts.is_empty() {
+        return SymbolNode {
+            name: String::new(),
+            type_name: format!("{}[]", elem.type_name),
+            address: 0,
+            size: 0,
+            encoding: ValueEncoding::Composite,
+            is_pointer: false,
+            pointee_size: 0,
+            pointee_type: String::new(),
+            pointee_encoding: ValueEncoding::Unsigned,
+            enum_values: Vec::new(),
+            members: Vec::new(),
+            decl_file: None,
+            decl_line: None,
+        };
+    }
+    let dim = counts[0];
+    let inner = if counts.len() == 1 {
+        elem.clone()
+    } else {
+        let per_sub_budget = budget.checked_div(dim).unwrap_or(1).max(1);
+        build_array_dimensions(elem, &counts[1..], per_sub_budget)
+    };
+    let expand_count = dim.min(budget);
+    let total = (inner.size as u64)
+        .saturating_mul(dim)
+        .min(u32::MAX as u64) as u32;
+    let mut members = Vec::with_capacity(expand_count as usize);
+    for i in 0..expand_count {
+        let mut m = inner.clone();
+        m.name = format!("[{i}]");
+        let elem_offset = i.saturating_mul(inner.size as u64);
+        shift_addresses(&mut m, elem_offset);
+        members.push(m);
+    }
+    let type_suffix: String = counts.iter().map(|c| format!("[{c}]")).collect();
+    SymbolNode {
+        name: String::new(),
+        type_name: format!("{}{}", elem.type_name, type_suffix),
+        address: 0,
+        size: total,
+        encoding: ValueEncoding::Composite,
+        is_pointer: false,
+        pointee_size: 0,
+        pointee_type: String::new(),
+        pointee_encoding: ValueEncoding::Unsigned,
+        enum_values: Vec::new(),
+        members,
+        decl_file: None,
+        decl_line: None,
+    }
+}
+
+fn member_offset(unit: &Unit<R<'_>>, entry: &Die<'_, '_>) -> u64 {
+    let _ = unit;
     if let Ok(Some(attr)) = entry.attr_value(gimli::DW_AT_data_member_location) {
         if let Some(v) = attr.udata_value() {
             return v;
@@ -1189,12 +1293,12 @@ fn member_offset(entry: &Die<'_, '_>) -> u64 {
             return v as u64;
         }
         if let AttributeValue::Exprloc(expr) = attr {
+            let endian = expr.0.endian();
             let bytes = expr.0.slice();
             if !bytes.is_empty() {
                 let op = bytes[0];
                 if op == gimli::DW_OP_plus_uconst.0 {
-                    let slice = &bytes[1..];
-                    let mut reader = gimli::EndianSlice::new(slice, gimli::RunTimeEndian::Little);
+                    let mut reader = gimli::EndianSlice::new(&bytes[1..], endian);
                     if let Ok(val) = reader.read_uleb128() {
                         return val;
                     }
@@ -1203,17 +1307,28 @@ fn member_offset(entry: &Die<'_, '_>) -> u64 {
                 } else if op == gimli::DW_OP_const1u.0 && bytes.len() >= 2 {
                     return bytes[1] as u64;
                 } else if op == gimli::DW_OP_const2u.0 && bytes.len() >= 3 {
-                    return u16::from_le_bytes([bytes[1], bytes[2]]) as u64;
+                    let mut reader = gimli::EndianSlice::new(&bytes[1..3], endian);
+                    if let Ok(val) = reader.read_u16() {
+                        return u64::from(val);
+                    }
                 } else if op == gimli::DW_OP_const4u.0 && bytes.len() >= 5 {
-                    return u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as u64;
+                    let mut reader = gimli::EndianSlice::new(&bytes[1..5], endian);
+                    if let Ok(val) = reader.read_u32() {
+                        return u64::from(val);
+                    }
                 } else if op == gimli::DW_OP_constu.0 {
-                    let slice = &bytes[1..];
-                    let mut reader = gimli::EndianSlice::new(slice, gimli::RunTimeEndian::Little);
+                    let mut reader = gimli::EndianSlice::new(&bytes[1..], endian);
                     if let Ok(val) = reader.read_uleb128() {
                         return val;
                     }
                 }
             }
+        }
+    }
+    // DWARF 4/5 位域偏移：DW_AT_data_bit_offset 折算到包含该位域的字节偏移
+    if let Ok(Some(attr)) = entry.attr_value(gimli::DW_AT_data_bit_offset) {
+        if let Some(bits) = attr.udata_value() {
+            return bits / 8;
         }
     }
     0
@@ -1262,7 +1377,7 @@ fn shift_addresses(node: &mut SymbolNode, offset: u64) {
 /// 顶层变量：把相对偏移改为绝对地址。
 /// 指针的子成员地址代表其指向对象内部的相对偏移，不被指针自身的变量绝对地址污染。
 pub(crate) fn rebase_addresses(node: &mut SymbolNode, base: u64) {
-    node.address += base;
+    node.address = node.address.saturating_add(base);
     if !node.is_pointer {
         for m in &mut node.members {
             rebase_addresses(m, base);

@@ -122,8 +122,11 @@ class RegisterLiveWatchTest {
         val pNode = org.embedded.monitor.registers.RegisterLiveWatchPanel.PeripheralTreeNode(p)
         val tree = javax.swing.JTree()
         val rendererField = panel.javaClass.getDeclaredFields().firstOrNull { it.type.name.contains("RegisterTreeCellRenderer") }
-        // 销毁 panel
+        // 销毁 panel 后 syncTimer 不得重启定时器
         com.intellij.openapi.util.Disposer.dispose(panel)
+        panel.syncTimer()
+        val timerField = panel.javaClass.getDeclaredField("refreshTimer").apply { isAccessible = true }
+        assertTrue("Disposed panel must not recreate refreshTimer", timerField.get(panel) == null)
     }
 }
 

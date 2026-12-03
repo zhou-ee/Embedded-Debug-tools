@@ -100,41 +100,49 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
         var scopeSerialBaud: Int = 921600,
     )
 
+    private val stateLock = Any()
     private var state = State()
 
-    override fun getState(): State = state
-    override fun loadState(s: State) {
-        state = s
+    private fun copyState(src: State): State = src.copy(
+        registerAutoRefreshPaths = src.registerAutoRefreshPaths.toMutableSet(),
+        watchItems = src.watchItems.mapTo(mutableListOf()) { it.copy() },
+        tuningItems = src.tuningItems.mapTo(mutableListOf()) { it.copy() },
+        scopeChannels = src.scopeChannels.mapTo(mutableListOf()) { it.copy() },
+    )
+
+    override fun getState(): State = synchronized(stateLock) { copyState(state) }
+    override fun loadState(s: State) = synchronized(stateLock) {
+        state = copyState(s)
     }
 
-    val agentPath: String get() = state.agentPath
-    val backend: String get() = state.backend
-    val chipTarget: String get() = state.chipTarget
-    val openocdPath: String get() = state.openocdPath
-    val scriptsDir: String get() = state.scriptsDir
-    val tclPort: Int get() = state.tclPort
-    val probeSerial: String get() = state.probeSerial
-    val attachOnly: Boolean get() = state.attachOnly
-    val autoStartWithDebug: Boolean get() = state.autoStartWithDebug
-    val autoSwitchBackendOnDebug: Boolean get() = state.autoSwitchBackendOnDebug
-    val pausePollingOnBreakpoint: Boolean get() = state.pausePollingOnBreakpoint
-    val scopeSource: String get() = state.scopeSource
-    val scopeSerialPort: String get() = state.scopeSerialPort
-    val scopeSerialBaud: Int get() = state.scopeSerialBaud
-    fun setScopeSource(v: String) { state.scopeSource = v }
-    fun setScopeSerialPort(v: String) { state.scopeSerialPort = v }
-    fun setScopeSerialBaud(v: Int) { state.scopeSerialBaud = v }
-    val speedHz: Int get() = state.speedHz
-    fun scopeFrequency(source: String = scopeSource): Double {
+    val agentPath: String get() = synchronized(stateLock) { state.agentPath }
+    val backend: String get() = synchronized(stateLock) { state.backend }
+    val chipTarget: String get() = synchronized(stateLock) { state.chipTarget }
+    val openocdPath: String get() = synchronized(stateLock) { state.openocdPath }
+    val scriptsDir: String get() = synchronized(stateLock) { state.scriptsDir }
+    val tclPort: Int get() = synchronized(stateLock) { state.tclPort }
+    val probeSerial: String get() = synchronized(stateLock) { state.probeSerial }
+    val attachOnly: Boolean get() = synchronized(stateLock) { state.attachOnly }
+    val autoStartWithDebug: Boolean get() = synchronized(stateLock) { state.autoStartWithDebug }
+    val autoSwitchBackendOnDebug: Boolean get() = synchronized(stateLock) { state.autoSwitchBackendOnDebug }
+    val pausePollingOnBreakpoint: Boolean get() = synchronized(stateLock) { state.pausePollingOnBreakpoint }
+    val scopeSource: String get() = synchronized(stateLock) { state.scopeSource }
+    val scopeSerialPort: String get() = synchronized(stateLock) { state.scopeSerialPort }
+    val scopeSerialBaud: Int get() = synchronized(stateLock) { state.scopeSerialBaud }
+    fun setScopeSource(v: String) = synchronized(stateLock) { state.scopeSource = v }
+    fun setScopeSerialPort(v: String) = synchronized(stateLock) { state.scopeSerialPort = v }
+    fun setScopeSerialBaud(v: Int) = synchronized(stateLock) { state.scopeSerialBaud = v }
+    val speedHz: Int get() = synchronized(stateLock) { state.speedHz }
+    fun scopeFrequency(source: String = scopeSource): Double = synchronized(stateLock) {
         val saved = when (source) {
             "rtt" -> state.scopeRttFreqHz
             "uart" -> state.scopeUartFreqHz
             else -> state.scopeSwdFreqHz
         }
-        return scopeFrequencyForSource(saved.takeIf { it.isFinite() && it > 0 } ?: state.scopeFreqHz, source)
+        scopeFrequencyForSource(saved.takeIf { it.isFinite() && it > 0 } ?: state.scopeFreqHz, source)
     }
 
-    fun setScopeFrequency(source: String, freq: Double) {
+    fun setScopeFrequency(source: String, freq: Double) = synchronized(stateLock) {
         val normalized = scopeFrequencyForSource(freq, source)
         when (source) {
             "rtt" -> state.scopeRttFreqHz = normalized
@@ -142,18 +150,18 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
             else -> state.scopeSwdFreqHz = normalized
         }
     }
-    val elfOverride: String get() = state.elfOverride
-    val elfAuto: Boolean get() = state.elfAuto
-    val svdPath: String get() = state.svdPath
-    val registerRefreshFreq: Int get() = state.registerRefreshFreq
-    val registerAutoRefreshAll: Boolean get() = state.registerAutoRefreshAll
-    val registerAutoRefreshPaths: MutableSet<String> get() = state.registerAutoRefreshPaths
-    val watchRefreshFreq: Int get() = snapWatchFreq(state.watchRefreshFreq)
-    val watchItems: MutableList<PersistedWatchItem> get() = state.watchItems
-    val tuningItems: MutableList<PersistedTuningItem> get() = state.tuningItems
-    val scopeChannels: MutableList<PersistedScopeChannel> get() = state.scopeChannels
+    val elfOverride: String get() = synchronized(stateLock) { state.elfOverride }
+    val elfAuto: Boolean get() = synchronized(stateLock) { state.elfAuto }
+    val svdPath: String get() = synchronized(stateLock) { state.svdPath }
+    val registerRefreshFreq: Int get() = synchronized(stateLock) { state.registerRefreshFreq }
+    val registerAutoRefreshAll: Boolean get() = synchronized(stateLock) { state.registerAutoRefreshAll }
+    val registerAutoRefreshPaths: MutableSet<String> get() = synchronized(stateLock) { state.registerAutoRefreshPaths }
+    val watchRefreshFreq: Int get() = synchronized(stateLock) { snapWatchFreq(state.watchRefreshFreq) }
+    val watchItems: MutableList<PersistedWatchItem> get() = synchronized(stateLock) { state.watchItems }
+    val tuningItems: MutableList<PersistedTuningItem> get() = synchronized(stateLock) { state.tuningItems }
+    val scopeChannels: MutableList<PersistedScopeChannel> get() = synchronized(stateLock) { state.scopeChannels }
 
-    fun update(block: (State) -> Unit) {
+    fun update(block: (State) -> Unit) = synchronized(stateLock) {
         block(state)
     }
 

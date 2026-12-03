@@ -1,5 +1,7 @@
 package org.embedded.monitor.cmake
 
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectRootManager
@@ -104,7 +106,14 @@ object ChipAutoResolver {
     private fun contentRoots(project: Project): List<File> {
         val roots = ArrayList<File>()
         try {
-            ProjectRootManager.getInstance(project).contentRoots.forEach { roots.add(File(it.path)) }
+            val vfsRoots = if (ApplicationManager.getApplication() != null) {
+                ReadAction.compute<Array<com.intellij.openapi.vfs.VirtualFile>, RuntimeException> {
+                    ProjectRootManager.getInstance(project).contentRoots
+                }
+            } else {
+                ProjectRootManager.getInstance(project).contentRoots
+            }
+            vfsRoots.forEach { roots.add(File(it.path)) }
         } catch (_: Exception) {}
         project.basePath?.let { roots.add(File(it)) }
         return roots.distinctBy { it.canonicalPath }

@@ -424,7 +424,7 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
                     }
                 }
                 colored.append(
-                    "  ⏱ 实时@0x%s".format(java.util.Locale.ROOT, data.entry.address),
+                    "  ⏱ 实时@0x%08X".format(java.util.Locale.ROOT, data.entry.address),
                     SimpleTextAttributes.GRAYED_ATTRIBUTES,
                 )
             }
@@ -432,7 +432,7 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
                 "${data.fullPath} · 等待固件符号同步"
             } else if (data.isTop) {
                 "${data.expr} · 由 CLion 原生调试器求值（复用 IDE 的 GDB）；" +
-                    if (data.entry.address >= 0x1000L) "已升级为固定地址实时监视，运行时持续读取 0x%s，下次断点自动重求值地址"
+                    if (data.entry.address >= 0x1000L) "已升级为固定地址实时监视，运行时持续读取 0x%08X，下次断点自动重求值地址"
                         .format(java.util.Locale.ROOT, data.entry.address)
                     else "仅断点暂停时刷新；结构体/指针类结果可展开"
             } else {
@@ -559,11 +559,17 @@ class LiveWatchPanel(
         addMouseListener(object : java.awt.event.MouseAdapter() {
             override fun mouseClicked(e: java.awt.event.MouseEvent) {
                 if (service.dwtWatchpoints.isEmpty()) return
-                if (service.clearAllDwtWatchpoints()) {
-                    service.resumeTarget()
-                    service.notify("已清除全部 DWT 数据观察点，目标机恢复运行", com.intellij.notification.NotificationType.INFORMATION)
+                service.clearAllDwtWatchpointsAsync().whenComplete { ok, _ ->
+                    if (ok == true) {
+                        service.resumeTargetAsync()
+                        service.notify("已清除全部 DWT 数据观察点，目标机恢复运行", com.intellij.notification.NotificationType.INFORMATION)
+                    }
+                    UIUtil.invokeLaterIfNeeded {
+                        if (!project.isDisposed && !Disposer.isDisposed(this@LiveWatchPanel)) {
+                            updateDwtControls()
+                        }
+                    }
                 }
-                updateDwtControls()
             }
         })
     }
@@ -572,18 +578,24 @@ class LiveWatchPanel(
         toolTipText = "清除全部 DWT 数据观察点（恢复自由运行）"
         isVisible = false
         addActionListener {
-            if (service.clearAllDwtWatchpoints()) {
-                service.resumeTarget()
-                service.notify("已清除全部 DWT 数据观察点，目标机恢复运行", com.intellij.notification.NotificationType.INFORMATION)
+            service.clearAllDwtWatchpointsAsync().whenComplete { ok, _ ->
+                if (ok == true) {
+                    service.resumeTargetAsync()
+                    service.notify("已清除全部 DWT 数据观察点，目标机恢复运行", com.intellij.notification.NotificationType.INFORMATION)
+                }
+                UIUtil.invokeLaterIfNeeded {
+                    if (!project.isDisposed && !Disposer.isDisposed(this@LiveWatchPanel)) {
+                        updateDwtControls()
+                    }
+                }
             }
-            updateDwtControls()
         }
     }
     private val dwtResumeButton = JButton("继续运行").apply {
         font = JBFont.small()
         toolTipText = "恢复目标机运行（观察点命中后）"
         isVisible = false
-        addActionListener { service.resumeTarget() }
+        addActionListener { service.resumeTargetAsync() }
     }
     private val statusLabel = JBLabel("就绪")
 
@@ -771,45 +783,49 @@ class LiveWatchPanel(
                 } ?: return
                 node.evalExpandInFlight = true
                 ApplicationManager.getApplication().executeOnPooledThread {
-                    if (com.intellij.openapi.util.Disposer.isDisposed(this@LiveWatchPanel)) {
-                        node.evalExpandInFlight = false
-                        return@executeOnPooledThread
-                    }
-                    val kids = service.computeEvalChildren(xv).orEmpty()
-                    val built = kids.mapNotNull { (name, childX) ->
-                        val pres = org.embedded.monitor.agent.ClionEvalBridge.capturePresentation(
-                            childX as com.intellij.xdebugger.frame.XValue,
-                        )
-                        if (pres == null) return@mapNotNull null
-                        LiveWatchTreeNode(
-                            WatchNodeData(
-                                entryId = binding.entryId,
-                                expr = name,
-                                node = org.embedded.monitor.agent.SymbolNode(
-                                    name = name,
-                                    typeName = pres.typeText ?: "",
-                                    address = 0,
-                                    size = 0,
-                                    encoding = "eval",
-                                ),
-                                fullPath = "${binding.fullPath}.$name",
-                                isTop = false,
-                                autoRefresh = false,
-                                entry = binding.entry,
+                    var built: List<LiveWatchTreeNode> = emptyList()
+                    try {
+                        if (com.intellij.openapi.util.Disposer.isDisposed(this@LiveWatchPanel)) return@executeOnPooledThread
+                        val kids = service.computeEvalChildren(xv).orEmpty()
+                        built = kids.mapNotNull { (name, childX) ->
+                            val pres = org.embedded.monitor.agent.ClionEvalBridge.capturePresentation(
+                                childX as com.intellij.xdebugger.frame.XValue,
                             )
-                        ).apply {
-                            evalXValue = childX
-                            evalValueText = pres.valueText
-                            evalTypeText = pres.typeText
-                            evalHasChildren = pres.hasChildren
+                            if (pres == null) return@mapNotNull null
+                            LiveWatchTreeNode(
+                                WatchNodeData(
+                                    entryId = binding.entryId,
+                                    expr = name,
+                                    node = org.embedded.monitor.agent.SymbolNode(
+                                        name = name,
+                                        typeName = pres.typeText ?: "",
+                                        address = 0,
+                                        size = 0,
+                                        encoding = "eval",
+                                    ),
+                                    fullPath = "${binding.fullPath}.$name",
+                                    isTop = false,
+                                    autoRefresh = false,
+                                    entry = binding.entry,
+                                )
+                            ).apply {
+                                evalXValue = childX
+                                evalValueText = pres.valueText
+                                evalTypeText = pres.typeText
+                                evalHasChildren = pres.hasChildren
+                            }
                         }
-                    }
-                    com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
-                        if (node.data.entry === binding.entry) node.evalExpandInFlight = false
-                        if (Disposer.isDisposed(this@LiveWatchPanel) || !hasCurrentBinding(node, binding)) {
-                            return@invokeLaterIfNeeded
+                    } finally {
+                        com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
+                            if (node.data.entry === binding.entry) node.evalExpandInFlight = false
+                            if (Disposer.isDisposed(this@LiveWatchPanel) || !hasCurrentBinding(node, binding)) {
+                                return@invokeLaterIfNeeded
+                            }
+                            if (node.evalXValue !== xv && !(node.data.isTop && binding.entry.evalXValue === xv)) {
+                                return@invokeLaterIfNeeded
+                            }
+                            built.forEach { treeModel.insertNodeInto(it, node, node.childCount) }
                         }
-                        built.forEach { treeModel.insertNodeInto(it, node, node.childCount) }
                     }
                 }
             }
@@ -1046,9 +1062,18 @@ class LiveWatchPanel(
             for (i in 0 until rootNode.childCount) {
                 val node = rootNode.getChildAt(i) as LiveWatchTreeNode
                 val item = node.data.entry
-                if (item.evalOnly && node.evalXValue == null && item.evalXValue != null) {
+                if (item.evalOnly && node.evalXValue !== item.evalXValue) {
                     node.evalXValue = item.evalXValue
                     node.evalHasChildren = item.evalHasChildren
+                    node.evalExpandInFlight = false
+                    // 新断点刷新了求值句柄：清除旧的 GDB 懒展开子项，确保再次展开时拉取最新成员值
+                    if (node.data.node.members.isEmpty() && node.childCount > 0 &&
+                        (node.getChildAt(0) as? LiveWatchTreeNode)?.evalXValue != null
+                    ) {
+                        while (node.childCount > 0) {
+                            treeModel.removeNodeFromParent(node.getChildAt(node.childCount - 1) as javax.swing.tree.MutableTreeNode)
+                        }
+                    }
                     treeModel.nodeChanged(node)
                 }
             }
@@ -1251,7 +1276,7 @@ class LiveWatchPanel(
         val epoch = service.watchBindingEpoch
         val fmtOverride = service.watchFormatOverride(fullPath)
         val currentBytes = treeNode.cachedBytes
-        val currentVal = if (currentBytes != null) WatchValueFormatter.formatNativeValue(treeNode.data.node, currentBytes, fmtOverride) else ""
+        val currentVal = if (currentBytes != null) WatchValueFormatter.formatEditableValue(treeNode.data.node, currentBytes, fmtOverride) else ""
 
         val input = Messages.showInputDialog(
             project,
@@ -1446,8 +1471,15 @@ class LiveWatchPanel(
                     val label = treeNode.data.fullPath
                     val formatOverride = service.watchFormatOverride(label)
                     val effectiveEnc = WatchValueFormatter.effectiveEncoding(treeNode.data.node, formatOverride)
-                    val added = service.addScopeVariable(label, physicalAddr, treeNode.size, effectiveEnc,
-                        formatOverride = formatOverride != null, declarationFile = binding.entry.declarationFile)
+                    // 指针数组视图（*ptr[N][i]）或 CLion 求值升级项无法静态走符号链解析，必须以当前解析出的物理地址绑定
+                    val useFixedAddress = binding.entry.evalOnly ||
+                        (binding.entry.expr.startsWith("*") && binding.entry.expr.endsWith("]"))
+                    val added = service.addScopeVariable(
+                        label, physicalAddr, treeNode.size, effectiveEnc,
+                        fixedAddress = useFixedAddress,
+                        formatOverride = formatOverride != null,
+                        declarationFile = binding.entry.declarationFile,
+                    )
                     if (added == null) {
                         service.notify("该地址已在示波通道列表中", com.intellij.notification.NotificationType.INFORMATION)
                     } else {
@@ -1471,31 +1503,45 @@ class LiveWatchPanel(
                     icon = AllIcons.Actions.GC
                     addActionListener {
                         if (!hasCurrentBinding(treeNode, binding)) return@addActionListener
-                    val rest = service.dwtWatchpoints.filter { it != physicalAddr }
-                        if (service.setDwtWatchpoints(rest)) {
-                            service.notify("已清除「${treeNode.data.fullPath}」的 DWT 数据观察点", com.intellij.notification.NotificationType.INFORMATION)
+                        val rest = service.dwtWatchpoints.filter { it != physicalAddr }
+                        val fullPath = treeNode.data.fullPath
+                        service.setDwtWatchpointsAsync(rest).whenComplete { ok, _ ->
+                            if (ok == true) {
+                                service.notify("已清除「$fullPath」的 DWT 数据观察点", com.intellij.notification.NotificationType.INFORMATION)
+                            }
+                            UIUtil.invokeLaterIfNeeded {
+                                if (!project.isDisposed && !Disposer.isDisposed(this@LiveWatchPanel)) {
+                                    updateDwtControls()
+                                }
+                            }
                         }
-                        updateDwtControls()
                     }
                 })
             } else {
                 menu.add(JMenuItem("添加数据观察点（DWT，读写访问即停）").apply {
                     icon = AllIcons.General.Locate
-                    if (service.dwtWatchpoints.size >= 4) {
+                    if (service.dwtWatchpoints.size >= 8) {
                         isEnabled = false
                         toolTipText = "DWT 比较器最多 8 个（以芯片 DWT 比较器数量为准），请先清除部分观察点"
                     }
                     addActionListener {
                         if (!hasCurrentBinding(treeNode, binding)) return@addActionListener
-                        if (service.armDwtWatchpoint(physicalAddr, treeNode.data.fullPath)) {
-                            service.notify(
-                                "已武装 DWT 数据观察点「${treeNode.data.fullPath}」@ 0x%08X（读写访问即停机）".format(Locale.ROOT, physicalAddr),
-                                com.intellij.notification.NotificationType.INFORMATION,
-                            )
-                        } else {
-                            service.notify("DWT 观察点武装失败（引擎未连接或超出 4 个）", com.intellij.notification.NotificationType.WARNING)
+                        val fullPath = treeNode.data.fullPath
+                        service.armDwtWatchpointAsync(physicalAddr, fullPath).whenComplete { ok, _ ->
+                            if (ok == true) {
+                                service.notify(
+                                    "已武装 DWT 数据观察点「$fullPath」@ 0x%08X（读写访问即停机）".format(Locale.ROOT, physicalAddr),
+                                    com.intellij.notification.NotificationType.INFORMATION,
+                                )
+                            } else {
+                                service.notify("DWT 观察点武装失败（引擎未连接或超出芯片比较器上限）", com.intellij.notification.NotificationType.WARNING)
+                            }
+                            UIUtil.invokeLaterIfNeeded {
+                                if (!project.isDisposed && !Disposer.isDisposed(this@LiveWatchPanel)) {
+                                    updateDwtControls()
+                                }
+                            }
                         }
-                        updateDwtControls()
                     }
                 })
             }

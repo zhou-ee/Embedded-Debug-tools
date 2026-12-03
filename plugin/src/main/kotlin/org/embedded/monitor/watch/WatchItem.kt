@@ -11,32 +11,32 @@ import java.util.concurrent.atomic.AtomicLong
 data class WatchItem(
     val id: String,
     val expr: String,
-    var address: Long,
-    var size: Int,
+    @Volatile var address: Long,
+    @Volatile var size: Int,
     /** elf-info ValueEncoding：unsigned/signed/float/bool/pointer/composite */
-    var encoding: String,
-    var typeName: String,
-    var autoRefresh: Boolean = true,
-    @Transient var lastBytes: ByteArray? = null,
-    @Transient var halted: Boolean = false,
+    @Volatile var encoding: String,
+    @Volatile var typeName: String,
+    @Volatile var autoRefresh: Boolean = true,
+    @Transient @Volatile var lastBytes: ByteArray? = null,
+    @Transient @Volatile var halted: Boolean = false,
 ) {
-    var node: SymbolNode? = null
-    var declarationFile: String? = null
-    var bindingIssue: String? = null
+    @Volatile var node: SymbolNode? = null
+    @Volatile var declarationFile: String? = null
+    @Volatile var bindingIssue: String? = null
 
     /** CLion 求值型监视：无法解析为内存地址的 C 表达式（强转/函数调用等），
      *  由 CLion 原生调试器（XDebuggerEvaluator，即 IDE 自己的 GDB）在断点暂停时求值。
      *  无地址、不参与 watch 内存目标下发（doPushWatchTargets 的地址过滤天然排除）。 */
-    var evalOnly: Boolean = false
+    @Volatile var evalOnly: Boolean = false
 
     /** 最近一次 CLion 求值结果文本（null = 尚未求值）。 */
-    @Transient var evalValue: String? = null
+    @Transient @Volatile var evalValue: String? = null
 
     /** 最近一次求值返回的平台 XValue（供树懒展开子项；@Transient 不参与序列化）。 */
-    @Transient var evalXValue: Any? = null
+    @Transient @Volatile var evalXValue: Any? = null
 
     /** 求值结果是否可能有子项（结构体/指针 true；来自呈现捕获 hasChildren；未知默认 true）。 */
-    @Transient var evalHasChildren: Boolean = true
+    @Transient @Volatile var evalHasChildren: Boolean = true
 
     constructor(
         id: String,
@@ -257,6 +257,34 @@ object WatchValueFormatter {
             System.arraycopy(bytes, 0, padded, 0, bytes.size)
             padded
         } else bytes
+        return when (fmt) {
+            ValueFormat.I8 -> safeBytes[0].toInt().toString()
+            ValueFormat.U8 -> (safeBytes[0].toInt() and 0xFF).toString()
+            ValueFormat.I16 -> ByteBuffer.wrap(safeBytes).order(ByteOrder.LITTLE_ENDIAN).short.toString()
+            ValueFormat.U16 -> ByteBuffer.wrap(safeBytes).order(ByteOrder.LITTLE_ENDIAN).short.let { (it.toInt() and 0xFFFF).toString() }
+            ValueFormat.I32 -> ByteBuffer.wrap(safeBytes).order(ByteOrder.LITTLE_ENDIAN).int.toString()
+            ValueFormat.U32 -> ByteBuffer.wrap(safeBytes).order(ByteOrder.LITTLE_ENDIAN).int.let { (it.toLong() and 0xFFFFFFFFL).toString() }
+            ValueFormat.I64 -> ByteBuffer.wrap(safeBytes).order(ByteOrder.LITTLE_ENDIAN).long.toString()
+            ValueFormat.U64 -> ByteBuffer.wrap(safeBytes).order(ByteOrder.LITTLE_ENDIAN).long.let { java.lang.Long.toUnsignedString(it) }
+            ValueFormat.F32 -> fmt.decode(safeBytes).toString()
+            ValueFormat.F64 -> decoder64(fmt, safeBytes).toString()
+        }
+    }
+
+    /** 生成可被 [encodeValue] 无损回解析的纯数值文本（预填到“修改值”对话框，避免带字符转义或枚举名导致写回失败）。 */
+    fun formatEditableValue(node: SymbolNode, bytes: ByteArray, formatOverride: String? = null): String {
+        if (bytes.isEmpty()) return ""
+        if (formatOverride != null && !node.isCompositeNode()) {
+            return formatWithOverride(bytes, node.size, formatOverride)
+        }
+        if (node.isPointer || node.encoding.equals("pointer", ignoreCase = true)) {
+            return formatPointer(bytes, bytes.size)
+        }
+        if (node.encoding.equals("bool", ignoreCase = true)) {
+            return if ((bytes[0].toInt() and 0xFF) != 0) "true" else "false"
+        }
+        val fmt = ValueFormat.fromEncoding(node.encoding, node.size)
+        val safeBytes = padBytes(bytes, fmt.byteSize)
         return when (fmt) {
             ValueFormat.I8 -> safeBytes[0].toInt().toString()
             ValueFormat.U8 -> (safeBytes[0].toInt() and 0xFF).toString()

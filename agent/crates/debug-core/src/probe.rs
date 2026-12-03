@@ -45,8 +45,7 @@ pub fn list_probes() -> Vec<ProbeInfo> {
 pub fn open_first_available(serial_filter: Option<&str>) -> Result<(probe_rs::probe::Probe, String), String> {
     let lister = Lister::new();
     let mut probes = lister.list_all();
-    if let Some(want) = serial_filter {
-        let want = want.trim();
+    if let Some(want) = serial_filter.map(str::trim).filter(|s| !s.is_empty()) {
         probes.retain(|p| p.serial_number.as_deref() == Some(want));
         if probes.is_empty() {
             return Err(format!("未找到序列号为 {want} 的调试探针（已连接探针列表见 list_probes）"));

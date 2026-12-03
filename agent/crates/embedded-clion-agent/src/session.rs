@@ -7,7 +7,7 @@
 
 use crate::elfcache::ElfCache;
 use crate::protocol::{event, parse_request, response_err, response_ok, Request};
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use debug_core::probe;
 use debug_core::{BackendKind, ConnectParams, TargetState};
 use elf_info::ElfIndex;
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +30,20 @@ const SCOPE_PERF_TIMEOUT: Duration = Duration::from_secs(2);
 /// 单行请求长度上限：超限视为协议错误并断开。elf_load 的变量树下发由
 /// agent → 插件方向承载，上行请求（targets 列表等）远小于此值
 const MAX_LINE_LEN: usize = 4 * 1024 * 1024;
+/// 握手首行读超时：防止本机误连/扫描占住 serve_one 饿死真实客户端
+const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// 有界 writer 通道容量及遥测高水位：客户端消费缓慢时丢弃遥测帧、保留 RPC 响应与状态事件容量
+const WRITER_CHANNEL_CAPACITY: usize = 4096;
+const WRITER_TELEMETRY_HIGH_WATER: usize = 2048;
+/// 异步 ELF 查询并发上限：避免客户端高频请求导致线程无界增长
+const MAX_ELF_QUERIES: usize = 4;
+/// Watch / Scope 目标数量与单目标/总字节上限：阻止巨额目标绕过 MAX_BLOCK_BYTES
+const MAX_WATCH_TARGETS: usize = 512;
+const MAX_WATCH_TARGET_BYTES: u64 = bandwidth::MAX_BLOCK_BYTES;
+const MAX_WATCH_TOTAL_BYTES: u64 = 128 * 1024;
+const MAX_SCOPE_TARGETS: usize = 64;
+const MAX_SCOPE_TARGET_BYTES: u64 = 64;
+const MAX_SCOPE_TOTAL_BYTES: u64 = 4096;
 /// 引擎收尾（清 DWT/断点、resume、断开 probe）的等待上限
 const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
 /// 僵尸泵线程的再等待上限（engine_connect 拉起新引擎前）。8s + 3s = 11s，
@@ -85,6 +99,7 @@ pub struct Session {
     watch_freq: Mutex<Option<f64>>,
     scope_freq: Mutex<Option<f64>>,
     scope_perf_in_flight: Arc<AtomicBool>,
+    elf_queries_in_flight: Arc<AtomicUsize>,
     watch_targets: Mutex<Option<Vec<MemTarget>>>,
     scope_targets: Mutex<Option<(Vec<ScopeTarget>, Option<u64>)>>,
     /// 用户武装的 DWT 数据观察点（跨引擎重启持久，engine_connect 重发）
@@ -122,6 +137,7 @@ impl Session {
             watch_freq: Mutex::new(None),
             scope_freq: Mutex::new(None),
             scope_perf_in_flight: Arc::new(AtomicBool::new(false)),
+            elf_queries_in_flight: Arc::new(AtomicUsize::new(0)),
             watch_targets: Mutex::new(None),
             scope_targets: Mutex::new(None),
             watchpoints: Mutex::new(Vec::new()),
@@ -185,6 +201,11 @@ impl Session {
             let _ = cmd_tx.send(Command::SetWatchpoints(wps));
         }
         let src_kind = *self.scope_source.lock();
+        if src_kind == 2 {
+            // 新引擎创建即以 UART 源启动：同步置位保守标志，确保超时转入僵尸表时保留 owns_uart
+            self.pump_uart_used
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if src_kind != 0 {
             let _ = cmd_tx.send(Command::SetScopeSource {
                 kind: src_kind,
@@ -280,10 +301,10 @@ impl Session {
                 let owns_uart_zombie =
                     self.pump_uart_used.load(std::sync::atomic::Ordering::SeqCst);
                 self.zombie_pumps.lock().push(match meta {
-                    Some((owns, _owns_u, flag)) => ZombiePump {
+                    Some((owns, owns_u, flag)) => ZombiePump {
                         join: handle,
                         owns_probe: owns,
-                        owns_uart: owns_uart_zombie,
+                        owns_uart: owns_u || owns_uart_zombie,
                         abandoned: flag,
                     },
                     None => ZombiePump {
@@ -335,6 +356,8 @@ impl Session {
             parsed.as_ref().map(|r| r.id).unwrap_or(0),
             json!({"proto": crate::PROTOCOL_VERSION, "name": "embedded-clion-agent", "version": env!("CARGO_PKG_VERSION")}),
         ));
+        // 握手完成，解除仅用于防空连接挂死的读超时
+        let _ = reader.get_ref().set_read_timeout(None);
 
         loop {
             let mut line = String::new();
@@ -421,8 +444,24 @@ impl Session {
                     p.get("targets").cloned().unwrap_or(Value::Array(vec![])),
                 )
                 .map_err(|e| format!("targets 解析失败: {e}"))?;
+                if targets.len() > MAX_WATCH_TARGETS {
+                    return Err(format!("watch 目标数量超上限（最多 {MAX_WATCH_TARGETS} 个）"));
+                }
+                let mut total_bytes = 0u64;
                 for t in &targets {
-                    validate_mem_range(t.addr, t.size as u64)?;
+                    let sz = u64::from(t.size);
+                    validate_mem_range(t.addr, sz)?;
+                    if sz > MAX_WATCH_TARGET_BYTES {
+                        return Err(format!(
+                            "单个 watch 目标大小 {sz} 超上限（最大 {MAX_WATCH_TARGET_BYTES} 字节）"
+                        ));
+                    }
+                    total_bytes = total_bytes.saturating_add(sz);
+                }
+                if total_bytes > MAX_WATCH_TOTAL_BYTES {
+                    return Err(format!(
+                        "watch 目标总大小 {total_bytes} 超上限（最大 {MAX_WATCH_TOTAL_BYTES} 字节）"
+                    ));
                 }
                 *self.watch_targets.lock() = Some(targets.clone());
                 let _ = self.send_cmd(Command::UpdateWatchTargets(targets));
@@ -433,8 +472,24 @@ impl Session {
                     p.get("targets").cloned().unwrap_or(Value::Array(vec![])),
                 )
                 .map_err(|e| format!("targets 解析失败: {e}"))?;
+                if targets.len() > MAX_SCOPE_TARGETS {
+                    return Err(format!("scope 目标数量超上限（最多 {MAX_SCOPE_TARGETS} 个）"));
+                }
+                let mut total_bytes = 0u64;
                 for t in &targets {
-                    validate_mem_range(t.addr, t.size as u64)?;
+                    let sz = u64::from(t.size);
+                    validate_mem_range(t.addr, sz)?;
+                    if sz > MAX_SCOPE_TARGET_BYTES {
+                        return Err(format!(
+                            "单个 scope 目标大小 {sz} 超上限（最大 {MAX_SCOPE_TARGET_BYTES} 字节）"
+                        ));
+                    }
+                    total_bytes = total_bytes.saturating_add(sz);
+                }
+                if total_bytes > MAX_SCOPE_TOTAL_BYTES {
+                    return Err(format!(
+                        "scope 目标总大小 {total_bytes} 超上限（最大 {MAX_SCOPE_TOTAL_BYTES} 字节）"
+                    ));
                 }
                 let generation = p.get("generation").and_then(Value::as_u64);
                 *self.scope_targets.lock() = Some((targets.clone(), generation));
@@ -829,13 +884,39 @@ impl Session {
     where
         F: FnOnce(&elf_info::ElfIndex) -> Result<Value, String> + Send + 'static,
     {
+        let mut cur = self.elf_queries_in_flight.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_ELF_QUERIES {
+                self.send(response_err(id, "ELF 查询并发数已达上限，请稍后重试"));
+                return;
+            }
+            match self.elf_queries_in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        struct InFlightGuard(Arc<AtomicUsize>);
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let guard = InFlightGuard(Arc::clone(&self.elf_queries_in_flight));
         let writer = self.writer.clone();
         let spawned = std::thread::Builder::new()
             .name("agent-elf-query".into())
             .spawn(move || {
-                let resp = match f(&index) {
-                    Ok(v) => response_ok(id, v),
-                    Err(e) => response_err(id, e),
+                let _guard = guard;
+                let resp = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&index)))
+                {
+                    Ok(Ok(v)) => response_ok(id, v),
+                    Ok(Err(e)) => response_err(id, e),
+                    Err(_) => response_err(id, "ELF 查询内部异常"),
                 };
                 let _ = writer.send(resp);
             });
@@ -967,12 +1048,23 @@ fn pump_loop(
                     // 旧世代：事件不转发（writer 也已更替），仅消费防积压
                     continue;
                 }
+                let is_telemetry =
+                    matches!(ev, Event::ScopeData { .. } | Event::WatchData { .. });
+                if is_telemetry && writer.len() >= WRITER_TELEMETRY_HIGH_WATER {
+                    // 客户端读取缓慢时优先丢弃遥测帧，保证 RPC 响应与状态/故障事件不阻塞
+                    continue;
+                }
                 let payload = match &ev {
                     Event::Fault { snapshot } => json!({"kind": "fault", "snapshot": fault_payload(shared, snapshot)}),
                     _ => serde_json::to_value(&ev).unwrap_or(Value::Null),
                 };
                 let line = event("engine", payload);
-                if writer.send(line).is_err() {
+                if is_telemetry {
+                    match writer.try_send(line) {
+                        Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => {}
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
+                    }
+                } else if writer.send(line).is_err() {
                     return; // 客户端已断开
                 }
             }
@@ -1145,6 +1237,7 @@ pub fn serve_one(listener: &TcpListener, token: String) {
             }
         };
         let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT));
         let reader = BufReader::new(match stream.try_clone() {
             Ok(s) => s,
             Err(e) => {
@@ -1152,7 +1245,7 @@ pub fn serve_one(listener: &TcpListener, token: String) {
                 continue;
             }
         });
-        let (writer_tx, writer_rx) = unbounded::<String>();
+        let (writer_tx, writer_rx) = bounded::<String>(WRITER_CHANNEL_CAPACITY);
         let session = Arc::new(Session::new(writer_tx.clone(), token.clone()));
 
         // writer 线程：独占 socket 写端
@@ -1194,6 +1287,7 @@ pub fn serve_one(listener: &TcpListener, token: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossbeam_channel::unbounded;
 
     #[test]
     fn slow_scope_perf_does_not_block_halt_or_disconnect() {
@@ -1239,5 +1333,28 @@ mod tests {
         let failed = response();
         assert_eq!(failed["id"], 5);
         assert_eq!(failed["ok"], false);
+    }
+
+    #[test]
+    fn set_targets_rejects_oversized_entries() {
+        let (writer, _responses) = unbounded();
+        let session = Session::new(writer, "test".into());
+        let big_watch = Request {
+            id: 1,
+            method: "set_watch_targets".into(),
+            params: json!({
+                "targets": [{"id": "w", "addr": 0x2000_0000u64, "size": 65536u32, "autoRefresh": true}]
+            }),
+        };
+        assert!(session.dispatch(&big_watch).is_err());
+
+        let big_scope = Request {
+            id: 2,
+            method: "set_scope_targets".into(),
+            params: json!({
+                "targets": [{"addr": 0x2000_0000u64, "size": 1024u32}]
+            }),
+        };
+        assert!(session.dispatch(&big_scope).is_err());
     }
 }

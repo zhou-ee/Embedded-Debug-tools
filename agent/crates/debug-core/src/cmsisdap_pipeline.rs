@@ -99,6 +99,8 @@ struct StreamState {
     orders: Arc<Mutex<VecDeque<Order>>>,
     credits: Arc<AtomicUsize>,
     stats: Arc<StreamCounters>,
+    /// 连续降级帧计数：达到阈值说明 DP sticky 错误已锁死，重启流重跑 ABORT 前缀
+    consec_degraded: u32,
 }
 
 #[derive(Default)]
@@ -134,6 +136,8 @@ pub struct CmsisDapPipeline {
     pub(crate) csw: u32,
     /// 探针原始 CSW（突发结束恢复，保持 probe-rs cached_csw 一致）。
     orig_csw: u32,
+    /// 目标核心所在 MEM-AP 的 APSEL 高 8 位（从 probe-rs 已有 DP SELECT 提取，兼容多 AP 芯片）。
+    ap_sel_bits: u32,
 }
 
 impl CmsisDapPipeline {
@@ -161,7 +165,14 @@ impl CmsisDapPipeline {
             read_buf_size: 0,
             csw: 0,
             orig_csw: 0,
+            ap_sel_bits: 0,
         };
+
+        // **先于 DAP_Info 排空陈旧响应**：probe-rs 最后一条命令的回包可能仍挂在固件侧，
+        // 必须在首次 DAP_Info 之前排空，避免首次交互读到陈旧回显（echo 5 vs 0）
+        pipeline.acquire_endpoints()?;
+        pipeline.drain_stale_responses();
+        pipeline.armed = false;
 
         // 探针能力（DAP_Info 任意时刻可查）
         pipeline.packet_count = pipeline.info_value(0xFE)? as usize;
@@ -188,41 +199,20 @@ impl CmsisDapPipeline {
         // 在途额度，8 的深度只够 8ms（A/B 教训，2026-10-02）
         pipeline.depth = pipeline.packet_count;
 
-        // **attach 期陈旧响应清空**（每会话一次，零稳态成本）：probe-rs 的
-        // 最后一条命令的响应可能仍挂在固件侧，不清掉会让首次 DAP_Info
-        // 读到陈旧回显（真机实证 echo 5 vs 0）。手法：提交试探缓冲短等，
-        // 有数据就继续清；**空池绝不能直接 wait**（nusb 直接 panic）
-        {
-            let in_ep = pipeline.in_ep.as_mut().unwrap();
-            let probe_size = if pipeline.read_buf_size == 0 { 4096 } else { pipeline.read_buf_size };
-            for _ in 0..6 {
-                in_ep.submit(Buffer::new(probe_size));
-                match in_ep.wait_next_complete(Duration::from_millis(5)) {
-                    Some(c) => {
-                        let _ = c.status;
-                    }
-                    None => break,
-                }
-            }
-            in_ep.cancel_all();
-            while in_ep.pending() > 0 {
-                if in_ep.wait_next_complete(Duration::from_millis(100)).is_none() {
-                    break;
-                }
-            }
-            pipeline.armed = false; // 池已被清空，统一重新武装
-        }
-
         // AP 状态探测与一致性保护：s0 = 当前 DP SELECT（== probe-rs 缓存），
-        // orig_csw = 当前 AP CSW（== probe-rs cached_csw）；用毕恢复。
+        // 保留高 8 位 APSEL 兼容多 AP 芯片；orig_csw = 当前 AP CSW；用毕恢复。
         let s0 = pipeline.read_dp_select()?;
+        pipeline.ap_sel_bits = s0 & 0xFF00_0000;
         let orig_csw = pipeline.read_orig_csw()?;
         pipeline.csw = (orig_csw & !0x37) | 0x12;
         pipeline.orig_csw = orig_csw;
         pipeline.write_dp_select(s0)?;
         crate::log_line(format!(
-            "[pipeline] attach: s0={s0:#010x} orig_csw={orig_csw:#010x} csw={:#010x} count={} size={}",
-            pipeline.csw, pipeline.packet_count, pipeline.packet_size
+            "[pipeline] attach: s0={s0:#010x} apsel={} orig_csw={orig_csw:#010x} csw={:#010x} count={} size={}",
+            pipeline.ap_sel_bits >> 24,
+            pipeline.csw,
+            pipeline.packet_count,
+            pipeline.packet_size
         ));
         Ok(pipeline)
     }
@@ -323,39 +313,45 @@ impl CmsisDapPipeline {
 
     /// DP SELECT 读（DP, RnW=1, A[3:2]=0b10 → 请求字节 0x0A）。
     fn read_dp_select(&mut self) -> Result<u32, String> {
-        let r = self.transfer_raw(&[0x0A])?;
-        if r.len() < 3 + 4 || r[2] & 0x7 != 1 {
+        let r = self.transfer_raw(1, &[0x0A])?;
+        if r.len() < 3 + 4 || r[1] != 1 || r[2] & 0x7 != 1 {
             return Err(format!("DP SELECT 读失败: {r:?}"));
         }
         Ok(u32::from_le_bytes(r[3..7].try_into().unwrap()))
     }
 
     fn write_dp_select(&mut self, value: u32) -> Result<(), String> {
-        let mut ops = vec![0x08u8]; // DP write A=0b10 → SELECT
+        let mut ops = Vec::with_capacity(5);
+        ops.push(0x08u8); // DP write A=0b10 → SELECT
         ops.extend_from_slice(&value.to_le_bytes());
-        let r = self.transfer_raw(&ops)?;
-        if r.len() < 3 || r[2] & 0x7 != 1 {
+        let r = self.transfer_raw(1, &ops)?;
+        if r.len() < 3 || r[1] != 1 || r[2] & 0x7 != 1 {
             return Err(format!("DP SELECT 写失败: {r:?}"));
         }
         Ok(())
     }
 
-    /// 原始 CSW 读：[DP SELECT w(0), AP CSW r(0x03)]（CSW 在 APBANKSEL=0）。
+    /// 原始 CSW 读：[DP SELECT w(ap_sel_bits), AP CSW r(0x03)]（CSW 在 APBANKSEL=0）。
     fn read_orig_csw(&mut self) -> Result<u32, String> {
-        let r = self.transfer_raw(&[0x08, 0, 0x00, 0x00, 0x00, 0x03])?;
-        if r.len() < 3 + 4 || r[2] & 0x7 != 1 {
+        let mut ops = Vec::with_capacity(6);
+        ops.push(0x08u8);
+        ops.extend_from_slice(&self.ap_sel_bits.to_le_bytes());
+        ops.push(0x03u8);
+        let r = self.transfer_raw(2, &ops)?;
+        if r.len() < 3 + 4 || r[1] != 2 || r[2] & 0x7 != 1 {
             return Err(format!("CSW 读失败: {r:?}"));
         }
         Ok(u32::from_le_bytes(r[3..7].try_into().unwrap()))
     }
 
-    /// 裸 DAP_Transfer：ops 前自动加 [0x05, dap_index=0, count]。
-    fn transfer_raw(&mut self, ops: &[u8]) -> Result<Vec<u8>, String> {
-        if ops.len() > 255 {
-            return Err("DAP_Transfer 操作数超限".into());
+    /// 裸 DAP_Transfer：ops 前自动加 [0x05, dap_index=0, transfer_count]。
+    /// 注意：协议第 2 字节为**操作条数**（写占 5B、读占 1B），绝非 ops.len() 字节数。
+    fn transfer_raw(&mut self, count: u8, ops: &[u8]) -> Result<Vec<u8>, String> {
+        if count == 0 {
+            return Err("DAP_Transfer 操作数不能为 0".into());
         }
         let mut req = Vec::with_capacity(3 + ops.len());
-        req.extend_from_slice(&[0x05, 0x00, ops.len() as u8]);
+        req.extend_from_slice(&[0x05, 0x00, count]);
         req.extend_from_slice(ops);
         self.exchange(&req)
     }
@@ -492,13 +488,22 @@ impl CmsisDapPipeline {
         if self.stream.is_some() {
             return Ok(()); // 已在跑（调用方负责配置变更时先 stop）
         }
+        if plan.frame.requests.len() != 1
+            || plan
+                .watch_frame
+                .as_ref()
+                .is_some_and(|wf| wf.requests.len() != 1)
+        {
+            return Err(BackendError::Transfer("流式帧必须为单包请求".into()));
+        }
         self.acquire_endpoints()
             .map_err(|e| BackendError::Transfer(format!("流水线端点获取失败: {e}")))?;
-        // 恢复/状态前缀：清 sticky 错误 + 建立 SELECT/CSW（此后帧内自带 TAR）
+        // 恢复/状态前缀：清 sticky 错误 + 建立 SELECT(保留 APSEL)/CSW（此后帧内自带 TAR）
         let mut prefix_req = Vec::with_capacity(18);
         prefix_req.extend_from_slice(&[0x05, 0x00, 3]);
         prefix_req.extend_from_slice(&[0x00, 0x1e, 0, 0, 0]); // ABORT w
-        prefix_req.extend_from_slice(&[0x08, 0, 0, 0, 0]); // SELECT w(0)
+        prefix_req.push(0x08); // SELECT w(ap_sel_bits)
+        prefix_req.extend_from_slice(&self.ap_sel_bits.to_le_bytes());
         prefix_req.push(0x01); // CSW w
         prefix_req.extend_from_slice(&self.csw.to_le_bytes());
         {
@@ -507,6 +512,11 @@ impl CmsisDapPipeline {
             if let Err(e) = Self::exchange_on(in_ep, out_ep, &prefix_req, self.read_buf_size) {
                 self.release_endpoints();
                 return Err(BackendError::Transfer(format!("流水线前缀失败: {e}")));
+            }
+            // 前缀 exchange_on 消耗了 1 个预挂 IN 缓冲：必须立即补齐至 depth，
+            // 否则 depth==1 的探针 in_ep.pending()==0 直接在 pump() 死锁。
+            while in_ep.pending() < self.depth {
+                in_ep.submit(Buffer::new(self.read_buf_size));
             }
         }
         let start = Instant::now();
@@ -564,6 +574,7 @@ impl CmsisDapPipeline {
                                         return (out_ep, Err(format!("OUT 传输失败: {e}")));
                                     }
                                     stats.out_recycled.fetch_add(1, Ordering::Relaxed);
+                                    PIPELINE_OUT_RECYCLED.fetch_add(1, Ordering::Relaxed);
                                 }
                                 None => break,
                             }
@@ -584,6 +595,7 @@ impl CmsisDapPipeline {
                             submit_frame(&mut out_ep, &plan.frame.requests[0]);
                             sender_credits.fetch_add(1, Ordering::AcqRel);
                             stats.submitted.fetch_add(1, Ordering::Relaxed);
+                            PIPELINE_SUBMITTED.fetch_add(1, Ordering::Relaxed);
                             if watch_due {
                                 if let Some(wf) = &plan.watch_frame {
                                     sender_orders.lock().unwrap().push_back(Order {
@@ -595,10 +607,12 @@ impl CmsisDapPipeline {
                                     submit_frame(&mut out_ep, &wf.requests[0]);
                                     sender_credits.fetch_add(1, Ordering::AcqRel);
                                     stats.submitted.fetch_add(1, Ordering::Relaxed);
+                                    PIPELINE_SUBMITTED.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         } else {
                             stats.backpressure.fetch_add(1, Ordering::Relaxed);
+                            PIPELINE_BACKPRESSURE.fetch_add(1, Ordering::Relaxed);
                         }
                         beat += 1;
                         // 网格推进：迟到跳过失拍网格点（不追赶）
@@ -609,7 +623,9 @@ impl CmsisDapPipeline {
                                 ((now - due).as_nanos() / interval.as_nanos().max(1) + 1) as u32;
                             due += interval * late;
                             if late > 1 {
-                                stats.skipped.fetch_add(u64::from(late) - 1, Ordering::Relaxed);
+                                let skipped = u64::from(late) - 1;
+                                stats.skipped.fetch_add(skipped, Ordering::Relaxed);
+                                PIPELINE_SKIPPED.fetch_add(skipped, Ordering::Relaxed);
                             }
                         }
                     }
@@ -622,6 +638,7 @@ impl CmsisDapPipeline {
                                     return (out_ep, Err(format!("OUT 传输失败: {e}")));
                                 }
                                 stats.out_recycled.fetch_add(1, Ordering::Relaxed);
+                                PIPELINE_OUT_RECYCLED.fetch_add(1, Ordering::Relaxed);
                             }
                             None if Instant::now() > deadline => {
                                 return (out_ep, Err("OUT 排空超时".into()));
@@ -632,13 +649,18 @@ impl CmsisDapPipeline {
                     (out_ep, Ok(()))
                 }
             })
-            .map_err(|e| BackendError::Transfer(format!("发送线程启动失败: {e}")))?;
+            .map_err(|e| {
+                // spawn 失败时 in_ep 仍打开且武装中，必须立即释放防独占端点泄漏
+                self.release_endpoints();
+                BackendError::Transfer(format!("发送线程启动失败: {e}"))
+            })?;
         self.stream = Some(StreamState {
             sender,
             stop,
             orders,
             credits,
             stats,
+            consec_degraded: 0,
         });
         Ok(())
     }
@@ -647,18 +669,33 @@ impl CmsisDapPipeline {
     /// 引擎每循环调用（~1-2ms 一次），单次调用不阻塞采样流水。
     pub fn pump(&mut self, max_wait: Duration) -> Result<PumpedFrames, BackendError> {
         let mut out = PumpedFrames::default();
-        let Some(st) = self.stream.as_ref() else {
-            return Err(BackendError::Transfer("流式采样未启动".into()));
-        };
         let depth = self.depth;
         let read_buf_size = self.read_buf_size;
+        let Some(st) = self.stream.as_mut() else {
+            return Err(BackendError::Transfer("流式采样未启动".into()));
+        };
         let deadline = Instant::now() + max_wait;
         let mut fatal: Option<String> = None;
         {
-            let in_ep = self.in_ep.as_mut().unwrap();
+            let Some(in_ep) = self.in_ep.as_mut() else {
+                return Err(BackendError::Transfer("流水线 IN 端点不在位".into()));
+            };
+            while in_ep.pending() < depth {
+                in_ep.submit(Buffer::new(read_buf_size));
+            }
             loop {
+                if st.sender.is_finished()
+                    && st
+                        .orders
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
+                {
+                    fatal = Some("发送线程已提前退出".into());
+                    break;
+                }
                 if in_ep.pending() == 0 {
-                    break; // 池空 = 设备尚未回包，无数据可消费
+                    break;
                 }
                 let now = Instant::now();
                 if now >= deadline {
@@ -671,13 +708,19 @@ impl CmsisDapPipeline {
                 let Some(completion) = in_ep.wait_next_complete(wait) else {
                     continue;
                 };
-                let order = match st.orders.lock().unwrap().pop_front() {
+                let order = match st
+                    .orders
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop_front()
+                {
                     Some(o) => o,
                     None => {
                         fatal = Some("回复多于请求（FIFO 失配）".into());
                         break;
                     }
                 };
+                st.credits.fetch_sub(1, Ordering::AcqRel);
                 if let Err(e) = completion.status {
                     fatal = Some(format!("IN 传输失败: {e}"));
                     break;
@@ -685,6 +728,7 @@ impl CmsisDapPipeline {
                 let bytes = &completion.buffer[..completion.actual_len];
                 match parse_transfer_response(bytes, order.ops, order.words) {
                     Ok(data) => {
+                        st.consec_degraded = 0;
                         if order.is_watch {
                             out.watch.push((order.offset, data));
                         } else {
@@ -692,37 +736,43 @@ impl CmsisDapPipeline {
                         }
                     }
                     Err(reason) => {
-                        // 整帧缺样（不产假值）；sticky 错误由流内每帧
-                        // ABORT 前缀自愈
+                        // 流内无每帧 ABORT 前缀：偶发单帧降级记缺样，连续 ≥3 帧
+                        // 说明 DP sticky 错误已锁死，必须停流重跑 [ABORT,SELECT,CSW]
                         out.degraded += 1;
                         PIPELINE_DEGRADED.fetch_add(1, Ordering::Relaxed);
-                        let _ = reason;
+                        st.consec_degraded += 1;
                         let blank = Vec::new();
                         if order.is_watch {
                             out.watch.push((order.offset, blank));
                         } else {
                             out.frames.push((order.offset, Vec::new()));
                         }
+                        if st.consec_degraded >= 3 {
+                            fatal = Some(format!(
+                                "连续 {} 帧 SWD 降级（{}），需要重启流水线清除 sticky 状态",
+                                st.consec_degraded, reason
+                            ));
+                            break;
+                        }
                     }
                 }
-                st.credits.fetch_sub(1, Ordering::AcqRel);
                 out.submitted = st.stats.submitted.load(Ordering::Relaxed);
                 out.backpressure = st.stats.backpressure.load(Ordering::Relaxed);
                 out.skipped = st.stats.skipped.load(Ordering::Relaxed);
-                if in_ep.pending() < depth {
+                while in_ep.pending() < depth {
                     in_ep.submit(Buffer::new(read_buf_size));
                 }
             }
         }
         if let Some(msg) = fatal {
-            // 流式路径致命错误：停流 + 释放（调用方回退同步路径）
+            // 流式路径致命错误：停流 + 释放（调用方重启流或回退同步路径）
             self.stop_stream();
             return Err(BackendError::Transfer(format!("流水线接收失败: {msg}")));
         }
         Ok(out)
     }
 
-    /// 停止流式采样：停发送线程 → 排空 → 恢复 CSW → 释放端点
+    /// 停止流式采样：停发送线程 → 排空在途回复 → 取消空闲池 → 恢复 CSW → 释放端点
     /// （probe-rs 需要总线；幂等）。
     pub fn stop_stream(&mut self) {
         let Some(st) = self.stream.take() else { return };
@@ -740,28 +790,71 @@ impl CmsisDapPipeline {
         if let Err(msg) = sender_result {
             crate::log_line(format!("[pipeline] 发送异常收尾: {msg}"));
         }
-        // 排空 IN 池（挂起未消费的缓冲 cancel），恢复 CSW，释放
+        // 先排空发送线程已提交到探针的在途回复，避免陈旧 0x05 回包滞留探针 IN FIFO
+        // 导致后续 restore_csw() 或 probe-rs 发生请求/响应错位
         if self.in_ep.is_some() {
+            let mut remaining = st
+                .orders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            let depth = self.depth;
+            let read_buf_size = self.read_buf_size;
+            if let Some(in_ep) = self.in_ep.as_mut() {
+                let drain_deadline = Instant::now() + Duration::from_millis(500);
+                while remaining > 0 && Instant::now() < drain_deadline {
+                    while in_ep.pending() < remaining.min(depth) {
+                        in_ep.submit(Buffer::new(read_buf_size));
+                    }
+                    if in_ep.pending() == 0 {
+                        break;
+                    }
+                    let wait = drain_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(50));
+                    match in_ep.wait_next_complete(wait) {
+                        Some(_) => remaining -= 1,
+                        None => continue,
+                    }
+                }
+            }
             self.with_endpoints(|i, o| {
                 let _ = quiesce(i, o, 0);
             });
-            if let Err(e) = self.restore_csw() {
-                let _ = e;
+            // quiesce 已取消并清空全部 IN 缓冲，必须清除 armed 标志，
+            // 否则后续 restore_csw() -> exchange() 会误以为池已武装导致 wait_next_complete panic
+            self.armed = false;
+            if remaining == 0 {
+                if let Err(e) = self.restore_csw() {
+                    let _ = e;
+                }
+            } else {
+                crate::log_line(format!(
+                    "[pipeline] stop_stream 排空超时，仍有 {remaining} 条在途回包未收回"
+                ));
             }
         }
         self.release_endpoints();
     }
 
     fn restore_csw(&mut self) -> Result<(), String> {
-        let mut ops = Vec::with_capacity(9);
-        ops.extend_from_slice(&[0x08, 0, 0, 0, 0]); // SELECT w(0)
+        let mut ops = Vec::with_capacity(10);
+        ops.push(0x08); // SELECT w(ap_sel_bits)
+        ops.extend_from_slice(&self.ap_sel_bits.to_le_bytes());
         ops.push(0x01); // AP CSW w
         ops.extend_from_slice(&self.orig_csw.to_le_bytes());
-        let r = self.transfer_raw(&ops)?;
-        if r.len() < 3 || r[2] & 0x7 != 1 {
+        let r = self.transfer_raw(2, &ops)?;
+        if r.len() < 3 || r[1] != 2 || r[2] & 0x7 != 1 {
             return Err(format!("恢复 CSW 失败: {r:?}"));
         }
         Ok(())
+    }
+}
+
+impl Drop for CmsisDapPipeline {
+    fn drop(&mut self) {
+        self.stop_stream();
+        self.release_endpoints();
     }
 }
 
@@ -787,23 +880,27 @@ pub fn compose_frame_ex(
     blocks: &[(u64, usize)],
     include_prefix: bool,
 ) -> Option<FrameSpec> {
-    // 单条 DAP_Transfer 的最大转移数。255 = 实际不设限（帧大小由 packet_size
-    // 校验兜底）——早期的 ≤3 项限制源自"probe-rs 读紧邻流水线首帧"的中毒态，
-    // 该态已被引擎监视门控 + 失步自愈消除；整帧单命令省掉分块的每帧额外往返
+    // 单条 DAP_Transfer 的最大转移数（协议 1 字节 count 上限 255；流式按单包提交）。
     const MAX_ITEMS: usize = 255;
+    // ARM ADIv5 MEM-AP TAR 自增仅保证 1 KB 页内不回绕，跨页必须重设 TAR。
+    const TAR_PAGE: u64 = 0x400;
 
     #[derive(Clone, Copy)]
     enum Op {
         /// DP/AP 寄存器写：请求字节 + 4 数据字节
         Write(u8, u32),
-        /// AP DRW 读
-        ReadDsw,
+        /// AP DRW 读（携带归属的原始块下标）
+        ReadDsw(usize),
     }
 
     let mut ops: Vec<Op> = Vec::new();
     let mut block_words = Vec::with_capacity(blocks.len());
-    for (addr, len) in blocks {
+    for (block_idx, (addr, len)) in blocks.iter().enumerate() {
         if !addr.is_multiple_of(4) || !len.is_multiple_of(4) || *len == 0 {
+            return None;
+        }
+        let end = addr.checked_add(*len as u64)?;
+        if end > 0x1_0000_0000 {
             return None;
         }
         let words = len / 4;
@@ -815,77 +912,53 @@ pub fn compose_frame_ex(
             // AP CSW 写（A=0b00 → 请求字节 0x01）
             ops.push(Op::Write(0x01, csw));
         }
-        // AP TAR 写（A=0b01 → 请求字节 0x05）
-        ops.push(Op::Write(0x05, *addr as u32));
-        // AP DRW 读 × words（A=0b11 → 请求字节 0x0F；TAR 单递增跨命令成立）
-        for _ in 0..words {
-            ops.push(Op::ReadDsw);
+        let mut cursor = *addr;
+        while cursor < end {
+            let page_end = ((cursor & !(TAR_PAGE - 1)) + TAR_PAGE).min(end);
+            let sub_words = ((page_end - cursor) / 4) as usize;
+            // AP TAR 写（A=0b01 → 请求字节 0x05）
+            ops.push(Op::Write(0x05, cursor as u32));
+            // AP DRW 读 × sub_words（A=0b11 → 请求字节 0x0F；页内 TAR 单递增成立）
+            for _ in 0..sub_words {
+                ops.push(Op::ReadDsw(block_idx));
+            }
+            cursor = page_end;
         }
         block_words.push(words);
     }
-    if ops.is_empty() || block_words.iter().sum::<usize>() * 4 + 3 > packet_size {
+    let total_words: usize = block_words.iter().sum();
+    if ops.is_empty()
+        || ops.len() > MAX_ITEMS
+        || total_words.checked_mul(4)?.checked_add(3)? > packet_size
+    {
         return None;
     }
 
-    // 按 ≤MAX_ITEMS 项分块（写=1 项，读=1 项；边界对齐到单个 Op），
-    // 同步记录每条命令的读分布（块内 TAR 自增跨命令成立）
-    let mut requests = Vec::new();
-    let mut chunk_ops = Vec::new();
-    let mut chunk_reads: Vec<Vec<(usize, usize)>> = Vec::new();
     let mut bytes: Vec<u8> = Vec::new();
-    let mut count = 0usize;
-    let mut cur_block = 0usize;
-    let mut aborts = 0usize;
-    let mut tars = 0usize;
     let mut cur_reads: Vec<(usize, usize)> = Vec::new();
     for op in &ops {
-        if count == MAX_ITEMS {
-            requests.push(build_request(count, &bytes));
-            chunk_ops.push(count);
-            chunk_reads.push(std::mem::take(&mut cur_reads));
-            bytes.clear();
-            count = 0;
-        }
         match op {
             Op::Write(req, val) => {
                 bytes.push(*req);
                 bytes.extend_from_slice(&val.to_le_bytes());
             }
-            Op::ReadDsw => {
+            Op::ReadDsw(block_idx) => {
                 bytes.push(0x0F);
                 match cur_reads.last_mut() {
-                    Some((idx, words)) if *idx == cur_block => *words += 1,
-                    _ => cur_reads.push((cur_block, 1)),
+                    Some((idx, words)) if *idx == *block_idx => *words += 1,
+                    _ => cur_reads.push((*block_idx, 1)),
                 }
             }
         }
-        count += 1;
-        // 块边界 = ABORT 写（有前缀时）：cur_block 切到该 ABORT 所属的块；
-        // 读归属当前块。无前缀模式用 TAR 写计数
-        if let Op::Write(0x00, 0x1e) = op {
-            cur_block = aborts;
-            aborts += 1;
-        }
-        if let Op::Write(0x05, _) = op {
-            tars += 1;
-            if !include_prefix {
-                cur_block = tars - 1;
-            }
-        }
     }
-    let block_marker_count = if include_prefix { aborts } else { tars };
-    if block_marker_count != block_words.len() {
+    let request = build_request(ops.len(), &bytes);
+    if request.len() > packet_size {
         return None;
     }
-    if count > 0 {
-        requests.push(build_request(count, &bytes));
-        chunk_ops.push(count);
-        chunk_reads.push(cur_reads);
-    }
     Some(FrameSpec {
-        requests,
-        chunk_ops,
-        chunk_reads,
+        requests: vec![request],
+        chunk_ops: vec![ops.len()],
+        chunk_reads: vec![cur_reads],
         block_words,
     })
 }
@@ -1027,6 +1100,27 @@ mod tests {
         assert!(compose_frame(CSW, 512, &[(0x2000_0094, 0)]).is_none(), "零长度");
         // 64B 包下 256 字读超限（响应 3+1024 > 64）
         assert!(compose_frame(CSW, 64, &[(0x2000_0000, 1024)]).is_none(), "响应超包大小");
+        // 64B 包下 12 个单字块：响应 51B <= 64B，但请求 3 + 12*6 = 75B > 64B
+        let twelve: Vec<(u64, usize)> = (0..12).map(|i| (0x2000_0000 + i * 8, 4)).collect();
+        assert!(compose_frame_ex(CSW, 64, &twelve, false).is_none(), "请求超包大小");
+        // 1024B 包下 1020B（255 字 + 1 TAR = 256 ops > 255）：单包超限
+        assert!(compose_frame_ex(CSW, 1024, &[(0x2000_0000, 1020)], false).is_none(), "超 255 项单包上限");
+    }
+
+    #[test]
+    fn compose_frame_splits_tar_across_1kb_boundary() {
+        let spec = compose_frame_ex(CSW, 512, &[(0x2000_03FC, 8)], false).unwrap();
+        // 跨 0x400 页边界拆为两段：TAR(0x200003FC) + DRW + TAR(0x20000400) + DRW = 4 ops
+        assert_eq!(spec.chunk_ops, vec![4]);
+        assert_eq!(spec.block_words, vec![2]);
+        assert_eq!(spec.chunk_reads, vec![vec![(0, 2)]]);
+        let ops = &spec.requests[0][3..];
+        assert_eq!(ops[0], 0x05);
+        assert_eq!(&ops[1..5], &0x2000_03FCu32.to_le_bytes());
+        assert_eq!(ops[5], 0x0F);
+        assert_eq!(ops[6], 0x05);
+        assert_eq!(&ops[7..11], &0x2000_0400u32.to_le_bytes());
+        assert_eq!(ops[11], 0x0F);
     }
 
     fn response(ops: usize, words: usize, ack: u8, protocol_error: bool) -> Vec<u8> {

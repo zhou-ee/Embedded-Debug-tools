@@ -66,16 +66,22 @@ pub struct ProbeRsBackend {
     probe_serial: Option<String>,
     /// 示波全局帧计数（跨突发持续，监视插帧节拍用）
     watch_frame_counter: u64,
-    session: Option<Session>,
-    /// core() 连续失败计数
-    core_fail_streak: u32,
-    /// CMSIS-DAP v2 采样流水线（共享 probe-rs 句柄；首次示波突发时惰性打开）
+    /// CMSIS-DAP v2 采样流水线（必须在 session 之前析构：先停流释放端点，再让 probe-rs detach）
     pipeline: Option<CmsisDapPipeline>,
     /// 流水线连续失败计数（≥2 本会话禁用，回退同步路径）
     pipeline_fail_streak: u32,
+    session: Option<Session>,
+    /// core() 连续失败计数
+    core_fail_streak: u32,
     /// 已通过合法性校验的示波块集（配置不变时跳过每突发的 core() 重附——
     /// 每次重附 ~1.7ms，是突发边界开销的主项）
     validated_blocks: Option<Vec<(u64, usize)>>,
+}
+
+impl Drop for ProbeRsBackend {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
 }
 
 impl ProbeRsBackend {
@@ -209,9 +215,11 @@ impl DebugBackend for ProbeRsBackend {
     }
 
     fn disconnect(&mut self) {
+        // 严格先停流并释放流水线端点，再 drop probe-rs Session（否则 CmsisDap::drop 与发送线程竞态）
+        self.scope_stream_stop();
+        self.pipeline = None;
         self.session = None;
         self.core_fail_streak = 0;
-        self.pipeline = None;
         self.validated_blocks = None;
     }
 
@@ -250,7 +258,10 @@ impl DebugBackend for ProbeRsBackend {
 
     fn read_mmio(&mut self, addr: u64, width: usize, count: usize) -> Result<Vec<u8>, BackendError> {
         let mut core = self.core()?;
-        checked_access_len(&core, addr, width * count)?;
+        let total = width
+            .checked_mul(count)
+            .ok_or_else(|| BackendError::Transfer("MMIO 读取长度溢出".into()))?;
+        checked_access_len(&core, addr, total)?;
         match width {
             1 => {
                 let mut data = vec![0; count];
@@ -409,7 +420,17 @@ impl DebugBackend for ProbeRsBackend {
         let Some(p) = self.pipeline.as_mut() else {
             return Err(BackendError::Transfer("流水线未初始化".into()));
         };
-        let out = p.pump(max_wait)?;
+        let out = match p.pump(max_wait) {
+            Ok(out) => out,
+            Err(e) => {
+                self.pipeline_fail_streak += 1;
+                if self.pipeline_fail_streak >= 2 {
+                    crate::log_line(format!("[pipeline] 连续泵取失败已禁用，回退同步路径: {e}"));
+                    self.pipeline = None;
+                }
+                return Err(e);
+            }
+        };
         Ok(ScopeStreamPump {
             frames: out.frames,
             watch: out.watch,
@@ -490,6 +511,26 @@ impl DebugBackend for ProbeRsBackend {
                 }
             })
             .collect::<Result<Vec<_>, BackendError>>()?;
+        // 同步校验监视插帧块地址范围，防止未映射监视地址在突发内触发 AP FAULT
+        let watch_valid: Vec<bool> = watch_blocks
+            .iter()
+            .map(|(waddr, wlen)| {
+                if *wlen == 0 {
+                    return false;
+                }
+                if let Some(r) = core.memory_regions().find(|r| r.contains(*waddr)) {
+                    (r.address_range().end - *waddr) as usize >= *wlen
+                } else if (PPB_LO..PPB_HI).contains(waddr) {
+                    (PPB_HI - *waddr) as usize >= *wlen
+                } else if (PERIPH_LO..PERIPH_HI).contains(waddr) {
+                    (PERIPH_HI - *waddr) as usize >= *wlen
+                } else if (EXT_RAM_LO..EXT_RAM_HI).contains(waddr) {
+                    (EXT_RAM_HI - *waddr) as usize >= *wlen
+                } else {
+                    false
+                }
+            })
+            .collect();
         let mut due = start;
         for _i in 0..count {
             // 混合节拍（同引擎外层循环）：粗睡到临近 + 末段忙等——
@@ -571,7 +612,11 @@ impl DebugBackend for ProbeRsBackend {
             // （读耗时由网格重锚定自然吸收）；失败丢该次监视值（空字节 → 前端缺样）
             if watch_every > 0 && (watch_frame_counter + 1).is_multiple_of(watch_every as u64) {
                 let mut wblocks = Vec::with_capacity(watch_blocks.len());
-                for (waddr, wlen) in watch_blocks {
+                for (w_idx, (waddr, wlen)) in watch_blocks.iter().enumerate() {
+                    if !watch_valid.get(w_idx).copied().unwrap_or(false) {
+                        wblocks.push(Vec::new());
+                        continue;
+                    }
                     // 4 对齐走 read_32（单事务 ~100-200µs；read_8 逐字节 ~900µs
                     // 会顶起下一帧节拍）；失败记空字节＝缺样，不塞零值假数据
                     if waddr.is_multiple_of(4) && wlen.is_multiple_of(4) && *wlen > 0 {

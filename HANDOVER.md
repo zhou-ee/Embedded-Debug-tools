@@ -22,8 +22,8 @@
 
 ```
 Embedded Debug tools/
-├── plugin/               # 前端 CLion 插件工程 (Kotlin / IntelliJ Platform SDK, V1.2.14)
-├── agent/                # 后端 Rust Agent 工作空间 (Rust 2021, v1.2.12)
+├── plugin/               # 前端 CLion 插件工程 (Kotlin / IntelliJ Platform SDK, V1.2.107)
+├── agent/                # 后端 Rust Agent 工作空间 (Rust 2021, v1.2.107)
 │   └── crates/
 │       ├── embedded-clion-agent/ # Sidecar TCP JSON-RPC 守护进程
 │       ├── monitor/              # 高速采样引擎 (环形缓冲区, 1kHz 示波, 2~15Hz 监视)
@@ -51,20 +51,18 @@ Embedded Debug tools/
 
 ---
 
-## 3. 当前版本基线与状态（Plugin V1.2.14 / Agent v1.2.12）
+## 3. 当前版本基线与状态（V1.2.107，统一版本联动）
 
-当前官方稳定基线：
-1. **`plugin`（前端插件，V1.2.14）**：
-   - 彻底修复指针/结构体数组成员（如 `g_chassis_ptr._ctx.data[0].vx` 与 `data[1].vx`）物理地址计算与示波器判重冲突；
-   - 示波器通道添加增加返回值校验与非法低地址防御提示；
-   - 监视频率精简为 2/5/10/15Hz 四档实用档位，彻底打破 12Hz 上限天花板；
-   - 单元测试全部通过。
-2. **`agent`（后端 Rust Agent，v1.2.12）**：
-   - DWARF 数组类型生成升级全递归步进 `shift_addresses(&mut m, elem_offset)`，彻底消除数组元素内部成员偏移缺失；
-   - 活跃采样自适应高精度等待与 Windows `timeBeginPeriod(1)` 1ms 定时器注入；
-   - 50 项工作区自动化单元与集成测试全部通过。
+> 注：本仓库插件与 Agent 已统一使用单一版本号（见 `plugin/gradle.properties` 与 `agent/Cargo.toml` 的 `[workspace.package].version`），当前基线为 **V1.2.107**；完整版本演进请见 [CHANGELOG.md](CHANGELOG.md)。以下保留早期核心基线摘要：
+
+1. **`plugin`（前端插件）**：
+   - 支持实时变量监视（2/5/10/15Hz）、多源数字示波器（SWD / RTT / UART，支持变量横轴、分区显示、FFT 频谱与诊断记录）、CMSIS-SVD 寄存器监视、CLion 原生求值混合升级以及 MCP 只读/受控调试接口；
+   - 完整自动化测试集（240+ 项单测）全部通过。
+2. **`agent`（后端 Rust Agent）**：
+   - DWARF 多维数组/结构体偏移解析、WinUSB CMSIS-DAP 流水线与 OpenOCD Tcl RPC/Guardian 守护、RTT/UART/SWD 三路示波引擎、ARMv7-M/v8-M DWT 观察点与故障快照解码；
+   - 130+ 项工作区单元与集成测试及 `clippy -D warnings` 门禁全部通过。
 3. **分发打包产物**：
-   - Standalone 发布包：`release/embedded-debug-plugin-V1.2.14-standalone.zip`（内含完整且赋予 0755 可执行权限的 `bin/embedded-clion-agent.exe`），用户在 CLion 中“Install Plugin from Disk...”安装即用。
+   - Standalone 发布包：`release/embedded-debug-plugin-V<version>-standalone.zip`（内含完整且赋予 0755 可执行权限的 `bin/embedded-clion-agent.exe`），用户在 CLion 中“Install Plugin from Disk...”安装即用。
 
 ---
 

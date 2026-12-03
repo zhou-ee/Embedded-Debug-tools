@@ -160,4 +160,30 @@ class ScopeDataIntegrityTest {
         assertTrue(series.first.value.isNaN())
         assertEquals(-20f, series.last.value, 0f)
     }
+
+    @Test
+    fun csvPreservesExactPrecisionForWideIntegersAndDoubles() {
+        val u64Var = ScopeVariable("u64_cnt", 0x20000100L, 8, ValueFormat.U64, channelId = 10)
+        val i32Var = ScopeVariable("i32_exact", 0x20000108L, 4, ValueFormat.I32, channelId = 11)
+        val f64Var = ScopeVariable("f64_val", 0x20000110L, 8, ValueFormat.F64, channelId = 12)
+        val snapshot = mapOf(
+            u64Var.channelId to listOf(ScopeSample(1_000_000L, 0f, rawBits = -1L)),
+            i32Var.channelId to listOf(ScopeSample(1_000_000L, 16777216f, rawBits = 16777217L)),
+            f64Var.channelId to listOf(ScopeSample(1_000_000L, 1f, rawBits = 1.0000000000000002.toRawBits())),
+        )
+        val csv = StringWriter()
+        assertEquals(1, ScopeCsv.write(csv, listOf(u64Var, i32Var, f64Var), snapshot))
+        assertEquals(
+            "time,u64_cnt,i32_exact,f64_val\n0.001000000,18446744073709551615,16777217,1.0000000000000002\n",
+            csv.toString(),
+        )
+    }
+
+    @Test
+    fun infinitySamplesAreExcludedFromLastValidAndRange() {
+        val series = SampleSeries(chunkSize = 4)
+        series.append(ScopeSample(1_000_000L, 2.5f), 16)
+        series.append(ScopeSample(2_000_000L, Float.POSITIVE_INFINITY), 16)
+        assertEquals(2.5f, series.lastValidValue())
+    }
 }

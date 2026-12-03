@@ -1,6 +1,13 @@
 #include "edt_rtt.h"
 #include "SEGGER_RTT.h"
 
+#if defined(SEGGER_RTT_MAX_NUM_UP_BUFFERS) && (SEGGER_RTT_MAX_NUM_UP_BUFFERS < 3)
+#error "edt_rtt requires SEGGER_RTT_MAX_NUM_UP_BUFFERS >= 3 (Terminal=0, EDT_SCOPE=1, EDT_LOG=2)"
+#endif
+#if defined(SEGGER_RTT_MAX_NUM_DOWN_BUFFERS) && (SEGGER_RTT_MAX_NUM_DOWN_BUFFERS < 2)
+#error "edt_rtt requires SEGGER_RTT_MAX_NUM_DOWN_BUFFERS >= 2 (Terminal=0, EDT_CTRL=1)"
+#endif
+
 /* One writer per physical channel; Terminal (0) remains available to printf.
  * Initialize once: a later SEGGER_RTT_Init() would erase all configured channels. */
 _Alignas(4) static uint8_t scope_buffer[8192];
@@ -23,11 +30,14 @@ void edt_rtt_init(void) {
 }
 
 size_t edt_rtt_write(const uint8_t* data, size_t len) {
-  return edt_rtt_init_status == 0 ? SEGGER_RTT_Write(1, data, (unsigned)len) : 0;
+  if (edt_rtt_init_status != 0 || !data || !len) return 0;
+  return SEGGER_RTT_Write(1, data, (unsigned)len);
 }
 size_t edt_rtt_write_log(const uint8_t* data, size_t len) {
-  return edt_rtt_init_status == 0 ? SEGGER_RTT_Write(2, data, (unsigned)len) : 0;
+  if (edt_rtt_init_status != 0 || !data || !len) return 0;
+  return SEGGER_RTT_Write(2, data, (unsigned)len);
 }
 size_t edt_rtt_read_down(uint8_t* data, size_t len) {
-  return edt_rtt_init_status == 0 ? SEGGER_RTT_Read(1, data, (unsigned)len) : 0;
+  if (edt_rtt_init_status != 0 || !data || !len) return 0;
+  return SEGGER_RTT_Read(1, data, (unsigned)len);
 }

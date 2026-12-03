@@ -115,16 +115,20 @@ object SvdAutoLocator {
             }
         }
 
-        // 3. 从工程名称提取芯片线索，如 "g4_tool_test" -> "G4", "stm32f407" -> "F407"
+        // 3. 从工程名称提取芯片线索，要求词边界或 stm32 前缀，避免误匹配 i2c0 / log4 / ctrl1 等普通词
+        val chipNamePattern = Regex(
+            """(?:^|[_\-\s/\\])(?:stm32)?([fghluw]\d[a-z0-9]*|c0[a-z0-9]*|wb[a-z0-9]*|wl[a-z0-9]*)(?:$|[_\-\s/\\])""",
+            RegexOption.IGNORE_CASE,
+        )
         val projName = project.name
-        val gMatch = Regex("""(?:stm32)?([fghcluw]\d{1,3}[a-z0-9]*)""", RegexOption.IGNORE_CASE).find(projName)
+        val gMatch = chipNamePattern.find(projName)
         if (gMatch != null) {
             return gMatch.groupValues[1].uppercase()
         }
 
         // 4. 从工程根目录名提取
         if (baseDir != null) {
-            val pathMatch = Regex("""(?:stm32)?([fghcluw]\d{1,3}[a-z0-9]*)""", RegexOption.IGNORE_CASE).find(baseDir.name)
+            val pathMatch = chipNamePattern.find(baseDir.name)
             if (pathMatch != null) {
                 return pathMatch.groupValues[1].uppercase()
             }
@@ -143,35 +147,27 @@ object SvdAutoLocator {
     }
 
     private fun findMatchingSvdInRepo(repoDir: File, chipHint: String?): File? {
-        if (!chipHint.isNullOrBlank()) {
-            val lowerHint = chipHint.lowercase()
-            val upperHint = chipHint.uppercase()
+        if (chipHint.isNullOrBlank()) return null
+        val lowerHint = chipHint.lowercase()
+        val upperHint = chipHint.uppercase()
 
-            // 1. 如果子目录直接匹配族系列，如 "stm32g4" / "stm32f4"
-            val familySubDir = repoDir.listFiles()?.firstOrNull {
-                it.isDirectory && (it.name.equals("stm32$lowerHint", ignoreCase = true) ||
-                    (lowerHint.length >= 2 && it.name.equals("stm32${lowerHint.substring(0, 2)}", ignoreCase = true)))
-            }
-            if (familySubDir != null) {
-                val familyFiles = familySubDir.listFiles()?.filter { it.isFile && it.extension.equals("svd", ignoreCase = true) } ?: emptyList()
-                val exact = familyFiles.firstOrNull { it.nameWithoutExtension.uppercase().contains(upperHint) }
-                if (exact != null) return exact
-                if (familyFiles.isNotEmpty()) return familyFiles.first()
-            }
-
-            // 2. 全库搜索包含 chipHint 的 SVD 文件
-            var matched: File? = null
-            repoDir.walkTopDown().maxDepth(5).forEach { f ->
-                if (f.isFile && f.extension.equals("svd", ignoreCase = true)) {
-                    val nameUpper = f.nameWithoutExtension.uppercase()
-                    if (nameUpper.contains(upperHint) || nameUpper.contains("STM32$upperHint")) {
-                        if (matched == null) matched = f
-                    }
-                }
-            }
-            if (matched != null) return matched
+        // 1. 如果子目录直接匹配族系列，如 "stm32g4" / "stm32f4"
+        val familySubDir = repoDir.listFiles()?.firstOrNull {
+            it.isDirectory && (it.name.equals("stm32$lowerHint", ignoreCase = true) ||
+                (lowerHint.length >= 2 && it.name.equals("stm32${lowerHint.substring(0, 2)}", ignoreCase = true)))
+        }
+        if (familySubDir != null) {
+            val familyFiles = familySubDir.listFiles()?.filter { it.isFile && it.extension.equals("svd", ignoreCase = true) } ?: emptyList()
+            val exact = familyFiles.firstOrNull { it.nameWithoutExtension.uppercase().contains(upperHint) }
+            if (exact != null) return exact
+            if (familyFiles.isNotEmpty()) return familyFiles.first()
         }
 
-        return repoDir.walkTopDown().maxDepth(5).firstOrNull { it.isFile && it.extension.equals("svd", ignoreCase = true) }
+        // 2. 全库短路搜索包含 chipHint 的 SVD 文件；无匹配时严禁回退到任意首个芯片 SVD（防止读写错误寄存器地址）
+        return repoDir.walkTopDown().maxDepth(5).firstOrNull { f ->
+            if (!f.isFile || !f.extension.equals("svd", ignoreCase = true)) return@firstOrNull false
+            val nameUpper = f.nameWithoutExtension.uppercase()
+            nameUpper.contains(upperHint) || nameUpper.contains("STM32$upperHint")
+        }
     }
 }

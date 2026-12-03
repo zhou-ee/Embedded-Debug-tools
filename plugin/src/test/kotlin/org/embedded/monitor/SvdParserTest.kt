@@ -157,4 +157,66 @@ class SvdParserTest {
         assertNotNull(gpioa)
         assertTrue(gpioa!!.registers.isNotEmpty())
     }
+
+    @Test
+    fun testRejectsDtdAndXxe() {
+        val xxeXml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <!DOCTYPE device [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+            <device><name>&xxe;</name></device>
+        """.trimIndent()
+        var threw = false
+        try {
+            SvdParser.parse(ByteArrayInputStream(xxeXml.toByteArray(Charsets.UTF_8)))
+        } catch (_: Exception) {
+            threw = true
+        }
+        assertTrue("DTD/XXE XML must be rejected (fail-closed)", threw)
+    }
+
+    @Test
+    fun testClusterDimExpansion() {
+        val xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <device schemaVersion="1.1">
+              <name>TEST</name>
+              <peripherals>
+                <peripheral>
+                  <name>DMA1</name>
+                  <baseAddress>0x40020000</baseAddress>
+                  <registers>
+                    <cluster>
+                      <dim>2</dim>
+                      <dimIncrement>0x14</dimIncrement>
+                      <dimIndex>1,2</dimIndex>
+                      <name>CH%s</name>
+                      <addressOffset>0x08</addressOffset>
+                      <register>
+                        <name>CCR</name>
+                        <addressOffset>0x00</addressOffset>
+                        <size>32</size>
+                      </register>
+                      <register>
+                        <name>CNDTR</name>
+                        <addressOffset>0x04</addressOffset>
+                        <size>32</size>
+                      </register>
+                    </cluster>
+                  </registers>
+                </peripheral>
+              </peripherals>
+            </device>
+        """.trimIndent()
+        val dev = SvdParser.parse(ByteArrayInputStream(xml.toByteArray(Charsets.UTF_8)))
+        val regs = dev.peripherals.single().registers
+        assertEquals(4, regs.size)
+        assertEquals("DMA1/CH1/CCR", regs[0].path)
+        assertEquals(0x40020008L, regs[0].address)
+        assertEquals("DMA1/CH1/CNDTR", regs[1].path)
+        assertEquals(0x4002000CL, regs[1].address)
+        assertEquals("DMA1/CH2/CCR", regs[2].path)
+        assertEquals(0x4002001CL, regs[2].address)
+        assertEquals("DMA1/CH2/CNDTR", regs[3].path)
+        assertEquals(0x40020020L, regs[3].address)
+    }
 }

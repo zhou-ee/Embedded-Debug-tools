@@ -7,6 +7,8 @@
 #include <string.h>
 static uint8_t last[208];
 static unsigned writes, failed;
+static uint8_t uart_last[208];
+static unsigned uart_writes, uart_enabled, uart_last_error;
 static uint8_t down[256], config[84];
 static size_t down_len, down_pos, fragment = 256;
 static unsigned target_reads, last_error;
@@ -25,6 +27,17 @@ static size_t capture(const uint8_t* frame, size_t n) {
 }
 size_t edt_rtt_write(const uint8_t* p, size_t n) { return capture(p, n); }
 size_t edt_rtt_write_log(const uint8_t* p, size_t n) { return capture(p, n); }
+size_t edt_uart_send(const uint8_t* p, size_t n) {
+  if (!uart_enabled) return 0;
+  ++uart_writes;
+  assert(n >= 8 && n == 8u + p[4] + ((unsigned)p[5] << 8));
+  assert(p[0] == 0xa5 && p[1] == 0x5a);
+  assert(n <= sizeof(uart_last));
+  memcpy(uart_last, p, n);
+  if (p[2] == 2) memcpy(config, p, n);
+  if (p[2] == 0x11) uart_last_error = p[10];
+  return n;
+}
 size_t edt_rtt_read_down(uint8_t* p, size_t n) {
   size_t count = down_len - down_pos;
   if (count > n) count = n;
@@ -45,12 +58,31 @@ static uint16_t crc(const uint8_t* data, size_t n) {
   return c;
 }
 static void put32(uint8_t* p, uint32_t value) { memcpy(p, &value, 4); }
+static size_t build_select_frame(uint8_t* out, uint32_t id, uint32_t hz, unsigned count,
+                                 const unsigned* order, uint32_t bad_addr0) {
+  size_t len = 20u + 8u * count;
+  memset(out, 0, len);
+  out[0] = 0xa5; out[1] = 0x5a; out[2] = 0x10; out[4] = (uint8_t)(12u + 8u * count);
+  out[6] = 1; out[7] = (uint8_t)count; put32(out + 10, id); put32(out + 14, hz);
+  for (unsigned i = 0; i < count; ++i) {
+    uint32_t addr = (i == 0 && bad_addr0) ? bad_addr0 : (0x20001000u + 8u * order[i]);
+    put32(out + 18 + 8 * i, addr);
+    put32(out + 22 + 8 * i, 4);
+  }
+  uint16_t c = crc(out + 2, len - 4);
+  memcpy(out + len - 2, &c, 2);
+  return len;
+}
+static size_t build_heartbeat_frame(uint8_t* out) {
+  memset(out, 0, 8);
+  out[0] = 0xa5; out[1] = 0x5a; out[2] = 0x12;
+  uint16_t c = crc(out + 2, 4);
+  memcpy(out + 6, &c, 2);
+  return 8;
+}
 static void select_vars(uint32_t id, uint32_t hz, unsigned count, const unsigned* order) {
-  memset(down, 0, sizeof(down)); down_pos = 0; down_len = 20 + 8 * count;
-  down[0] = 0xa5; down[1] = 0x5a; down[2] = 0x10; down[4] = (uint8_t)(12 + 8 * count);
-  down[6] = 1; down[7] = (uint8_t)count; put32(down + 10, id); put32(down + 14, hz);
-  for (unsigned i = 0; i < count; ++i) { put32(down + 18 + 8 * i, 0x20001000u + 8 * order[i]); put32(down + 22 + 8 * i, 4); }
-  uint16_t c = crc(down + 2, down_len - 4); memcpy(down + down_len - 2, &c, 2);
+  memset(down, 0, sizeof(down)); down_pos = 0;
+  down_len = build_select_frame(down, id, hz, count, order, 0);
 }
 static uint32_t index(void) {
   return last[6] | ((uint32_t)last[7] << 8) | ((uint32_t)last[8] << 16) | ((uint32_t)last[9] << 24);
@@ -126,6 +158,68 @@ int main(void) {
 
   select_vars(51, 1000, 0, order); edt_scope_task(now); reads_before = target_reads;
   edt_scope_task(now + 2); assert(target_reads == reads_before && config[6] == 0);
+
+  /* 1. 发现阶段（host_link == 0）：UART 悬空发送成功时，若 RTT 缓冲瞬态满仍应单独补发 RTT CONFIG */
+  edt_scope_init(1000, 0);
+  writes = uart_writes = failed = 0;
+  uart_enabled = 1;
+  failed = 1; /* 首次 RTT 写入失败，UART 写入成功 */
+  edt_scope_task(100);
+  assert(uart_writes == 1 && writes == 1 && uart_last[2] == 2);
+  edt_scope_task(250); /* 未满 200ms 补发间隔 */
+  assert(writes == 1 && uart_writes == 1);
+  edt_scope_task(300); /* 满 200ms：仅向 RTT 补发 CONFIG，不打扰 UART */
+  assert(writes == 2 && last[2] == 2 && uart_writes == 1);
+  edt_scope_task(600); /* RTT 已成功送达，不再重复补发 */
+  assert(writes == 2 && uart_writes == 1);
+
+  /* 2. 链路切换 RTT → UART 时，非法 SELECT 的 CONTROL_ERROR 必须回往新链路（UART）而非旧链路（RTT） */
+  select_vars(60, 1000, 1, order);
+  edt_scope_task(700); /* 在 RTT 建立会话：host_link = 1 */
+  unsigned rtt_before = writes;
+  unsigned uart_before = uart_writes;
+  uart_last_error = 0; last_error = 0;
+  uint8_t bad_uart_sel[64];
+  size_t bad_len = build_select_frame(bad_uart_sel, 61, 1000, 1, order, 0x40000000u);
+  edt_scope_control_feed(bad_uart_sel, bad_len);
+  assert(uart_last_error == 2 && uart_writes == uart_before + 1);
+  assert(writes == rtt_before && last_error == 0);
+
+  /* 3. edt_scope_control_feed 喂入超出 128B 缓冲的噪声 + 尾随有效 SELECT 帧不得截断丢失 */
+  uint8_t noisy[220];
+  memset(noisy, 0xFF, 160);
+  noisy[20] = 0xA5; noisy[21] = 0x5A; noisy[22] = 0x10; noisy[24] = 12; /* 伪同步噪声 */
+  size_t good_len = build_select_frame(noisy + 160, 99, 500, 1, order, 0);
+  edt_scope_control_feed(noisy, 160u + good_len);
+  edt_scope_task(800);
+  uint32_t cfg_rate = 0, cfg_gen = 0;
+  memcpy(&cfg_rate, config + 7, 4);
+  memcpy(&cfg_gen, config + 14, 4);
+  assert(config[6] == 1 && cfg_rate == 500 && cfg_gen == 99);
+
+  /* 4. now_ms == 0 收到首帧心跳后，6s 断连看门狗仍必须生效，且心跳可唤醒、init 复位全状态 */
+  uart_enabled = 0;
+  edt_scope_init(1000, 1);
+  edt_scope_set_channel(0, 3.5f);
+  down_pos = 0; down_len = build_heartbeat_frame(down);
+  edt_scope_task(0);
+  assert(edt_scope_host_link_down() == 0);
+  edt_scope_task(6000);
+  assert(edt_scope_host_link_down() == 0);
+  unsigned writes_at_timeout = writes;
+  edt_scope_task(6001);
+  assert(edt_scope_host_link_down() == 1);
+  edt_log_send("muted_while_down");
+  assert(writes == writes_at_timeout);
+  down_pos = 0; down_len = build_heartbeat_frame(down);
+  edt_scope_task(7000);
+  assert(edt_scope_host_link_down() == 0);
+  assert(writes > writes_at_timeout);
+  edt_scope_task(13001);
+  assert(edt_scope_host_link_down() == 1);
+  edt_scope_init(1000, 1);
+  assert(edt_scope_host_link_down() == 0);
+
   puts("producer regressions passed");
   return 0;
 }

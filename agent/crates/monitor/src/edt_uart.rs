@@ -5,7 +5,32 @@
 //! 同步打开 + 读超时 1ms：引擎循环驱动的非阻塞语义，与 RTT 源同一
 //! 通道映射路径。
 
-use crate::edt_source::{self, Frame};
+#[cfg(windows)]
+use crate::edt_source;
+use crate::edt_source::Frame;
+
+/// 严格校验并归一化 Windows COM 串口名（仅允许 `COM<数字>`，可带 `\\.\` 前缀）。
+/// 拒绝路径遍历、NUL、任意设备名（如 `PhysicalDrive0`）等非法设备路径。
+pub(crate) fn normalize_com_port(port: &str) -> Result<String, String> {
+    let trimmed = port.trim();
+    let bare = trimmed
+        .strip_prefix(r"\\.\")
+        .unwrap_or(trimmed);
+    if bare.len() < 4 || !bare[..3].eq_ignore_ascii_case("COM") {
+        return Err(format!("非法串口名 {port:?}（仅支持 COM<数字> 格式）"));
+    }
+    let num_part = &bare[3..];
+    if num_part.len() > 5 || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("非法串口名 {port:?}（仅支持 COM<数字> 格式）"));
+    }
+    let num: u32 = num_part
+        .parse()
+        .map_err(|_| format!("非法串口名 {port:?}（端口号无效）"))?;
+    if num == 0 {
+        return Err(format!("非法串口名 {port:?}（端口号必须 >= 1）"));
+    }
+    Ok(format!("COM{num}"))
+}
 
 /// 枚举系统串口（注册表 SERIALCOMM：值数据即 DOS 端口名）。
 #[cfg(windows)]
@@ -29,6 +54,7 @@ pub fn list_serial_ports() -> Vec<String> {
     Vec::new()
 }
 
+#[cfg(windows)]
 pub struct UartSource {
     handle: *mut core::ffi::c_void, // HANDLE（同步打开，无 OVERLAPPED）
     pub port: String,
@@ -38,6 +64,33 @@ pub struct UartSource {
     pub last_seq: Option<u8>,
 }
 
+#[cfg(not(windows))]
+pub struct UartSource {
+    pub port: String,
+    pub baud: u32,
+    pub frames_lost: u32,
+    pub last_seq: Option<u8>,
+}
+
+#[cfg(not(windows))]
+impl UartSource {
+    pub fn open(port: &str, _baud: u32) -> Result<Self, String> {
+        if !port.trim().is_empty() {
+            let _ = normalize_com_port(port)?;
+        }
+        Err("当前平台暂不支持 UART 串口数据源".into())
+    }
+
+    pub fn send_selection(&mut self, _frame: &[u8]) -> Result<usize, String> {
+        Err("当前平台暂不支持 UART 串口数据源".into())
+    }
+
+    pub fn poll(&mut self) -> Result<Vec<Frame>, String> {
+        Err("当前平台暂不支持 UART 串口数据源".into())
+    }
+}
+
+#[cfg(windows)]
 impl UartSource {
     /// 打开串口并配置波特率（8N1）。失败返回错误描述。
     pub fn open(port: &str, baud: u32) -> Result<Self, String> {
@@ -58,10 +111,12 @@ impl UartSource {
         use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
         const GENERIC_READ: u32 = 0x8000_0000;
         const GENERIC_WRITE: u32 = 0x4000_0000;
-        // COM 口大于 9 需 \\.\ 前缀；统一加前缀最稳妥
-        let mut full: Vec<u16> = vec![b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16];
-        full.extend(port.replace("\\\\.\\", "").chars().map(|c| c as u16));
-        full.push(0);
+        let normalized = normalize_com_port(port)?;
+        // COM 口大于 9 需 \\.\ 前缀；经白名单归一化后统一以 UTF-16 编码传递
+        let full: Vec<u16> = format!(r"\\.\{normalized}")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let handle = unsafe {
             CreateFileW(
                 full.as_ptr(),
@@ -74,12 +129,12 @@ impl UartSource {
             )
         };
         if handle.is_null() || handle as usize == usize::MAX {
-            return Err(format!("串口 {port} 打开失败（被占用或不存在）"));
+            return Err(format!("串口 {normalized} 打开失败（被占用或不存在）"));
         }
         // 先取得所有权，配置任一步失败也由 Drop 释放串口。
         let source = Self {
             handle,
-            port: port.to_string(),
+            port: normalized,
             baud,
             decoder: edt_source::FrameDecoder::new(),
             frames_lost: 0,
@@ -210,9 +265,41 @@ impl UartSource {
     }
 }
 
+#[cfg(windows)]
 impl Drop for UartSource {
     fn drop(&mut self) {
         use windows_sys::Win32::Foundation::CloseHandle;
         unsafe { CloseHandle(self.handle as _) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_com_port;
+
+    #[test]
+    fn com_port_validation_accepts_valid_and_rejects_arbitrary_devices() {
+        assert_eq!(normalize_com_port("COM3").unwrap(), "COM3");
+        assert_eq!(normalize_com_port("com12").unwrap(), "COM12");
+        assert_eq!(normalize_com_port(r"\\.\COM15").unwrap(), "COM15");
+        assert_eq!(normalize_com_port("  COM7  ").unwrap(), "COM7");
+
+        for bad in [
+            "",
+            "COM",
+            "COM0",
+            "PhysicalDrive0",
+            r"\\.\PhysicalDrive0",
+            r"pipe\foo",
+            r"COM3\..\PhysicalDrive0",
+            "COM3\0extra",
+            "COM999999",
+            "/dev/ttyUSB0",
+        ] {
+            assert!(
+                normalize_com_port(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

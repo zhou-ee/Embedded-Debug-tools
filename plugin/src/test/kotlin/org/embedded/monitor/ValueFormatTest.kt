@@ -40,6 +40,8 @@ class ValueFormatTest {
         assertEquals(ValueFormat.F32 to 4, ValueFormat.fromTypeAlias("float"))
         assertEquals(ValueFormat.U32 to 4, ValueFormat.fromTypeAlias("uint32_t"))
         assertEquals(ValueFormat.I8 to 1, ValueFormat.fromTypeAlias("int8_t"))
+        assertEquals(ValueFormat.U8 to 1, ValueFormat.fromTypeAlias("_Bool"))
+        assertEquals(ValueFormat.U8 to 1, ValueFormat.fromTypeAlias("bool"))
         assertEquals(null, ValueFormat.fromTypeAlias("my_struct"))
     }
 
@@ -103,5 +105,31 @@ class ValueFormatTest {
         )
         val formatted = org.embedded.monitor.watch.WatchValueFormatter.format(item, byteArrayOf(0x12, 0x34))
         assertEquals("0x00003412", formatted)
+    }
+
+    @Test
+    fun formatEditableValueRoundTripsCharsAndEnums() {
+        val charNode = org.embedded.monitor.agent.SymbolNode("ch", "char", 0x20000000L, 1, "unsigned")
+        val charBytes = byteArrayOf(65) // 'A'
+        assertEquals("65 'A'", org.embedded.monitor.watch.WatchValueFormatter.formatNativeValue(charNode, charBytes))
+        val editableChar = org.embedded.monitor.watch.WatchValueFormatter.formatEditableValue(charNode, charBytes)
+        assertEquals("65", editableChar)
+        assertEquals(
+            65,
+            org.embedded.monitor.watch.WatchValueFormatter.encodeValue(editableChar, "unsigned", 1)?.get(0)?.toInt(),
+        )
+
+        val enumNode = org.embedded.monitor.agent.SymbolNode(
+            "mode", "Mode", 0x20000004L, 4, "unsigned",
+            enumValues = listOf(listOf(3L, "ST_RUN")),
+        )
+        val enumBytes = byteArrayOf(3, 0, 0, 0)
+        assertEquals("ST_RUN", org.embedded.monitor.watch.WatchValueFormatter.formatNativeValue(enumNode, enumBytes))
+        val editableEnum = org.embedded.monitor.watch.WatchValueFormatter.formatEditableValue(enumNode, enumBytes)
+        assertEquals("3", editableEnum)
+        assertEquals(
+            3,
+            org.embedded.monitor.watch.WatchValueFormatter.encodeValue(editableEnum, "unsigned", 4)?.get(0)?.toInt(),
+        )
     }
 }

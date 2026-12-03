@@ -10,6 +10,7 @@
 //! 见 probe/usb_util.rs InterfaceExt）在突发间隙自然互斥，无需额外锁。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// 已登记的 V2 接口（Interface 可 Clone，内部为 Arc）。
@@ -23,15 +24,20 @@ pub struct V2Endpoint {
     pub out_ep: u8,
 }
 
-fn registry() -> &'static Mutex<HashMap<String, V2Endpoint>> {
-    static REG: OnceLock<Mutex<HashMap<String, V2Endpoint>>> = OnceLock::new();
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn registry() -> &'static Mutex<HashMap<String, (u64, V2Endpoint)>> {
+    static REG: OnceLock<Mutex<HashMap<String, (u64, V2Endpoint)>>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// 探针打开时登记（序列号为键；无序列号用空串）。
-pub fn register(serial: Option<&str>, endpoint: V2Endpoint) {
+/// 探针打开时登记（序列号为键；无序列号用空串），返回 `(key, token)` 供 Drop 精确注销。
+pub fn register(serial: Option<&str>, endpoint: V2Endpoint) -> (String, u64) {
     let key = serial.unwrap_or_default().to_string();
-    registry().lock().unwrap().insert(key, endpoint);
+    let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(key.clone(), (token, endpoint));
+    (key, token)
 }
 
 /// 按序列号取接口句柄（克隆，登记项保留）。
@@ -41,20 +47,31 @@ pub fn get(serial: &str) -> Option<V2Endpoint> {
     // 引擎线程在 ensure_pipeline 永久阻塞（独立 probe-rs 采样全静默的真凶）。
     // MutexGuard 是语句级临时值，生命周期贯穿整条调用链，or_else 运行期间
     // 锁仍被持有。
-    let map = registry().lock().unwrap();
+    let map = registry().lock().unwrap_or_else(|e| e.into_inner());
     map.get(serial)
-        .cloned()
+        .map(|(_, ep)| ep.clone())
         .or_else(|| {
             // 未提供/未匹配序列号时：恰好只有一个登记项则直接使用
             if map.len() == 1 {
-                map.values().next().cloned()
+                map.values().next().map(|(_, ep)| ep.clone())
             } else {
                 None
             }
         })
 }
 
+/// 探针关闭时按 token 精确注销（避免晚到的旧实例 Drop 误删同名新探针登记）。
+pub fn unregister_token(serial: &str, token: u64) {
+    let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if map.get(serial).is_some_and(|(t, _)| *t == token) {
+        map.remove(serial);
+    }
+}
+
 /// 探针关闭时移除登记（Disconnect/Shutdown 调用，防陈旧句柄）。
 pub fn unregister(serial: &str) {
-    registry().lock().unwrap().remove(serial);
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(serial);
 }

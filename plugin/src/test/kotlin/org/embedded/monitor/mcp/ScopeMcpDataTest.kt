@@ -247,6 +247,40 @@ class ScopeMcpDataTest {
     }
 
     @Test
+    fun `statistics preserve small variance and drift on high-offset U64 counters`() {
+        // 18446744073709551613 (-3L), 18446744073709551614 (-2L), 18446744073709551615 (-1L)
+        val u64 = channel(
+            "u64", ValueFormat.U64,
+            sample(0L, -3L),
+            sample(1_000_000_000L, -2L),
+            sample(2_000_000_000L, -1L),
+        )
+        val stats = ScopeMcpAnalysis.statistics(u64)
+        assertEquals(3, stats.finitePoints)
+        assertEquals(kotlin.math.sqrt(2.0 / 3.0), checkNotNull(stats.populationStdDev), 1e-12)
+        assertEquals(1.0, checkNotNull(stats.driftPerSecond), 1e-12)
+    }
+
+    @Test
+    fun `lag tolerates realistic SWD sampling jitter around median period`() {
+        val random = kotlin.random.Random(99)
+        // 49 样本（去除前 2 点空滞后剩 47 点、46 个间隔，23 个 +80us 与 23 个 -80us 均衡抵消，平均周期精确 1ms）
+        val source = List(49) { random.nextInt(-500, 501).toLong() }
+        // 在 1ms 周期上叠加 ±8% 抖动（真实 USB/SWD 轮询抖动）
+        val times = LongArray(source.size)
+        var t = 0L
+        for (i in source.indices) {
+            times[i] = t
+            t += 1_000_000L + (if (i % 2 == 0) 80_000L else -80_000L)
+        }
+        val reference = channel("1", ValueFormat.I32, *source.mapIndexed { i, v -> sample(times[i], v) }.toTypedArray())
+        val delayed = channel("2", ValueFormat.I32, *source.indices.map { i -> sample(times[i], source.getOrNull(i - 2)) }.toTypedArray())
+        val lag = ScopeMcpAnalysis.lag(reference, delayed, maxLagSamples = 6)
+        assertEquals(2_000_000L, checkNotNull(lag.lagNs))
+        assertEquals(1.0, checkNotNull(lag.correlation), 1e-9)
+    }
+
+    @Test
     fun `pausing during the post trigger interval preserves the crossing and captured prefix`() {
         val id = "1"
         val initial = frame(channel(id, ValueFormat.I32, sample(10_000_000, 1))).copy(nominalPeriodNs = 1_000_000)
@@ -264,6 +298,9 @@ class ScopeMcpDataTest {
         assertEquals(ScopeMcpBounds(10_000_000, 12_000_000), capture.captureBounds)
         assertEquals(11_000_000L, capture.crossing?.point?.timeNs)
         assertEquals(listOf(1L, 5L, 4L), capture.channels.single().samples.map { it.rawBits })
+        val deltas = checkNotNull(capture.quality?.observedCounterDeltas)
+        assertEquals(12_000_000L, deltas.observedFromNs)
+        assertEquals(12_000_000L, deltas.observedThroughNs)
     }
 
     private fun frame(vararg channels: ScopeMcpChannel) =

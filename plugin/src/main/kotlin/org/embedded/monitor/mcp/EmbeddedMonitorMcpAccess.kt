@@ -12,9 +12,12 @@ import com.intellij.openapi.project.Project
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Service(Service.Level.PROJECT)
@@ -22,12 +25,15 @@ internal class EmbeddedMonitorMcpAccess(project: Project) : Disposable {
     private val properties = PropertiesComponent.getInstance(project)
     private var enabled = properties.getBoolean(ACCESS_PROPERTY, DEFAULT_ENABLED)
     private val captures = LinkedHashMap<String, ScopeMcpFrame>()
+    private val captureCsvPaths = LinkedHashMap<String, Path>()
     private val timedCaptureRunning = AtomicBoolean()
     private val recordingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val recordings = LinkedHashMap<String, ScopeMcpRecording>()
     private val triggers = LinkedHashMap<String, ScopeMcpTriggeredCapture>()
     private var activeRecording: ScopeMcpRecording? = null
+    private var activeRecordingJob: Job? = null
     private var activeTrigger: ScopeMcpTriggeredCapture? = null
+    private var activeTriggerJob: Job? = null
 
     @Synchronized
     fun isEnabled(): Boolean = enabled
@@ -46,10 +52,15 @@ internal class EmbeddedMonitorMcpAccess(project: Project) : Disposable {
     }
 
     @Synchronized
-    fun keep(frame: ScopeMcpFrame) {
+    fun keep(frame: ScopeMcpFrame, csvPath: Path? = null) {
         requireEnabled()
-        if (captures.size >= MAX_CAPTURES) captures.remove(captures.keys.first())
+        if (captures.size >= MAX_CAPTURES) {
+            val evicted = captures.keys.first()
+            captures.remove(evicted)
+            captureCsvPaths.remove(evicted)?.let { runCatching { Files.deleteIfExists(it) } }
+        }
         captures[frame.id] = frame
+        if (csvPath != null) captureCsvPaths[frame.id] = csvPath
     }
 
     @Synchronized
@@ -92,11 +103,30 @@ internal class EmbeddedMonitorMcpAccess(project: Project) : Disposable {
         requireEnabled()
         requireCaptureSlot()
         val recording = ScopeMcpRecording(initial, ids, seconds)
-        if (recordings.size >= MAX_CAPTURES) recordings.remove(recordings.keys.first())
+        if (recordings.size >= MAX_CAPTURES) {
+            val evicted = recordings.remove(recordings.keys.first())
+            evicted?.deleteTempFile()
+        }
         val started = recording.status
         recordings[started.recordingId] = recording
         activeRecording = recording
-        recordingScope.launch { recording.record(snapshot) }.invokeOnCompletion { error ->
+        val guardedSnapshot = {
+            synchronized(this@EmbeddedMonitorMcpAccess) {
+                if (!enabled || recordings[started.recordingId] !== recording) {
+                    throw CancellationException("Recording access revoked")
+                }
+            }
+            snapshot()
+        }
+        val job = recordingScope.launch { recording.record(guardedSnapshot) }
+        activeRecordingJob = job
+        job.invokeOnCompletion { error ->
+            synchronized(this@EmbeddedMonitorMcpAccess) {
+                if (activeRecording === recording) {
+                    activeRecording = null
+                    activeRecordingJob = null
+                }
+            }
             if (error != null) {
                 if (error !is CancellationException) LOG.warn("Background scope recording failed", error)
                 recording.fail("Background recording ended unexpectedly.")
@@ -133,17 +163,36 @@ internal class EmbeddedMonitorMcpAccess(project: Project) : Disposable {
         requireCaptureSlot()
         val trigger = ScopeMcpTriggeredCapture(initial, ids, request, exportCsv)
         val started = trigger.status
-        if (triggers.size >= MAX_CAPTURES) triggers.remove(triggers.keys.first())
+        if (triggers.size >= MAX_CAPTURES) {
+            val evicted = triggers.remove(triggers.keys.first())
+            evicted?.deleteTempFile()
+        }
         triggers[started.recordingId] = trigger
         activeTrigger = trigger
-        recordingScope.launch {
-            trigger.record(snapshot) { capture ->
+        val guardedSnapshot = {
+            synchronized(this@EmbeddedMonitorMcpAccess) {
+                if (!enabled || triggers[started.recordingId] !== trigger) {
+                    throw CancellationException("Trigger access revoked")
+                }
+            }
+            snapshot()
+        }
+        val job = recordingScope.launch {
+            trigger.record(guardedSnapshot) { capture ->
                 synchronized(this@EmbeddedMonitorMcpAccess) {
                     if (!enabled || triggers[started.recordingId] !== trigger) throw CancellationException("Trigger access revoked")
                     keep(capture)
                 }
             }
-        }.invokeOnCompletion { error ->
+        }
+        activeTriggerJob = job
+        job.invokeOnCompletion { error ->
+            synchronized(this@EmbeddedMonitorMcpAccess) {
+                if (activeTrigger === trigger) {
+                    activeTrigger = null
+                    activeTriggerJob = null
+                }
+            }
             if (error != null) {
                 if (error !is CancellationException) LOG.warn("Background scope trigger failed", error)
                 trigger.fail()
@@ -186,9 +235,19 @@ internal class EmbeddedMonitorMcpAccess(project: Project) : Disposable {
 
     private fun clearCaptures() {
         captures.clear()
-        activeRecording?.cancel()
+        captureCsvPaths.values.forEach { runCatching { Files.deleteIfExists(it) } }
+        captureCsvPaths.clear()
+        activeRecordingJob?.cancel()
+        activeRecordingJob = null
+        activeRecording?.abortForRevocation()
+        activeRecording = null
+        recordings.values.forEach { it.deleteTempFile() }
         recordings.clear()
-        activeTrigger?.cancel()
+        activeTriggerJob?.cancel()
+        activeTriggerJob = null
+        activeTrigger?.abortForRevocation()
+        activeTrigger = null
+        triggers.values.forEach { it.deleteTempFile() }
         triggers.clear()
     }
 

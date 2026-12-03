@@ -13,6 +13,7 @@ import org.embedded.monitor.core.ScopeSample
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -117,24 +118,38 @@ internal class ScopeDiagnosticStore(private val directory: Path) {
             } catch (_: AtomicMoveNotSupportedException) {
                 Files.move(pending, file)
             }
+            pruneOldRecords()
         } finally {
             Files.deleteIfExists(pending)
         }
         return ScopeDiagnosticDetails(record, file.toString(), frame.copy(id = id).status())
     }
 
+    private fun pruneOldRecords() {
+        runCatching {
+            val all = Files.list(directory).use { paths ->
+                paths.filter { Files.isRegularFile(it, NOFOLLOW_LINKS) && RECORD_FILE.matches(it.fileName.toString()) }
+                    .sorted(compareByDescending<Path> { Files.getLastModifiedTime(it).toMillis() })
+                    .toList()
+            }
+            for (stale in all.drop(MAX_RECORDS)) {
+                runCatching { Files.deleteIfExists(stale) }
+            }
+        }
+    }
+
     fun list(): List<ScopeDiagnosticRecord> {
         if (!Files.isDirectory(directory)) return emptyList()
         val newest = Files.list(directory).use { paths ->
             paths.filter { Files.isRegularFile(it, NOFOLLOW_LINKS) && RECORD_FILE.matches(it.fileName.toString()) }
-                .sorted(compareByDescending<Path> { Files.getLastModifiedTime(it).toMillis() }).limit(100).toList()
+                .sorted(compareByDescending<Path> { Files.getLastModifiedTime(it).toMillis() }).limit(MAX_RECORDS.toLong()).toList()
         }
         return newest.mapNotNull { path ->
             try {
                 ZipFile(path.toFile()).use { manifest(it, path.fileName.toString().removeSuffix(SUFFIX)).record }
             } catch (_: IOException) {
                 null
-            } catch (_: IllegalArgumentException) {
+            } catch (_: RuntimeException) {
                 null
             }
         }
@@ -144,9 +159,11 @@ internal class ScopeDiagnosticStore(private val directory: Path) {
         ScopeDiagnosticDetails(data.record, file(id).toString(), data.frame.copy(id = id).status())
     }
 
-    fun replay(id: String): ScopeMcpFrame = open(id) { zip, data ->
+    fun replay(id: String): ScopeMcpFrame = loadRecordAndFrame(id).second
+
+    private fun loadRecordAndFrame(id: String): Pair<ScopeDiagnosticRecord, ScopeMcpFrame> = open(id) { zip, data ->
         val bounds = data.record.bounds
-        val channels = DataInputStream(zip.getInputStream(requiredEntry(zip, SAMPLES, 16_777_216))).use { input ->
+        val channels = DataInputStream(boundedEntryStream(zip, SAMPLES, SAMPLES_LIMIT)).use { input ->
             val decoded = data.frame.channels.map { channel ->
                 val count = input.readInt()
                 require(count in 0..ScopeMcpData.MAX_CAPTURE_POINTS_PER_CHANNEL) { "Invalid diagnostic sample count." }
@@ -166,13 +183,13 @@ internal class ScopeDiagnosticStore(private val directory: Path) {
             require(input.read() == -1) { "Unexpected diagnostic sample data." }
             decoded
         }
-        data.frame.copy(id = id, channels = channels)
+        data.record to data.frame.copy(id = id, channels = channels)
     }
 
     fun compare(baseline: String, current: String): ScopeDiagnosticComparison {
         require(baseline != current) { "Choose two different diagnostic records." }
-        val left = replay(baseline)
-        val right = replay(current)
+        val (leftRecord, left) = loadRecordAndFrame(baseline)
+        val (rightRecord, right) = loadRecordAndFrame(current)
         val firstChannels = left.channels.groupBy { it.name to it.format }
         val secondChannels = right.channels.groupBy { it.name to it.format }
         val channels = firstChannels.mapNotNull { (key, matches) ->
@@ -188,7 +205,7 @@ internal class ScopeDiagnosticStore(private val directory: Path) {
             val after = right.incident?.section(name)
             if (before == null && after == null) null else name to compareSection(before, after)
         }.toMap()
-        return ScopeDiagnosticComparison(details(baseline).record, details(current).record, channels,
+        return ScopeDiagnosticComparison(leftRecord, rightRecord, channels,
             compareFreeRtos(left, right), debugger)
     }
 
@@ -273,9 +290,10 @@ internal class ScopeDiagnosticStore(private val directory: Path) {
     }
 
     private fun manifest(zip: ZipFile, id: String): Manifest {
-        val entry = requiredEntry(zip, MANIFEST, MANIFEST_LIMIT.toLong())
         val result = try {
-            zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { gson.fromJson(it, Manifest::class.java) }
+            boundedEntryStream(zip, MANIFEST, MANIFEST_LIMIT.toLong()).bufferedReader(Charsets.UTF_8).use {
+                gson.fromJson(it, Manifest::class.java)
+            }
         } catch (_: JsonParseException) {
             throw IllegalArgumentException("Invalid diagnostic record manifest.")
         }
@@ -283,14 +301,70 @@ internal class ScopeDiagnosticStore(private val directory: Path) {
         val record = requireNotNull(result.record) { "Missing diagnostic record metadata." }
         val frame = requireNotNull(result.frame) { "Missing diagnostic scope context." }
         val bounds = requireNotNull(record.bounds) { "Missing diagnostic record bounds." }
-        require(record.recordId == id && frame.captureBounds == bounds && bounds.fromNs >= 0 &&
-            bounds.toNs >= bounds.fromNs) { "Invalid diagnostic record metadata." }
-        ScopeMcpData.validateChannels(requireNotNull(frame.channels).map { it.id })
+        // Gson 反射反序列化会绕过 Kotlin 非空声明：逐项校验反序列化后所有非空字段，防 NPE / 坏档污染
+        @Suppress("SENSELESS_COMPARISON")
+        require(
+            record.recordId == id &&
+                record.title != null &&
+                record.captureId != null &&
+                record.channels != null &&
+                record.channels.all { it != null } &&
+                frame.id != null &&
+                frame.state != null &&
+                frame.selectedSource != null &&
+                frame.channels != null &&
+                frame.captureBounds == bounds &&
+                bounds.fromNs >= 0 &&
+                bounds.toNs >= bounds.fromNs &&
+                frame.channels.all { ch ->
+                    ch != null && ch.id != null && ch.name != null && ch.format != null && ch.samples != null
+                } &&
+                (frame.timeline == null || frame.timeline.all {
+                    it != null && it.streamId != null && it.kind != null && it.clock != null && it.detail != null
+                }),
+        ) { "Invalid diagnostic record metadata." }
+        ScopeMcpData.validateChannels(frame.channels.map { it.id })
         return result
     }
 
-    private fun requiredEntry(zip: ZipFile, name: String, maxBytes: Long): ZipEntry =
-        requireNotNull(zip.getEntry(name)?.takeIf { it.size in 1..maxBytes && !it.isDirectory }) { "Invalid diagnostic archive entry $name." }
+    /** 读取 ZIP 条目并按实际解压字节数强制封顶，防御伪造 ZipEntry.size 头的解压炸弹。 */
+    private fun boundedEntryStream(zip: ZipFile, name: String, maxBytes: Long): InputStream {
+        val entry = requireNotNull(zip.getEntry(name)?.takeIf { !it.isDirectory && it.size != 0L && it.size <= maxBytes }) {
+            "Invalid diagnostic archive entry $name."
+        }
+        return BoundedInputStream(zip.getInputStream(entry), maxBytes, name)
+    }
+
+    private class BoundedInputStream(
+        private val delegate: InputStream,
+        private val limit: Long,
+        private val entryName: String,
+    ) : InputStream() {
+        private var readBytes = 0L
+
+        override fun read(): Int {
+            val b = delegate.read()
+            if (b >= 0) {
+                readBytes++
+                if (readBytes > limit) throw IllegalArgumentException("Diagnostic archive entry $entryName exceeds size limit.")
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (len == 0) return 0
+            val remaining = limit - readBytes
+            val toRead = if (remaining < 0) 1 else minOf(len.toLong(), remaining + 1).toInt()
+            val n = delegate.read(b, off, toRead)
+            if (n > 0) {
+                readBytes += n
+                if (readBytes > limit) throw IllegalArgumentException("Diagnostic archive entry $entryName exceeds size limit.")
+            }
+            return n
+        }
+
+        override fun close() = delegate.close()
+    }
 
     private fun file(id: String): Path {
         require(RECORD_ID.matches(id)) { "Invalid diagnostic record ID." }
@@ -300,9 +374,11 @@ internal class ScopeDiagnosticStore(private val directory: Path) {
     companion object {
         private val gson = GsonBuilder().serializeNulls().create()
         private const val SCHEMA = 1
+        private const val MAX_RECORDS = 100
         private const val MANIFEST = "manifest.json"
         private const val MANIFEST_LIMIT = 8 * 1024 * 1024
         private const val SAMPLES = "samples.bin"
+        private const val SAMPLES_LIMIT = 16_777_216L
         private const val SUFFIX = ".edt-record.zip"
         private val RECORD_ID = Regex("record-[0-9a-f-]{36}")
         private val RECORD_FILE = Regex(RECORD_ID.pattern + Regex.escape(SUFFIX))

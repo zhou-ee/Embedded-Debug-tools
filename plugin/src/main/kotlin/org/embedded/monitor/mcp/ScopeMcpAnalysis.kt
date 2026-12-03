@@ -32,11 +32,73 @@ internal object ScopeMcpAnalysis {
     }
 
     fun statistics(channel: ScopeMcpChannel): ScopeMcpStatistics {
-        val scale = channel.samples.maxOfOrNull { abs(numeric(it, channel.format) ?: 0.0) } ?: 0.0
+        val format = channel.format
         val origin = channel.samples.firstOrNull()?.timestampNanos ?: 0
-        val moments = Moments()
+        val wideInteger = format == ValueFormat.I64 || format == ValueFormat.U64
+        if (wideInteger) {
+            // 64 位整数先按精确整数做首值偏移，再转 Double 计算均值/方差/漂移，避免大基线下的精度灾难性抵消
+            val firstSample = channel.samples.firstOrNull { it.rawBits != null }
+                ?: return ScopeMcpStatistics(0, null, null, null)
+            val refBits = checkNotNull(firstSample.rawBits)
+            val baseDouble = numeric(firstSample, format) ?: return ScopeMcpStatistics(0, null, null, null)
+            fun exactDelta(bits: Long): Double {
+                val above = if (format.isUnsigned) bits.toULong() >= refBits.toULong() else bits >= refBits
+                return if (above) (bits.toULong() - refBits.toULong()).toDouble()
+                else -(refBits.toULong() - bits.toULong()).toDouble()
+            }
+            var scale = 0.0
+            for (sample in channel.samples) {
+                val bits = sample.rawBits ?: continue
+                scale = maxOf(scale, abs(exactDelta(bits)))
+            }
+            val moments = Moments()
+            for (sample in channel.samples) {
+                val bits = sample.rawBits ?: continue
+                val seconds = (sample.timestampNanos - origin) / 1_000_000_000.0
+                val delta = exactDelta(bits)
+                moments.add(seconds, if (scale == 0.0) 0.0 else delta / scale)
+            }
+            if (moments.count == 0) return ScopeMcpStatistics(0, null, null, null)
+            return ScopeMcpStatistics(
+                moments.count,
+                baseDouble + moments.meanY.coerceIn(-1.0, 1.0) * scale,
+                sqrt((moments.sumYY / moments.count).coerceIn(0.0, 1.0)) * scale,
+                if (moments.sumXX > 0) (moments.sumXY / moments.sumXX * scale).takeIf(Double::isFinite) else null,
+            )
+        }
+        val firstValue = channel.samples.firstNotNullOfOrNull { numeric(it, format) }
+            ?: return ScopeMcpStatistics(0, null, null, null)
+        // 若所有样本相对首值差值均有限，则按首值中心化再缩放，消除高直流偏置下的方差/漂移抵消
+        var shiftedScale = 0.0
+        var canShift = true
         for (sample in channel.samples) {
-            val value = numeric(sample, channel.format) ?: continue
+            val value = numeric(sample, format) ?: continue
+            val delta = value - firstValue
+            if (!delta.isFinite()) {
+                canShift = false
+                break
+            }
+            shiftedScale = maxOf(shiftedScale, abs(delta))
+        }
+        val moments = Moments()
+        if (canShift) {
+            for (sample in channel.samples) {
+                val value = numeric(sample, format) ?: continue
+                val seconds = (sample.timestampNanos - origin) / 1_000_000_000.0
+                val delta = value - firstValue
+                moments.add(seconds, if (shiftedScale == 0.0) 0.0 else delta / shiftedScale)
+            }
+            if (moments.count == 0) return ScopeMcpStatistics(0, null, null, null)
+            return ScopeMcpStatistics(
+                moments.count,
+                firstValue + moments.meanY.coerceIn(-1.0, 1.0) * shiftedScale,
+                sqrt((moments.sumYY / moments.count).coerceIn(0.0, 1.0)) * shiftedScale,
+                if (moments.sumXX > 0) (moments.sumXY / moments.sumXX * shiftedScale).takeIf(Double::isFinite) else null,
+            )
+        }
+        val scale = channel.samples.maxOfOrNull { abs(numeric(it, format) ?: 0.0) } ?: 0.0
+        for (sample in channel.samples) {
+            val value = numeric(sample, format) ?: continue
             val seconds = (sample.timestampNanos - origin) / 1_000_000_000.0
             moments.add(seconds, if (scale == 0.0) 0.0 else value / scale)
         }
@@ -94,7 +156,7 @@ internal object ScopeMcpAnalysis {
         if (common.size < MIN_LAG_POINTS) {
             return result.copy(unavailableReason = "Need at least $MIN_LAG_POINTS contiguous synchronized samples.")
         }
-        val period = common[1].timeNs - common[0].timeNs
+        val period = (common.last().timeNs - common.first().timeNs) / (common.size - 1)
         val bound = minOf(maxLagSamples, common.size / 4)
         // Each candidate compares the same number of points.
         val xScale = common.maxOf { abs(it.x) }
@@ -117,28 +179,18 @@ internal object ScopeMcpAnalysis {
     }
 
     private fun longestCommonSegment(a: ScopeMcpChannel, b: ScopeMcpChannel): List<CommonPoint> {
-        var best = emptyList<CommonPoint>()
-        var segment = ArrayDeque<CommonPoint>()
-        var bestLength = 0
-        var length = 0
-        var period = 0L
-        fun reset() {
-            if (length >= bestLength && segment.isNotEmpty()) {
-                best = segment.toList()
-                bestLength = length
-            }
-            segment = ArrayDeque()
-            length = 0
-            period = 0
-        }
+        // 先收集同步有效点序列并按显式缺口/无效值切分，再基于中位周期与 ±20% 抖动容差切出最长准等间隔段，
+        // 兼容常规 SWD/USB 采样抖动（与 ScopeSpectrum 保持一致）同时仍拒绝真实空档或乱序流。
+        val synced = ArrayList<SyncedPoint>()
         var i = 0
         var j = 0
+        var broke = false
         while (i < a.samples.size && j < b.samples.size) {
             val x = a.samples[i]
             val y = b.samples[j]
             if (x.timestampNanos != y.timestampNanos) {
                 if (x.timestampNanos < y.timestampNanos) i++ else j++
-                reset()
+                broke = true
                 continue
             }
             i++
@@ -146,20 +198,52 @@ internal object ScopeMcpAnalysis {
             val vx = numeric(x, a.format)
             val vy = numeric(y, b.format)
             if (vx == null || vy == null) {
-                reset()
+                broke = true
                 continue
             }
-            val delta = segment.lastOrNull()?.let { x.timestampNanos - it.timeNs }
-            if (x.gapBefore || y.gapBefore || delta != null && (delta <= 0 || period > 0 && abs(delta - period) > maxOf(1L, period / 100))) reset()
-            if (period == 0L && segment.isNotEmpty()) period = checkNotNull(delta)
+            synced.add(SyncedPoint(x.timestampNanos, vx, vy, broke || x.gapBefore || y.gapBefore))
+            broke = false
+        }
+        if (synced.size < MIN_LAG_POINTS) return emptyList()
+        val intervals = LongArray(synced.size - 1)
+        var intervalCount = 0
+        for (k in 1 until synced.size) {
+            if (!synced[k].gapBefore) {
+                val delta = synced[k].timeNs - synced[k - 1].timeNs
+                if (delta > 0) intervals[intervalCount++] = delta
+            }
+        }
+        if (intervalCount == 0) return emptyList()
+        intervals.sort(0, intervalCount)
+        val medianPeriod = intervals[(intervalCount - 1) / 2]
+        val tolerance = maxOf(1L, medianPeriod / 5)
+
+        var best = emptyList<CommonPoint>()
+        var segment = ArrayDeque<CommonPoint>()
+        var bestLength = 0
+        var length = 0
+        fun reset() {
+            if (length >= bestLength && segment.isNotEmpty()) {
+                best = segment.toList()
+                bestLength = length
+            }
+            segment = ArrayDeque()
+            length = 0
+        }
+        for (pt in synced) {
+            val delta = segment.lastOrNull()?.let { pt.timeNs - it.timeNs }
+            if (pt.gapBefore || (delta != null && (delta <= 0 || abs(delta - medianPeriod) > tolerance))) {
+                reset()
+            }
             if (segment.size == MAX_LAG_POINTS) segment.removeFirst()
-            segment.addLast(CommonPoint(x.timestampNanos, vx, vy))
+            segment.addLast(CommonPoint(pt.timeNs, pt.x, pt.y))
             length++
         }
         reset()
         return best
     }
 
+    private data class SyncedPoint(val timeNs: Long, val x: Double, val y: Double, val gapBefore: Boolean)
     private data class CommonPoint(val timeNs: Long, val x: Double, val y: Double)
 
     private class Moments {

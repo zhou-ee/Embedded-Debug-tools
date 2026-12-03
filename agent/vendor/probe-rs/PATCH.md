@@ -8,13 +8,17 @@
 
 1. 新增 `src/probe/cmsisdap/v2_registry.rs`
    - CMSIS-DAP v2 接口句柄共享注册表：按探针序列号登记
-     `(nusb::Interface, in_ep, out_ep)`，提供 `register` / `get` / `unregister`。
+     `(nusb::Interface, in_ep, out_ep)`，采用单调递增代际令牌与防毒锁
+     （poison-tolerant lock），提供 `register` / `get` / `unregister` / `unregister_token`。
 
 2. `src/probe/cmsisdap/mod.rs`
    - `mod` 声明区追加 `pub mod v2_registry;`；
+   - `CmsisDap` 结构体增加 `v2_reg_key: Option<(String, u64)>` 字段，`impl Drop for CmsisDap`
+     在销毁时调用 `v2_registry::unregister_token` 精确注销，避免长期钉住
+     `nusb::Interface` 与 WinUSB 独占句柄；
    - `impl CmsisDap` 新增私有方法 `v2_endpoints()`（读 V2 枚举成员，无副作用）；
    - `ProbeFactory::open` 在探针打开成功后调用 `v2_registry::register`
-     登记句柄（失败不拦截打开流程——登记路径不产生错误返回）。
+     登记句柄并保存令牌（失败不拦截打开流程——登记路径不产生错误返回）。
 
 ## 为什么需要
 

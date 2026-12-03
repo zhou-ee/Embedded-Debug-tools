@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 struct Entry {
     index: Arc<ElfIndex>,
-    mtime: Option<SystemTime>,
+    stamp: Option<(SystemTime, u64)>,
 }
 
 pub struct ElfCache {
@@ -32,12 +32,14 @@ impl ElfCache {
         let canonical = path
             .canonicalize()
             .map_err(|e| format!("ELF 路径不存在: {} ({e})", path.display()))?;
-        let mtime = std::fs::metadata(&canonical).ok().and_then(|m| m.modified().ok());
-        // 快路径：命中且未变，直接返回。
-        {
+        let stamp = std::fs::metadata(&canonical)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+        // 快路径：命中且元数据一致（mtime + size），直接返回；无法获取元数据时不命中缓存。
+        if stamp.is_some() {
             let entries = self.entries.lock();
             if let Some(entry) = entries.get(&canonical) {
-                if entry.mtime == mtime {
+                if entry.stamp == stamp {
                     return Ok(entry.index.clone());
                 }
             }
@@ -49,9 +51,11 @@ impl ElfCache {
         let index = Arc::new(index);
         let mut entries = self.entries.lock();
         // 双检：加载期间其他线程可能已重建同一索引，复用避免重复持有两份
-        if let Some(entry) = entries.get(&canonical) {
-            if entry.mtime == mtime {
-                return Ok(entry.index.clone());
+        if stamp.is_some() {
+            if let Some(entry) = entries.get(&canonical) {
+                if entry.stamp == stamp {
+                    return Ok(entry.index.clone());
+                }
             }
         }
         // 活动索引由会话持有，逐出缓存项不影响正在使用的快照。
@@ -60,7 +64,7 @@ impl ElfCache {
                 entries.remove(&victim);
             }
         }
-        entries.insert(canonical.clone(), Entry { index: index.clone(), mtime });
+        entries.insert(canonical.clone(), Entry { index: index.clone(), stamp });
         Ok(index)
     }
 

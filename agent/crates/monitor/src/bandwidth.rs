@@ -47,21 +47,36 @@ pub fn merge_blocks(targets: &[(u64, u64)], freq_hz: f64) -> Vec<MemBlock> {
         let aligned_addr = addr & !3;
         let aligned_end = (addr + size + 3) & !3;
         let aligned_size = aligned_end - aligned_addr;
-        match blocks.last_mut() {
-            // 入参已排序 → 当前 addr 必然 >= 上一块的 start。addr 落在上一块内
-            // （gap=0）或与上一块足够近时并入，大小取并集。
-            // 对齐到 4 字节边界，保障下层探针采用 32 位原子字访问，消除非原子字节撕裂。
-            Some(last) => {
-                let last_end = last.start + last.size;
-                let gap = aligned_addr.saturating_sub(last_end);
-                let merged_size = aligned_end.max(last_end) - last.start;
-                if gap <= gap_limit && merged_size <= max_block {
-                    last.size = merged_size;
-                    continue;
-                }
-                blocks.push(MemBlock { start: aligned_addr, size: aligned_size });
+        // 若上一块已完整覆盖本目标（如大目标之后紧跟其内部子字段），直接跳过避免重复重叠块
+        if let Some(last) = blocks.last_mut() {
+            let last_end = last.start + last.size;
+            if aligned_end <= last_end {
+                continue;
             }
-            None => blocks.push(MemBlock { start: aligned_addr, size: aligned_size }),
+            let gap = aligned_addr.saturating_sub(last_end);
+            let merged_size = aligned_end.max(last_end) - last.start;
+            if gap <= gap_limit && merged_size <= max_block {
+                last.size = merged_size;
+                continue;
+            }
+        }
+        // 单目标超过 MAX_BLOCK_BYTES 时按 MAX_BLOCK_BYTES 切分，防止绕过上限；
+        // 合法单目标（<= MAX_BLOCK_BYTES，含非对齐 4 字节对齐扩展）保持整块以保证切片连续性
+        if size <= MAX_BLOCK_BYTES {
+            blocks.push(MemBlock {
+                start: aligned_addr,
+                size: aligned_size,
+            });
+        } else {
+            let mut cursor = aligned_addr;
+            while cursor < aligned_end {
+                let chunk = (aligned_end - cursor).min(MAX_BLOCK_BYTES);
+                blocks.push(MemBlock {
+                    start: cursor,
+                    size: chunk,
+                });
+                cursor += chunk;
+            }
         }
     }
     blocks
@@ -142,5 +157,25 @@ mod tests {
         let (ok, usage) = check_feasibility(&[(0x2000_0000, 4)], 5000.0);
         assert!(!ok);
         assert!(usage > EFFECTIVE_BANDWIDTH_BPS);
+    }
+
+    #[test]
+    fn contained_target_does_not_emit_duplicate_block() {
+        // 高频下 max_block=64，大目标 128B 之后紧跟其内部子字段不应产生重复块
+        let blocks = merge_blocks(&[(0x2000_0000, 128), (0x2000_0010, 4)], 5000.0);
+        assert_eq!(blocks, vec![MemBlock { start: 0x2000_0000, size: 128 }]);
+    }
+
+    #[test]
+    fn oversized_single_target_is_split_at_max_block_bytes() {
+        let blocks = merge_blocks(&[(0x2000_0000, 10_000)], 5.0);
+        assert_eq!(
+            blocks,
+            vec![
+                MemBlock { start: 0x2000_0000, size: 4096 },
+                MemBlock { start: 0x2000_1000, size: 4096 },
+                MemBlock { start: 0x2000_2000, size: 1808 },
+            ]
+        );
     }
 }

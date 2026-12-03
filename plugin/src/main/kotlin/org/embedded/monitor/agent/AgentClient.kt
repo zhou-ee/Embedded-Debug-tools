@@ -38,9 +38,9 @@ class AgentClient(
     private val nextId = AtomicLong(1)
     private val pending = ConcurrentHashMap<Long, CompletableFuture<JsonObject>>()
 
-    private var process: Process? = null
-    private var socket: Socket? = null
-    private var writer: BufferedWriter? = null
+    @Volatile private var process: Process? = null
+    @Volatile private var socket: Socket? = null
+    @Volatile private var writer: BufferedWriter? = null
     private val writeLock = Any()
     @Volatile private var closed = false
     private val lostNotified = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -56,11 +56,24 @@ class AgentClient(
         val proc = pb.start()
         process = proc
 
+        // agent 的 stderr 必须在读就绪行之前启动排水泵：若 agent 启动早期向 stderr
+        // 打印大量诊断日志，未及时排空会塞满管道并造成就绪行之前的死锁。
+        // 泵线程绝不能死（解码异常用 REPLACE 兜底，循环体异常不向上传播）
+        Thread({
+            runCatching {
+                val decoder = StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+                val err = BufferedReader(InputStreamReader(proc.errorStream, decoder))
+                err.forEachLine { line -> onLog("[agent] $line") }
+            }
+        }, "agent-stderr-pump").apply { isDaemon = true }.start()
+
         // 读就绪行：CLION_AGENT_READY port=<n> pid=<n> proto=<n> token=<hex>
         val stdout = BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8))
         val ready: ReadyInfo
         try {
-            ready = readReadyInfo(stdout)
+            ready = readReadyInfo(stdout, proc)
         } catch (e: Exception) {
             proc.destroyForcibly()
             process = null
@@ -76,19 +89,6 @@ class AgentClient(
         }
         agentPort = ready.port
         onLog("agent 已启动 port=${ready.port} pid=${proc.pid()} proto=${ready.proto}")
-
-        // agent 的 stderr 直接转发到 IDE 日志（debug 用）。泵线程绝不能死：
-        // 它停摆会让 agent 的 stderr 管道塞满，agent 的会话线程同步写日志
-        // 时被永久阻塞（解码异常用 REPLACE 兜底，循环体异常不向上传播）
-        Thread({
-            runCatching {
-                val decoder = StandardCharsets.UTF_8.newDecoder()
-                    .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
-                    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
-                val err = BufferedReader(InputStreamReader(proc.errorStream, decoder))
-                err.forEachLine { line -> onLog("[agent] $line") }
-            }
-        }, "agent-stderr-pump").apply { isDaemon = true }.start()
 
         // 连接
         val sock = Socket()
@@ -108,7 +108,9 @@ class AgentClient(
 
         // stdout 排水：就绪行之后 agent 若再向 stdout 打日志，避免管道撑满反压卡死
         Thread({
-            while (stdout.readLine() != null) { /* 丢弃 */ }
+            runCatching {
+                while (stdout.readLine() != null) { /* 丢弃 */ }
+            }
         }, "agent-stdout-drain").apply { isDaemon = true }.start()
 
         // 协议握手：hello 必须是第一条消息（agent 校验 token，不匹配即断开）
@@ -139,30 +141,40 @@ class AgentClient(
             runReader(sock)
         }, "agent-reader").apply { isDaemon = true }.start()
 
-        // 进程退出监听
+        // 进程退出监听（与 runReader/notifyLost 共享 lostNotified 原子守卫，保证 onProcessExit 至多触发一次）
         Thread({
-            val code = proc.waitFor()
+            val code = runCatching { proc.waitFor() }.getOrNull()
             if (!closed) {
                 onLog("agent 进程退出 code=$code")
-                onProcessExit(code)
+                if (lostNotified.compareAndSet(false, true)) {
+                    onProcessExit(code)
+                }
             }
         }, "agent-exit-watch").apply { isDaemon = true }.start()
     }
 
     private class ReadyInfo(val port: Int, val proto: Int, val token: String?)
 
-    private fun readReadyInfo(stdout: BufferedReader): ReadyInfo {
+    private fun readReadyInfo(stdout: BufferedReader, proc: Process): ReadyInfo {
         // 就绪行有 5s 宽限（agent 绑定端口应当是毫秒级）。
         // 不能直接 readLine()：agent 卡住不输出时它会**无限期阻塞**，
         // deadline 检查永远走不到，调用线程永久挂死、进程无人回收——
-        // 改为有界轮询 + 缓冲区拼行，超时/EOF 立即失败
+        // 改为有界轮询 + 缓冲区拼行，进程提前退出或 EOF 时立即失败
         val deadline = System.currentTimeMillis() + 5000
         val buf = CharArray(512)
         val pendingChars = StringBuilder()
         while (System.currentTimeMillis() < deadline) {
             if (!stdout.ready()) {
-                Thread.sleep(20)
-                continue
+                if (!proc.isAlive) {
+                    // 给管道极短缓冲机会，仍无输出则立即报错而非空等满 5 秒
+                    if (!stdout.ready()) {
+                        val exitCode = runCatching { proc.exitValue() }.getOrNull()
+                        throw IllegalStateException("agent 进程在报告就绪前已退出 (exitCode=$exitCode)")
+                    }
+                } else {
+                    Thread.sleep(20)
+                    continue
+                }
             }
             val n = stdout.read(buf)
             if (n < 0) break // EOF：agent 提前退出

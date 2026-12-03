@@ -33,16 +33,15 @@ object SvdParser {
         val factory = DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = false
             isValidating = false
-            // SVD 会被自动定位器从工程目录拾取，属不可信输入：统一禁 DTD/外部实体，
-            // 防 XXE / 实体炸弹（billion laughs）
-            runCatching {
-                setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
-                setFeature("http://xml.org/sax/features/namespaces", false)
-                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-                setFeature("http://xml.org/sax/features/external-general-entities", false)
-                setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-                setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true)
-            }
+            // SVD 会被自动定位器从工程目录拾取，属不可信输入：核心 DTD/XXE 防护逐项启用且 fail-closed，
+            // 避免单条 feature 不支持导致后续全部安全设置被跳过
+            setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true)
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+            runCatching { setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "") }
+            runCatching { setAttribute(javax.xml.XMLConstants.ACCESS_EXTERNAL_SCHEMA, "") }
             isXIncludeAware = false
             isExpandEntityReferences = false
         }
@@ -165,7 +164,23 @@ object SvdParser {
             val offset = addressOffset ?: 0L
             val defaults = definition.defaults(inherited)
             if (node.tagName == "cluster") {
-                parseRegisterNodes(definition, peripheralBase, base + offset, "$path/$name", defaults, declarations, out)
+                val count = parseNumber(definition.text("dim")).coerceIn(0, MAX_DIM_EXPAND.toLong()).toInt().coerceAtLeast(1)
+                val increment = (definition.text("dimIncrement")?.let(::parseNumber) ?: 0L)
+                    .coerceIn(0, MAX_DIM_INCREMENT)
+                val indices = resolveDimIndices(definition.text("dimIndex"), count)
+                for (i in 0 until count) {
+                    val expanded = if (count == 1 && definition.text("dim") == null) name
+                        else formatDimName(name, indices.getOrElse(i) { i.toString() })
+                    parseRegisterNodes(
+                        definition,
+                        peripheralBase,
+                        base + offset + i * increment,
+                        "$path/$expanded",
+                        defaults,
+                        declarations,
+                        out,
+                    )
+                }
                 continue
             }
             val size = if (defaults.bits in 1..64) ((defaults.bits + 7) / 8).toInt() else 0

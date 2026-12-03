@@ -26,14 +26,15 @@ object OpenOcdConfigReader {
     fun readAll(project: Project): List<OpenOcdRunConfig> {
         val configs = ArrayList<OpenOcdRunConfig>()
         val saxBuilder = SAXBuilder().apply {
-            // 解析的是工程内 XML（.idea/workspace.xml / runConfigurations），统一禁 DTD
-            // 与外部实体，与 SvdParser 的加固策略一致
-            runCatching {
-                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-                setFeature("http://xml.org/sax/features/external-general-entities", false)
-                setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-                setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true)
-            }
+            // 解析工程内 XML（.idea/workspace.xml / runConfigurations）：逐项禁 DTD 与外部实体（fail-closed）
+            expandEntities = false
+            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+            runCatching { setFeature(javax.xml.XMLConstants.FEATURE_SECURE_PROCESSING, true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+            runCatching { setProperty(javax.xml.XMLConstants.ACCESS_EXTERNAL_DTD, "") }
+            runCatching { setProperty(javax.xml.XMLConstants.ACCESS_EXTERNAL_SCHEMA, "") }
         }
 
         // 1. 读取 .idea/workspace.xml

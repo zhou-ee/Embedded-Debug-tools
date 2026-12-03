@@ -1,5 +1,6 @@
 package org.embedded.monitor.cmake
 
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.xdebugger.XDebugProcess
 import com.intellij.xdebugger.XDebugSession
 import java.io.File
@@ -7,6 +8,7 @@ import java.util.concurrent.TimeUnit
 
 /** Resolve the binary chosen by this launch, including CLion embedded targets with no local inferior. */
 internal object DebugFirmwareElf {
+    private val log = Logger.getInstance(DebugFirmwareElf::class.java)
     private const val CIDR_PROCESS = "com.jetbrains.cidr.execution.debugger.CidrDebugProcess"
     enum class Readiness { LOADING, READY, UNKNOWN, STOPPED }
 
@@ -20,7 +22,12 @@ internal object DebugFirmwareElf {
         // Other CIDR launchers resolve the run file through their own execution environment.
         val state = runCatching { process.session.executionEnvironment?.state }.getOrNull()
         val launcher = state?.let { member(it, "getLauncher") }
-        val runFile = (launcher?.let { member(it, "getRunFileAndEnvironment") } as? Pair<*, *>)?.first
+        val runFilePair = launcher?.let { member(it, "getRunFileAndEnvironment") }
+        val runFile = when (runFilePair) {
+            is com.intellij.openapi.util.Pair<*, *> -> runFilePair.first
+            is Pair<*, *> -> runFilePair.first
+            else -> null
+        }
         (runFile as? File)?.let { return it.takeIf(::isElf) }
 
         val params = member(process, "getRunParameters")
@@ -39,6 +46,8 @@ internal object DebugFirmwareElf {
             val owner = hierarchy(process).first { it.name == CIDR_PROCESS }
             val field = owner.getDeclaredField("myState")
             if (field.trySetAccessible()) (field.get(process) as? Enum<*>)?.name else null
+        }.onFailure { e ->
+            log.debug("读取 CidrDebugProcess.myState 失败", e)
         }.getOrNull()
         return classify(state, sawSuspendedFrame || hasSuspendedFrame(session))
     }
@@ -82,5 +91,7 @@ internal object DebugFirmwareElf {
         } ?: return null
         if (!method.trySetAccessible()) return null
         method.invoke(instance)
+    }.onFailure { e ->
+        log.debug("反射调用 ${instance.javaClass.simpleName}.$name 失败", e)
     }.getOrNull()
 }

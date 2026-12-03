@@ -268,21 +268,24 @@ impl ElfIndex {
         self.function_at(addr).is_some()
     }
 
-    /// file:line → 目标地址（找不到精确行则向下找同文件最近的后续行，容差 40 行）。
+    /// file:line → 目标地址（先在精确规范路径的 40 行容差内搜索，未命中时再回退到同名 basename 搜索，
+    /// 避免不同目录同名文件在容差范围内误下断点）。
     pub fn addr_for_line(&self, file: &str, line: u32) -> Option<(u64, u32)> {
         let norm = normalize_path(file);
         if let Some(addr) = self.file_line_index.get(&(norm.clone(), line)) {
             return Some((*addr, line));
         }
-        let base = norm.rsplit('\\').next().unwrap_or(&norm).to_string();
+        for probe in line.saturating_add(1)..line.saturating_add(40) {
+            if let Some(addr) = self.file_line_index.get(&(norm.clone(), probe)) {
+                return Some((*addr, probe));
+            }
+        }
+        let base = norm.rsplit(['\\', '/']).next().unwrap_or(&norm).to_string();
         if let Some(addr) = self.basename_line_index.get(&(base.clone(), line)) {
             return Some((*addr, line));
         }
         // 向后寻找最近可断点行（饱和加法：u32::MAX 附近的畸形行号不再 panic/回绕）
         for probe in line.saturating_add(1)..line.saturating_add(40) {
-            if let Some(addr) = self.file_line_index.get(&(norm.clone(), probe)) {
-                return Some((*addr, probe));
-            }
             if let Some(addr) = self.basename_line_index.get(&(base.clone(), probe)) {
                 return Some((*addr, probe));
             }
@@ -316,10 +319,15 @@ impl ElfIndex {
         (addr < f.end).then_some(f)
     }
 
-    /// 当前地址之后的下一源码行地址（同函数内，供 step-over）。
+    /// 当前地址之后的下一源码行地址（同函数内，供 step-over；跳过同一源码行的连续多条行表条目）。
     pub fn next_line_addr_after(&self, addr: u64) -> Option<u64> {
         let addr = addr & !1;
         let func = self.function_at(addr);
+        let cur_loc = self
+            .line_rows
+            .partition_point(|r| r.addr <= addr)
+            .checked_sub(1)
+            .map(|i| (self.line_rows[i].file_idx, self.line_rows[i].line));
         let start = self.line_rows.partition_point(|r| r.addr <= addr);
         for row in &self.line_rows[start..] {
             if let Some(f) = func {
@@ -327,7 +335,7 @@ impl ElfIndex {
                     return None;
                 }
             }
-            if row.addr > addr {
+            if row.addr > addr && cur_loc != Some((row.file_idx, row.line)) {
                 return Some(row.addr);
             }
         }
@@ -358,10 +366,9 @@ impl ElfIndex {
     where
         F: FnMut(u64) -> Result<u64, String>,
     {
-        let dereference = expr.trim().starts_with('*');
-        let normalized = expr
-            .trim()
-            .trim_start_matches('*')
+        let trimmed = expr.trim();
+        let deref_count = trimmed.bytes().take_while(|&b| b == b'*').count();
+        let normalized = trimmed[deref_count..]
             .replace("->", ".")
             .replace('[', ".")
             .replace(']', "");
@@ -402,18 +409,27 @@ impl ElfIndex {
             node = child;
         }
         let mut resolved = node.clone();
-        if dereference && node.is_pointer {
-            base = read_pointer(
-                base.checked_add(node.address)
-                    .ok_or("pointer address overflow")?,
-            )?;
-            if base < 0x1000 || node.pointee_size == 0 {
+        for _ in 0..deref_count {
+            if !resolved.is_pointer {
+                return Ok(None);
+            }
+            let ptr_addr = base
+                .checked_add(resolved.address)
+                .ok_or("pointer address overflow")?;
+            base = read_pointer(ptr_addr)?;
+            if !(0x1000..=u64::from(u32::MAX)).contains(&base) || resolved.pointee_size == 0 {
                 return Ok(None);
             }
             resolved.address = 0;
-            resolved.size = node.pointee_size;
-            resolved.encoding = node.pointee_encoding;
-            resolved.is_pointer = false;
+            resolved.size = resolved.pointee_size;
+            resolved.encoding = resolved.pointee_encoding;
+            if !resolved.pointee_type.is_empty() {
+                resolved.type_name = resolved.pointee_type.clone();
+            }
+            resolved.is_pointer = resolved.pointee_encoding == ValueEncoding::Pointer;
+            resolved.pointee_size = 0;
+            resolved.pointee_type.clear();
+            resolved.pointee_encoding = ValueEncoding::Unsigned;
         }
         let Some(address) = base.checked_add(resolved.address) else {
             return Ok(None);
@@ -426,7 +442,11 @@ impl ElfIndex {
         {
             return Ok(None);
         }
-        resolved.address = address;
+        if base != 0 {
+            crate::dwarf::rebase_addresses(&mut resolved, base);
+        } else {
+            resolved.address = address;
+        }
         Ok(Some(resolved))
     }
 
@@ -534,13 +554,14 @@ fn flatten_leaves(node: &SymbolNode, out: &mut Vec<(u64, FlatLeaf)>) {
     }
 }
 
-/// 词法级路径解析：统一反斜杠并消解 `..`/`.`（保留大小写）。
-/// CubeMX 等工程的 DWARF 路径常含 `../`，不解析会导致行表索引 miss、
-/// 打开文件时同一文件出现两种路径标识。
+/// 词法级路径解析：按平台及路径格式统一分隔符并消解 `..`/`.`（保留大小写）。
+/// - Windows 盘符/相对路径使用 `\`，纯 POSIX 绝对路径（以 `/` 开头）保留 `/`；
+/// - Linux/macOS 统一使用 `/`，避免跨平台源码跳转失效。
 pub fn lexical_resolve(p: &str) -> String {
-    let unified = p.replace('/', "\\");
+    let use_backslash = cfg!(windows) && !p.starts_with('/');
+    let sep = if use_backslash { "\\" } else { "/" };
     let mut parts: Vec<&str> = Vec::new();
-    for comp in unified.split('\\') {
+    for comp in p.split(['/', '\\']) {
         match comp {
             "" | "." => {
                 if parts.is_empty() && comp.is_empty() {
@@ -548,16 +569,19 @@ pub fn lexical_resolve(p: &str) -> String {
                 }
             }
             ".." => {
-                if matches!(parts.last(), Some(&last) if last != ".." && !last.ends_with(':')) {
+                if matches!(parts.last(), Some(&last) if !last.is_empty() && last != ".." && !last.ends_with(':')) {
                     parts.pop();
-                } else {
+                } else if !matches!(parts.last(), Some(&"")) {
                     parts.push("..");
                 }
             }
             other => parts.push(other),
         }
     }
-    parts.join("\\")
+    if parts.len() == 1 && parts[0].is_empty() {
+        return sep.to_string();
+    }
+    parts.join(sep)
 }
 
 /// 路径规范化（索引键）：词法解析 + 小写化。
@@ -565,16 +589,22 @@ pub fn normalize_path(p: &str) -> String {
     lexical_resolve(p).to_lowercase()
 }
 
+/// 仅剥离成对的 `[abi:...]` 标签（如 `[abi:cxx11]`），保留其后的命名空间与成员名防止符号碰撞。
+fn strip_abi_tags(mut s: String) -> String {
+    while let Some(start) = s.find("[abi:") {
+        if let Some(rel_end) = s[start..].find(']') {
+            s.replace_range(start..=start + rel_end, "");
+        } else {
+            break;
+        }
+    }
+    s.trim_end().to_string()
+}
+
 pub fn demangle(name: &str) -> String {
     if name.starts_with("_Z") {
         if let Ok(sym) = cpp_demangle::Symbol::new(name) {
-            let s = sym.to_string();
-            // GCC 双 ABI 后缀：剥掉 "[abi:cxx11]"，让 Watch 能按源码名（g_str）匹配
-            let trimmed = match s.find("[abi:") {
-                Some(i) => s[..i].trim_end().to_string(),
-                None => s,
-            };
-            return trimmed;
+            return strip_abi_tags(sym.to_string());
         }
     }
     name.to_string()
@@ -600,6 +630,56 @@ mod path_tests {
             lexical_resolve("E:/Proj/cmake/../Core/Src/Main.c"),
             r"E:\Proj\Core\Src\Main.c"
         );
+        // POSIX 绝对路径（如 Linux/macOS 或 WSL 编译产物）保留 '/' 分隔符
+        assert_eq!(
+            lexical_resolve("/home/dev/proj/cmake/../src/Main.c"),
+            "/home/dev/proj/src/Main.c"
+        );
+    }
+
+    #[test]
+    fn strip_abi_tags_preserves_suffix_and_line_lookups_prefer_exact_path() {
+        assert_eq!(
+            super::strip_abi_tags("ns::Box[abi:cxx11]::member".into()),
+            "ns::Box::member"
+        );
+        assert_eq!(
+            super::strip_abi_tags("std::string[abi:cxx11]".into()),
+            "std::string"
+        );
+
+        let mut file_line_index = std::collections::HashMap::new();
+        let mut basename_line_index = std::collections::HashMap::new();
+        let norm_a = normalize_path("E:/proj/a/main.c");
+        let norm_b = normalize_path("E:/proj/b/main.c");
+        file_line_index.insert((norm_a.clone(), 12), 0x0800_0100);
+        file_line_index.insert((norm_b.clone(), 10), 0x0800_0200);
+        basename_line_index.insert(("main.c".to_string(), 10), 0x0800_0200);
+        let index = super::ElfIndex {
+            functions: vec![super::FunctionInfo {
+                name: "f".into(),
+                raw_name: "f".into(),
+                start: 0x0800_0100,
+                end: 0x0800_0120,
+                file: Some(norm_a.clone()),
+                line: Some(10),
+            }],
+            variables: vec![],
+            code_ranges: vec![(0x0800_0100, 0x0800_0120)],
+            line_rows: vec![
+                super::LineRow { addr: 0x0800_0100, file_idx: 0, line: 10 },
+                super::LineRow { addr: 0x0800_0104, file_idx: 0, line: 10 },
+                super::LineRow { addr: 0x0800_0108, file_idx: 0, line: 11 },
+            ],
+            file_line_index,
+            basename_line_index,
+            files: vec![norm_a],
+            flat_addr_index: vec![],
+        };
+        // 精确路径在 40 行容差内命中第 12 行，不得被另一个同名文件 b/main.c:10 抢占
+        assert_eq!(index.addr_for_line("E:/proj/a/main.c", 10), Some((0x0800_0100, 12)));
+        // next_line_addr_after 跳过同行条目 0x0800_0104，落到第 11 行 0x0800_0108
+        assert_eq!(index.next_line_addr_after(0x0800_0100), Some(0x0800_0108));
     }
 
     #[test]
@@ -813,6 +893,31 @@ mod path_tests {
             .unwrap()
             .unwrap();
         assert_eq!(scalar.address, 0x2000000e);
+
+        // 6. *ptr 解引用应更新 type_name 并重定基所有非指针子成员，且拒绝非指针或超深解引用
+        let deref = index
+            .resolve_member_chain_runtime("*wl_chassis_ptr", |addr| {
+                assert_eq!(addr, 0x20001000);
+                Ok(0x20003000)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(deref.address, 0x20003000);
+        assert_eq!(deref.type_name, "wl_chassis_t");
+        assert!(!deref.is_pointer);
+        assert_eq!(deref.members.len(), 1);
+        assert_eq!(deref.members[0].address, 0x20003010);
+
+        assert!(index
+            .resolve_member_chain_runtime("*g_motor.run_ms", |_| {
+                panic!("non-pointer deref should not read target")
+            })
+            .unwrap()
+            .is_none());
+        assert!(index
+            .resolve_member_chain_runtime("**wl_chassis_ptr", |_| Ok(0x20003000))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

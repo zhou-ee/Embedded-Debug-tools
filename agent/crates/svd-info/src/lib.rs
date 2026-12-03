@@ -21,10 +21,14 @@ pub struct SvdFieldView {
 impl SvdFieldView {
     /// "[n]" 或 "[msb:lsb]"
     pub fn bits_text(&self) -> String {
-        if self.bit_width == 1 {
+        if self.bit_width <= 1 {
             format!("[{}]", self.bit_offset)
         } else {
-            format!("[{}:{}]", self.bit_offset + self.bit_width - 1, self.bit_offset)
+            format!(
+                "[{}:{}]",
+                self.bit_offset.saturating_add(self.bit_width - 1),
+                self.bit_offset
+            )
         }
     }
 }
@@ -78,8 +82,9 @@ pub fn parse_file(path: &std::path::Path) -> Result<SvdDeviceView, SvdError> {
 
 pub fn parse_str(xml: &str) -> Result<SvdDeviceView, SvdError> {
     let device = svd_parser::parse(xml).map_err(|e| SvdError::Parse(e.to_string()))?;
-    // 展开 derivedFrom / dim 数组
-    let device = svd_parser::expand(&device).map_err(|e| SvdError::Parse(e.to_string()))?;
+    // 展开 derivedFrom / dim 数组，并将外设/寄存器组默认属性下推到每个寄存器
+    let mut device = svd_parser::expand(&device).map_err(|e| SvdError::Parse(e.to_string()))?;
+    svd_parser::expand_properties(&mut device);
 
     let default_reg_size_bits = device.default_register_properties.size.unwrap_or(32);
 
@@ -141,7 +146,14 @@ fn collect_register_cluster(
                 .iter()
                 .map(|f| {
                     let mut enums = Vec::new();
+                    let has_read_enums = f
+                        .enumerated_values
+                        .iter()
+                        .any(|evs| !matches!(evs.usage, Some(svd_rs::Usage::Write)));
                     for evs in &f.enumerated_values {
+                        if has_read_enums && matches!(evs.usage, Some(svd_rs::Usage::Write)) {
+                            continue;
+                        }
                         for ev in &evs.values {
                             if let Some(v) = ev.value {
                                 enums.push((v, ev.name.clone()));
@@ -283,5 +295,67 @@ mod tests {
         assert_eq!(gpiob.children.len(), 3);
         let b_moder = &gpiob.children[0];
         assert_eq!(b_moder.absolute_address, 0x4800_0400);
+    }
+
+    #[test]
+    fn bits_text_handles_zero_width_without_underflow() {
+        let f = SvdFieldView {
+            name: "ZERO".into(),
+            bit_offset: 5,
+            bit_width: 0,
+            access: None,
+            description: None,
+            enums: Vec::new(),
+        };
+        assert_eq!(f.bits_text(), "[5]");
+    }
+
+    #[test]
+    fn expand_properties_and_split_read_write_enums() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<device schemaVersion="1.1">
+  <name>PROPDEV</name>
+  <version>1.0</version>
+  <description>Prop</description>
+  <addressUnitBits>8</addressUnitBits>
+  <width>32</width>
+  <size>32</size>
+  <peripherals>
+    <peripheral>
+      <name>SPI1</name>
+      <baseAddress>0x40013000</baseAddress>
+      <size>16</size>
+      <access>read-write</access>
+      <registers>
+        <register>
+          <name>SR</name>
+          <addressOffset>0x08</addressOffset>
+          <fields>
+            <field>
+              <name>FLAG</name>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+              <enumeratedValues>
+                <usage>read</usage>
+                <enumeratedValue><name>Set</name><value>1</value></enumeratedValue>
+              </enumeratedValues>
+              <enumeratedValues>
+                <usage>write</usage>
+                <enumeratedValue><name>Clear</name><value>1</value></enumeratedValue>
+              </enumeratedValues>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>"#;
+        let dev = parse_str(xml).expect("parse");
+        let sr = &dev.peripherals[0].children[0];
+        // 外设级 <size>16</size> 与 <access>read-write</access> 已通过 expand_properties 下推
+        assert_eq!(sr.size, 2);
+        assert_eq!(sr.access.as_deref(), Some("RW"));
+        // 读写分离枚举优先保留读语义，不与写清除语义冲突
+        assert_eq!(sr.fields[0].enums, vec![(1, "Set".to_string())]);
     }
 }

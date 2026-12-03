@@ -117,8 +117,8 @@ class AgentService(private val project: Project) : Disposable {
 
     /** 求值型监视的混合升级会改变既有条目的成员结构（地址重定基），递增此修订号
      *  驱动 LiveWatch 面板 rebuildTree。 */
-    @Volatile var watchStructureRevision: Long = 0
-        private set
+    private val watchStructureRevisionCounter = AtomicLong(0)
+    val watchStructureRevision: Long get() = watchStructureRevisionCounter.get()
 
     /**
      * 取当前调试会话的 CLion 原生求值器（带缓存）。
@@ -264,7 +264,7 @@ class AgentService(private val project: Project) : Disposable {
         item.typeName = result.typeName
         item.evalHasChildren = result.hasChildren
         if (!changed) return
-        watchStructureRevision++
+        watchStructureRevisionCounter.incrementAndGet()
         logLine(
             "求值型监视「${item.expr}」已升级为固定地址实时监视 @0x${"%08X".format(result.address)}" +
                 "（${result.source}，类型 ${result.typeName}，${result.size}B）",
@@ -441,20 +441,25 @@ class AgentService(private val project: Project) : Disposable {
     val dwtWatchpoints = java.util.concurrent.CopyOnWriteArraySet<Long>()
     private val dwtLabels = java.util.concurrent.ConcurrentHashMap<Long, String>()
 
-    /** 武装/更新 DWT 数据观察点（全量覆盖，最多 4 个；引擎跨重连自动重编程） */
-    fun setDwtWatchpoints(addrs: List<Long>): Boolean {
-        val client = clientRef.get() ?: return false
+    /** 武装/更新 DWT 数据观察点（异步非阻塞，UI 线程安全调用；全量覆盖，最多 8 个）。 */
+    fun setDwtWatchpointsAsync(addrs: List<Long>): CompletableFuture<Boolean> {
+        val client = clientRef.get() ?: return CompletableFuture.completedFuture(false)
         val arr = JsonArray(); addrs.forEach { arr.add(it) }
-        val resp = runCatching {
-            client.requestSync("set_watchpoints", JsonObject().apply { add("addrs", arr) }, 4000)
-        }.getOrNull() ?: return false
-        val ok = resp.get("ok")?.asBoolean ?: false
-        if (ok) {
-            dwtWatchpoints.clear(); dwtWatchpoints.addAll(addrs)
-            dwtLabels.keys.retainAll { it in dwtWatchpoints }
-        }
-        return ok
+        return client.request("set_watchpoints", JsonObject().apply { add("addrs", arr) }, 4000)
+            .handle { resp, err ->
+                val ok = err == null && (resp?.get("ok")?.asBoolean == true)
+                if (ok) {
+                    dwtWatchpoints.clear(); dwtWatchpoints.addAll(addrs)
+                    dwtLabels.keys.retainAll { it in dwtWatchpoints }
+                }
+                ok
+            }
     }
+
+    /** 武装/更新 DWT 数据观察点（同步版，仅供后台线程调用）。 */
+    fun setDwtWatchpoints(addrs: List<Long>): Boolean =
+        runCatching { setDwtWatchpointsAsync(addrs).get(5, java.util.concurrent.TimeUnit.SECONDS) }
+            .getOrDefault(false)
 
     /** 读回硬件实际武装的观察点地址（UI 与硬件对齐）。 */
     fun readDwtWatchpoints(): List<Long> {
@@ -466,19 +471,32 @@ class AgentService(private val project: Project) : Disposable {
         return arr.map { it.asLong }
     }
 
-    /** 添加一个 DWT 观察点（地址 + 显示名）；返回是否成功。 */
-    fun armDwtWatchpoint(addr: Long, label: String): Boolean {
-        if (addr in dwtWatchpoints) return true
-        if (dwtWatchpoints.size >= 8) return false
-        val ok = setDwtWatchpoints(dwtWatchpoints.toList() + addr)
-        if (ok) dwtLabels[addr] = label
-        return ok
+    /** 异步添加一个 DWT 观察点（地址 + 显示名）；UI 线程安全调用。 */
+    fun armDwtWatchpointAsync(addr: Long, label: String): CompletableFuture<Boolean> {
+        if (addr in dwtWatchpoints) return CompletableFuture.completedFuture(true)
+        if (dwtWatchpoints.size >= 8) return CompletableFuture.completedFuture(false)
+        return setDwtWatchpointsAsync(dwtWatchpoints.toList() + addr).thenApply { ok ->
+            if (ok) dwtLabels[addr] = label
+            ok
+        }
     }
 
-    /** 清除全部 DWT 观察点。 */
-    fun clearAllDwtWatchpoints(): Boolean = setDwtWatchpoints(emptyList()).also {
-        if (it) dwtLabels.clear()
-    }
+    /** 添加一个 DWT 观察点（同步版，仅供后台线程调用）。 */
+    fun armDwtWatchpoint(addr: Long, label: String): Boolean =
+        runCatching { armDwtWatchpointAsync(addr, label).get(5, java.util.concurrent.TimeUnit.SECONDS) }
+            .getOrDefault(false)
+
+    /** 异步清除全部 DWT 观察点（UI 线程安全调用）。 */
+    fun clearAllDwtWatchpointsAsync(): CompletableFuture<Boolean> =
+        setDwtWatchpointsAsync(emptyList()).thenApply { ok ->
+            if (ok) dwtLabels.clear()
+            ok
+        }
+
+    /** 清除全部 DWT 观察点（同步版，仅供后台线程调用）。 */
+    fun clearAllDwtWatchpoints(): Boolean =
+        runCatching { clearAllDwtWatchpointsAsync().get(5, java.util.concurrent.TimeUnit.SECONDS) }
+            .getOrDefault(false)
 
     /** 引擎日志事件监听器（实时日志面板等订阅） */
     val logListeners = java.util.concurrent.CopyOnWriteArrayList<(String) -> Unit>()
@@ -604,12 +622,17 @@ class AgentService(private val project: Project) : Disposable {
     /** 最近引擎日志（面板初始化时回填） */
     fun recentAgentLogs(): List<String> = synchronized(agentLogs) { agentLogs.toList() }
 
-    /** 继续运行（观察点命中/手动暂停后恢复目标机）。 */
-    fun resumeTarget(): Boolean {
-        val client = clientRef.get() ?: return false
-        val resp = runCatching { client.requestSync("resume", timeoutMs = 3000) }.getOrNull()
-        return resp?.get("ok")?.asBoolean ?: false
+    /** 异步继续运行（观察点命中/手动暂停后恢复目标机；UI 线程安全调用）。 */
+    fun resumeTargetAsync(): CompletableFuture<Boolean> {
+        val client = clientRef.get() ?: return CompletableFuture.completedFuture(false)
+        return client.request("resume", timeoutMs = 3000)
+            .handle { resp, err -> err == null && (resp?.get("ok")?.asBoolean == true) }
     }
+
+    /** 继续运行（同步版，仅供后台线程调用）。 */
+    fun resumeTarget(): Boolean =
+        runCatching { resumeTargetAsync().get(4, java.util.concurrent.TimeUnit.SECONDS) }
+            .getOrDefault(false)
 
     @Volatile var isScopePaused: Boolean = false
         set(value) = synchronized(bufLock) {
@@ -1056,9 +1079,15 @@ class AgentService(private val project: Project) : Disposable {
                     clionEvaluator = null
                     clionEvalSession = null
                 }
-                runCatching {
-                    val ui = session.ui
-                    if (ui != null) DebugMonitorTab.entries.forEach { it.remove(ui) }
+                val ui = session.ui
+                if (ui != null) {
+                    ApplicationManager.getApplication().invokeLater {
+                        if (!project.isDisposed && !ui.isDisposed) {
+                            runCatching {
+                                DebugMonitorTab.entries.forEach { it.remove(ui) }
+                            }.onFailure { log.warn("移除调试会话监视标签页失败", it) }
+                        }
+                    }
                 }
                 com.intellij.openapi.util.Disposer.dispose(sessionDisposable)
                 onDebugSessionStopped(session)
@@ -1330,13 +1359,8 @@ class AgentService(private val project: Project) : Disposable {
                 // 会误杀自动恢复。统一退出判定：只认真实附属过的调试会话、
                 // 候选时间为 0 时启动计时、持续 ≥10s 才判定真退出
                 if (confirmDebugExited()) {
-                    cancelConnectWatchdog()
-                    desiredRunning.set(false)
-                    hasConnectedOnce.set(false)
-                    isAttachedToDebugSession = false
-                    engineState = "disconnected"
-                    lastEngineError = null
                     openOcdExitPendingSince = 0
+                    disconnectEngine()
                 }
             } else {
                 // 有活动调试（含暂停）或非调试退出场景：候选计时由
@@ -1461,44 +1485,70 @@ class AgentService(private val project: Project) : Disposable {
             ApplicationManager.getApplication().executeOnPooledThread {
                 try {
                     if (disposed) {
+                        synchronized(agentInitLock) { if (agentInitFuture === future) agentInitFuture = null }
                         future.completeExceptionally(IllegalStateException("工程已关闭，取消 agent 启动"))
                         return@executeOnPooledThread
                     }
-                    closeAgent()
+                    // 仅关闭旧 client；不得调用 closeAgent() 清空当前的 agentInitFuture，否则并发调用会双启 Agent
+                    clientRef.getAndSet(null)?.close()
+                    agentRunning = false
                     val path = locateAgent(settings.agentPath, project)
                     if (path == null) {
                         val msg = "未找到 embedded-clion-agent 可执行文件，请在插件设置中配置路径（先 cargo build --release -p embedded-clion-agent）。"
                         lastAgentError = msg
+                        synchronized(agentInitLock) { if (agentInitFuture === future) agentInitFuture = null }
                         future.completeExceptionally(IllegalStateException(msg))
                         return@executeOnPooledThread
                     }
-                    val client = AgentClient(
+                    lateinit var client: AgentClient
+                    client = AgentClient(
                         agentPath = path,
                         onEngineEvent = ::onEngineEvent,
                         onProcessExit = { code ->
-                            agentRunning = false
-                            if (engineState != "disconnected") {
-                                engineState = "disconnected"
+                            if (!clientRef.compareAndSet(client, null)) {
+                                logLine("忽略过期 agent 进程退出回调 code=$code")
+                            } else {
+                                agentRunning = false
+                                synchronized(scopeConfigLock) {
+                                    cancelConnectWatchdog()
+                                    configuredScopeSource = null
+                                    resetRttDiagnostics()
+                                    inFlightConnectFuture = null
+                                    if (engineState != "disconnected") {
+                                        engineState = "disconnected"
+                                        lastStateChangeAt = System.currentTimeMillis()
+                                    }
+                                }
+                                synchronized(elfLoadLock) {
+                                    // 进程重启后新 agent 无符号缓存，必须复位 elfLoaded 以便自动重载
+                                    elfLoaded = false
+                                }
+                                lastAgentError = "agent 进程退出（code=$code）"
+                                logLine("agent 进程退出 code=$code")
+                                stateListeners.forEach { runCatching { it("disconnected") } }
                             }
-                            lastAgentError = "agent 进程退出（code=$code）"
-                            logLine("agent 进程退出 code=$code")
                         },
                         onLog = { logLine(it) },
                     )
                     client.start()
-                    if (disposed) {
-                        // start 期间工程已关闭：立即回收，避免孤儿 agent 进程
-                        client.close()
-                        future.completeExceptionally(IllegalStateException("工程已关闭，agent 已回收"))
-                        return@executeOnPooledThread
+                    synchronized(agentInitLock) {
+                        if (disposed) {
+                            // start 期间工程已关闭：立即回收，避免孤儿 agent 进程
+                            client.close()
+                            if (agentInitFuture === future) agentInitFuture = null
+                            future.completeExceptionally(IllegalStateException("工程已关闭，agent 已回收"))
+                            return@executeOnPooledThread
+                        }
+                        clientRef.getAndSet(client)?.close()
+                        agentRunning = true
+                        lastAgentError = null
+                        if (agentInitFuture === future) agentInitFuture = null
+                        future.complete(null)
                     }
-                    clientRef.set(client)
-                    agentRunning = true
-                    lastAgentError = null
-                    future.complete(null)
                 } catch (e: Exception) {
                     lastAgentError = "启动 agent 失败: ${e.message}"
                     log.warn(lastAgentError, e)
+                    synchronized(agentInitLock) { if (agentInitFuture === future) agentInitFuture = null }
                     future.completeExceptionally(e)
                 }
             }
@@ -1540,12 +1590,43 @@ class AgentService(private val project: Project) : Disposable {
     /** 连接目标（启动监视/示波采样）。异步非阻塞。supervised=true 表示由监督线程发起的自动重连：
      *  不重置退避计数、不启看门狗、失败后保持期望运行态交回监督线程继续重试。 */
     fun connectEngine(supervised: Boolean = false): CompletableFuture<Void> {
-        desiredRunning.set(true)
+        var alreadyConnected = false
+        var pausedShortcut = false
+        val connectFuture: CompletableFuture<Void>? = synchronized(scopeConfigLock) {
+            if (disposed) return CompletableFuture.completedFuture(null)
+            desiredRunning.set(true)
 
-        // 关键防护 1：已连接且处于 running 或 halted 态，直接判定成功并按需恢复刷新/快照，严禁触发重连
-        if (agentRunning && (engineState == "running" || engineState == "halted")) {
-            hasConnectedOnce.set(true)
-            cancelConnectWatchdog()
+            // 关键防护 1：已连接且处于 running 或 halted 态，直接判定成功并按需恢复刷新/快照，严禁触发重连
+            if (agentRunning && (engineState == "running" || engineState == "halted")) {
+                hasConnectedOnce.set(true)
+                cancelConnectWatchdog()
+                alreadyConnected = true
+                return@synchronized null
+            }
+
+            // 关键防护 2：若当前调试器命中断点（目标处于暂停态），严禁向底层发起新的全量握手连接与看门狗
+            if (org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)) {
+                isHaltedByDebug = true
+                engineState = "halted"
+                watchHalted = true
+                cancelConnectWatchdog()
+                pausedShortcut = true
+                return@synchronized null
+            }
+
+            // 关键防护 3：若已有连接在飞（connecting），原子复用该 Future，杜绝 TOCTOU 并发重入
+            val inFlight = inFlightConnectFuture
+            if (engineState == "connecting" && inFlight != null && !inFlight.isDone) {
+                return@synchronized inFlight
+            }
+
+            if (!supervised) {
+                hasConnectedOnce.set(false)
+                reconnectAttempts.set(0)
+            }
+            doConnectEngine(supervised = supervised)
+        }
+        if (alreadyConnected) {
             val isDebuggerPaused = org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)
             if (isDebuggerPaused) {
                 sampleWatchOnceOnPause()
@@ -1555,28 +1636,11 @@ class AgentService(private val project: Project) : Disposable {
             }
             return CompletableFuture.completedFuture(null)
         }
-
-        // 关键防护 2：若当前调试器命中断点（目标处于暂停态），严禁向底层发起新的全量握手连接与看门狗
-        if (org.embedded.monitor.cmake.OpenOcdConfigReader.isAnySessionPaused(project)) {
-            isHaltedByDebug = true
-            engineState = "halted"
-            watchHalted = true
-            cancelConnectWatchdog()
+        if (pausedShortcut) {
             sampleWatchOnceOnPause()
             return CompletableFuture.completedFuture(null)
         }
-
-        // 关键防护 3：若已有连接在飞（connecting），直接复用该 Future，严禁并发重入引发多重看门狗竞争
-        val inFlight = inFlightConnectFuture
-        if (engineState == "connecting" && inFlight != null && !inFlight.isDone) {
-            return inFlight
-        }
-
-        if (!supervised) {
-            hasConnectedOnce.set(false)
-            reconnectAttempts.set(0)
-        }
-        return doConnectEngine(supervised = supervised)
+        return connectFuture ?: CompletableFuture.completedFuture(null)
     }
 
     data class EffectiveBackendConfig(
@@ -1871,9 +1935,10 @@ class AgentService(private val project: Project) : Disposable {
                     configuredScopeSource = null
                     resetRttDiagnostics()
                 }
-                // 退出判定统一走 confirmDebugExited（候选时间为 0 时启动
-                // 计时而非宣告窗口已满）
-                if (!desiredRunning.get() || confirmDebugExited()) {
+                // 退出判定统一走 confirmDebugExited；先捕获结果再清 isAttachedToDebugSession，
+                // 避免后续判断退化为死代码导致 Rust 引擎持续后台重连
+                val debugExited = confirmDebugExited()
+                if (!desiredRunning.get() || debugExited) {
                     desiredRunning.set(false)
                     hasConnectedOnce.set(false)
                     isAttachedToDebugSession = false
@@ -1894,11 +1959,13 @@ class AgentService(private val project: Project) : Disposable {
                         lastScopeFrameTime = 0
                     }
                     logLine("已断开: ${ev.reason}")
-                    if (confirmDebugExited()) {
+                    if (debugExited) {
                         val client = clientRef.get()
                         client?.let {
-                            ApplicationManager.getApplication().executeOnPooledThread {
-                                runCatching { it.requestSync("disconnect", timeoutMs = 2000) }
+                            pushExecutor.execute {
+                                if (clientRef.get() === it) {
+                                    it.request("disconnect", timeoutMs = 2000)
+                                }
                             }
                         }
                     }
@@ -2030,10 +2097,15 @@ class AgentService(private val project: Project) : Disposable {
                         // 在途帧按其真实节拍判定，不按前端当前配置误判
                         val periodNanos = ((ev.intervalUs ?: (1e6 / currentScopeFreqHz).toLong())
                             .coerceAtLeast(1)) * 1000
-                        // 传输丢帧检测：seq 跳变量 = 引擎已产出但 IPC 丢失的样本数。
-                        // seq 回退（引擎重启/新会话）只重同步不计数
+                        // 先判定本批首个样本是否开启新世代（重连/时间回退），再计算传输丢帧：
+                        // 避免拿新会话的 seq0 与旧会话的 lastScopeSeqNext 误算丢帧，也避免循环内清 -1L 丢掉本批基线
+                        val batchStartsNewEpoch = ev.samples.firstOrNull()?.let {
+                            isNewEngineSession || (lastRawTimeSec >= 0.0 && it.t < lastRawTimeSec)
+                        } == true
                         val transportLoss = ev.seq0?.let { seq0 ->
-                            val count = if (lastScopeSeqNext >= 0 && seq0 > lastScopeSeqNext) seq0 - lastScopeSeqNext else 0L
+                            val count = if (!batchStartsNewEpoch && lastScopeSeqNext >= 0 && seq0 > lastScopeSeqNext) {
+                                seq0 - lastScopeSeqNext
+                            } else 0L
                             if (count > 0) scopeTransportLostCounter.addAndGet(count)
                             lastScopeSeqNext = seq0 + ev.samples.size
                             count
@@ -2055,7 +2127,8 @@ class AgentService(private val project: Project) : Disposable {
                                 scopeFrames.invalidate()
                                 resetScopeMcpEpoch()
                                 isNewEngineSession = false
-                                lastScopeSeqNext = -1L
+                                // 仅当批次中间发生世代切换或无 seq0 时才重置 seq 基线；首样本已在上方锚定 seq0 + size
+                                if (index > 0 || ev.seq0 == null) lastScopeSeqNext = -1L
                                 edtScopeTargetDrops = null
                                 if (continueScopeHistory) {
                                     val currentMaxNanos = scopeSeries.values.maxOfOrNull { it.lastOrNull()?.timestampNanos ?: 0L } ?: 0L
@@ -2079,10 +2152,11 @@ class AgentService(private val project: Project) : Disposable {
                             if (tNanos <= lastEmittedTimestampNanos && (lastEmittedTimestampNanos > 0L || scopeMcpFirstNanos != null)) {
                                 tNanos = lastEmittedTimestampNanos + 100_000L // 保证至少单调递增 0.1ms
                             }
-                            if (lastEmittedTimestampNanos > 0L &&
+                            // 仅统计同一采样世代内的真实空档；continueScopeHistory 跨会话衔接的 +33ms 断点已在下发 breakBefore 时标记，不计入缺拍
+                            if (!isEpochReset && lastEmittedTimestampNanos > 0L &&
                                 ScopeSamples.isLongGap(lastEmittedTimestampNanos, tNanos, periodNanos)) {
                                 scopeGapCounter.incrementAndGet()
-                                if (!isEpochReset) appendScopeEvent(ScopeEventKind.GAP, "相邻采样之间存在空档", tNanos, lastEmittedTimestampNanos)
+                                appendScopeEvent(ScopeEventKind.GAP, "相邻采样之间存在空档", tNanos, lastEmittedTimestampNanos)
                             }
                             if (!isEpochReset && index == 0 && transportLoss != null && transportLoss > 0) {
                                 appendScopeEvent(ScopeEventKind.TRANSPORT_LOSS, "采样序号跳过 $transportLoss 点", tNanos,
@@ -2462,7 +2536,7 @@ class AgentService(private val project: Project) : Disposable {
                     elfSource = source
                     elfLoaded = true
                     watchBindingsSuspended = false
-                    watchStructureRevision++
+                    watchStructureRevisionCounter.incrementAndGet()
                     lastAgentError = null
                     logLine("ELF 已加载: ${file.name}（${symbols.size} 个全局变量）")
                 }
@@ -2517,6 +2591,36 @@ class AgentService(private val project: Project) : Disposable {
     private fun canSelectWatchDeclaration(item: WatchItem, declarationFile: String?): Boolean =
         declarationFile != null && item.address < 0x1000L &&
             (item.bindingIssue != null || !ScopeTargetResolver.sameDeclarationFile(item.declarationFile, declarationFile))
+
+    /** 仅只读解析表达式（不改动 watchItems、不持久化、不推送监视目标），
+     *  专供「添加到示波器」等路径避免污染或误删用户已有的 LiveWatch 条目。 */
+    fun resolveExpressionForScope(expr: String, declarationFile: String? = null): CompletableFuture<WatchItem> {
+        val trimmed = expr.trim()
+        val future = CompletableFuture<WatchItem>()
+        ApplicationManager.getApplication().executeOnPooledThread {
+            try {
+                if (disposed || project.isDisposed) {
+                    future.completeExceptionally(IllegalStateException("工程已关闭"))
+                    return@executeOnPooledThread
+                }
+                ensureAgent().get(20, java.util.concurrent.TimeUnit.SECONDS)
+                if (!elfLoaded) {
+                    autoDetectElf().get(120, java.util.concurrent.TimeUnit.SECONDS)
+                }
+                if (!elfLoaded || watchBindingsSuspended) {
+                    throw IllegalStateException(
+                        "未能自动加载 ELF：请打开「实时变量监视」窗口检查符号表下拉框，" +
+                            "或在设置 → Embedded Monitor 中指定 ELF 路径（工程构建一次后重试）。",
+                    )
+                }
+                val item = resolveWatchBlocking(trimmed, declarationFile)
+                future.complete(item)
+            } catch (e: Exception) {
+                future.completeExceptionally(e)
+            }
+        }
+        return future
+    }
 
     /** 添加监视（解析表达式 → agent 解析 → 目标推送）。在后台线程完成，回调在 EDT。
      *  已存在的变量自动拦截不重复添加。ELF 未加载时先自动探测加载。 */
@@ -3236,17 +3340,23 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     /** Install an immutable frame only if no invalidation can race its delivery to the panel. */
-    internal fun applyScopeFrame(frame: ScopeSnapshot, displayed: ScopeFrameState.Stamp?, render: () -> Unit): Boolean =
-        synchronized(bufLock) {
-            if (!frame.stamp.canReplace(displayed, scopeFrames.stamp)) return@synchronized false
-            render()
-            true
+    internal fun applyScopeFrame(frame: ScopeSnapshot, displayed: ScopeFrameState.Stamp?, render: () -> Unit): Boolean {
+        val eligible = synchronized(bufLock) {
+            frame.stamp.canReplace(displayed, scopeFrames.stamp)
         }
+        if (!eligible) return false
+        // 在 bufLock 外执行 Swing 渲染与分栏重建，避免 EDT 布局阻塞高频 agent-reader 采样线程；
+        // 渲染完成后复检 epoch，若期间发生失效则返回 false 促使下一帧立即覆盖。
+        render()
+        return synchronized(bufLock) {
+            frame.stamp.canReplace(displayed, scopeFrames.stamp)
+        }
+    }
 
-    /** 单通道快照：只克隆该通道序列。轻量查询（如"自适应通道范围"）专用，
-     *  避免 scopeSnapshot() 在版本变化时对全通道做整份克隆。 */
+    /** 单通道冻结快照：在 bufLock 内调用 freeze() 共享不可变满块并仅复制当前尾块，
+     *  避免直接暴露可变 SampleSeries 引发块旋转期无锁读竞态。 */
     fun scopeSeriesSnapshot(channelId: Long): List<ScopeSample>? = synchronized(bufLock) {
-        scopeSeries[channelId]  // 零拷贝共享（SampleSeries 追加安全）
+        scopeSeries[channelId]?.freeze()
     }
 
     /** 获取各通道最新有效末值（O(1) 快速查询，供表格刷新，绝不克隆全量历史数据）。 */

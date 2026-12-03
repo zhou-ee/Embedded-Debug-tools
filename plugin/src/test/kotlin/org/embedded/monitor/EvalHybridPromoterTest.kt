@@ -70,6 +70,12 @@ class EvalHybridPromoterTest {
         assertEquals(0x2000_03E4L, r.address)
         assertEquals("wl_chassis_t", r.typeName)
         assertTrue(r.hasChildren)
+        // C8 回归：来源 2 产出的 node 必须表示已解引用的 pointee 实体（非指针），避免下游按地址再二次解引用
+        assertFalse(r.node.isPointer)
+        assertEquals("wl_chassis_t", r.node.typeName)
+        assertEquals("composite", r.node.encoding)
+        assertEquals(216, r.node.size)
+        assertEquals(0, r.node.pointeeSize)
         val ctx = r.node.members.first { it.name == "_ctx" }
         // 绝对地址 = 0x200003E4 + 相对偏移 56
         assertEquals(0x2000_03E4L + 56, ctx.address)

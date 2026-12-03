@@ -28,11 +28,11 @@ internal class ScopeXYSeries(
                 if (!sample.plotX.isFinite()) continue
                 xMin = minOf(xMin, sample.plotX)
                 xMax = maxOf(xMax, sample.plotX)
-                if (!sample.value.isNaN()) {
+                if (sample.value.isFinite()) {
                     yMin = minOf(yMin, sample.value)
                     yMax = maxOf(yMax, sample.value)
+                    valid.add(index)
                 }
-                if (sample.value.isFinite()) valid.add(index)
             }
             minX = xMin
             maxX = xMax
@@ -113,7 +113,7 @@ internal class ScopeXYSeries(
                 high = maxOf(high, block.maxY)
             } else {
                 for (sample in block.samples) {
-                    if (sample.plotX >= left && sample.plotX <= right && !sample.value.isNaN()) {
+                    if (sample.plotX >= left && sample.plotX <= right && sample.value.isFinite()) {
                         low = minOf(low, sample.value)
                         high = maxOf(high, sample.value)
                     }

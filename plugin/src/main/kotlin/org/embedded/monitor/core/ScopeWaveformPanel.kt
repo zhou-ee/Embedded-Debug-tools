@@ -456,6 +456,7 @@ class ScopeWaveformPanel : JPanel() {
                 pinnedCursorTimeSec = pinnedCursorTimeSec?.plus(shift)
             }
         }
+        val visualsChanged = axisChanged || this.variables != variables
         variableXAxis = xAxis
         this.data = data
         xyData = if (xAxis == null) emptyMap() else data.mapValues { (_, series) ->
@@ -471,7 +472,7 @@ class ScopeWaveformPanel : JPanel() {
             }
         }
         if (axisChanged) resetView()
-        if (!isPaused) {
+        if (!isPaused || visualsChanged) {
             needsRepaint = true
         }
     }
@@ -780,6 +781,7 @@ class ScopeWaveformPanel : JPanel() {
      * - 偏移信号：整倍数分度网格整数对齐。
      */
     internal fun calculateNiceRange(minVal: Double, maxVal: Double): Pair<Double, Double> {
+        if (!minVal.isFinite() || !maxVal.isFinite()) return Pair(-1.0, 1.0)
         var low = minVal
         var high = maxVal
         if (low == high) {
@@ -793,6 +795,7 @@ class ScopeWaveformPanel : JPanel() {
         }
 
         val dataSpan = high - low
+        if (!dataSpan.isFinite() || dataSpan <= 0.0) return Pair(-1.0, 1.0)
         val rawUnit = dataSpan / 6.0
         val unit = niceUnit(rawUnit)
 
@@ -813,8 +816,13 @@ class ScopeWaveformPanel : JPanel() {
         if (low >= -unit * 0.5 && high > 0.0) {
             val targetMin = if (low < 0.0) -unit else 0.0
             var finalUnit = niceUnit((high - targetMin) / 7.0)
-            while (targetMin + finalUnit * H_DIVS < high) {
+            if (targetMin + finalUnit * H_DIVS < high) {
                 finalUnit = niceUnit((high - targetMin) / (H_DIVS - 1.0))
+            }
+            var guard = 0
+            while (targetMin + finalUnit * H_DIVS < high && finalUnit.isFinite() && guard++ < 64) {
+                val grown = niceUnit(finalUnit * 1.5)
+                finalUnit = if (grown > finalUnit) grown else finalUnit * 2.0
             }
             return Pair(targetMin, targetMin + finalUnit * H_DIVS)
         }
@@ -823,8 +831,13 @@ class ScopeWaveformPanel : JPanel() {
         if (high <= unit * 0.5 && low < 0.0) {
             val targetMax = if (high > 0.0) unit else 0.0
             var finalUnit = niceUnit((targetMax - low) / 7.0)
-            while (targetMax - finalUnit * H_DIVS > low) {
+            if (targetMax - finalUnit * H_DIVS > low) {
                 finalUnit = niceUnit((targetMax - low) / (H_DIVS - 1.0))
+            }
+            var guard = 0
+            while (targetMax - finalUnit * H_DIVS > low && finalUnit.isFinite() && guard++ < 64) {
+                val grown = niceUnit(finalUnit * 1.5)
+                finalUnit = if (grown > finalUnit) grown else finalUnit * 2.0
             }
             return Pair(targetMax - finalUnit * H_DIVS, targetMax)
         }
@@ -877,7 +890,7 @@ class ScopeWaveformPanel : JPanel() {
             for (i in startIdx until endIdx) {
                 val sample = series[i]
                 val valF = sample.value
-                if (!valF.isNaN()) {
+                if (valF.isFinite()) {
                     val d = valF.toDouble()
                     if (d < minVal) minVal = d
                     if (d > maxVal) maxVal = d
@@ -1230,108 +1243,94 @@ class ScopeWaveformPanel : JPanel() {
         var baseColor = ScopePalette.colorForVar(variable)
         if (!dark) baseColor = baseColor.darker()
 
-        val path = Path2D.Float()
-        // 缺样/空档"维持原值"渲染（用户指定语义）：NaN 与缺口区间以前值平延续到
-        // 下一个有效采样，不断开。先物化 (时间, 绘制值) 点列，再沿用包络降采样
-        // （入口/极值/出口），极值比较基于维持后的绘制值。
-        val ptsT = ArrayList<Double>(n)
-        val ptsV = ArrayList<Float>(n)
-        ScopeSamples.forEachHeld(series, actualStart, actualEnd) { tSec, v ->
-            ptsT.add(tSec); ptsV.add(v)
+        if (displayMode == DisplayMode.SCATTER) {
+            // 散点仅绘制真实有限采样点，绝不用 forEachHeld 在缺样/空档区伪造点
+            g2.color = baseColor
+            val stepS = max(1, n / plotW)
+            var i = actualStart
+            while (i < actualEnd) {
+                val sample = series[i]
+                if (sample.value.isFinite()) {
+                    val x = xOf(sample.timestampNanos / 1e9)
+                    val y = yOf(sample.value.toDouble()).coerceIn(-5000.0, plotH + 5000.0)
+                    g2.fillOval((x - 1.6f).toInt(), (y - 1.6f).toInt(), 4, 4)
+                }
+                i += stepS
+            }
+            return
         }
 
-        when (displayMode) {
-            DisplayMode.SCATTER -> {
-                // 散点：均匀抽样（非包络），每点一枚小圆
-                g2.color = baseColor
-                val stepS = max(1, n / plotW)
-                var i = 0
-                while (i < ptsV.size) {
-                    val x = xOf(ptsT[i])
-                    val y = yOf(ptsV[i].toDouble()).coerceIn(-5000.0, plotH + 5000.0)
-                    g2.fillOval((x - 1.6f).toInt(), (y - 1.6f).toInt(), 4, 4)
-                    i += stepS
-                }
-                return
+        val path = Path2D.Float()
+        // 缺样/空档"维持原值"渲染（用户指定语义）：NaN 与缺口区间以前值平延续到
+        // 下一个有效采样，不断开。使用原始数组避免每帧装箱分配 Double/Float。
+        val ptsT = DoubleArray(n)
+        val ptsV = FloatArray(n)
+        var ptsCount = 0
+        ScopeSamples.forEachHeld(series, actualStart, actualEnd) { tSec, v ->
+            if (ptsCount < n) {
+                ptsT[ptsCount] = tSec
+                ptsV[ptsCount] = v
+                ptsCount++
             }
-            DisplayMode.LINE, DisplayMode.STEP, DisplayMode.SMOOTH -> {
-                var first = true
-                fun emitPt(tt: Double, vv: Float) {
-                    val x = xOf(tt)
-                    val y = yOf(vv.toDouble()).coerceIn(-5000.0, plotH + 5000.0)
-                    if (first) { path.moveTo(x, y); first = false } else path.lineTo(x, y)
-                }
-                // 降采样点集：连线/平滑用包络（保极值不失真），阶梯只需代表点
-                if (step <= 1) {
-                    for (i in ptsT.indices) emitPt(ptsT[i], ptsV[i])
-                } else if (displayMode == DisplayMode.STEP) {
-                    var i = 0
-                    while (i < ptsV.size) {
-                        emitPt(ptsT[i], ptsV[i])
-                        i += step
+        }
+
+        var first = true
+        var prevX = 0.0
+        var prevY = 0.0
+        fun emitPt(tt: Double, vv: Float) {
+            val x = xOf(tt)
+            val y = yOf(vv.toDouble()).coerceIn(-5000.0, plotH + 5000.0)
+            if (first) {
+                path.moveTo(x, y)
+                first = false
+            } else {
+                when (displayMode) {
+                    DisplayMode.STEP -> {
+                        path.lineTo(x, prevY) // 水平维持前一采样值
+                        path.lineTo(x, y)     // 垂直跳变到新值
                     }
-                } else {
-                    var i = 0
-                    while (i < ptsV.size) {
-                        val blockEnd = min(ptsV.size, i + step)
-                        var minIdx = i
-                        var maxIdx = i
-                        for (j in i + 1 until blockEnd) {
-                            if (ptsV[j] < ptsV[minIdx]) minIdx = j
-                            if (ptsV[j] > ptsV[maxIdx]) maxIdx = j
-                        }
-                        listOf(i, minIdx, maxIdx, blockEnd - 1).distinct().sorted().forEach { emitPt(ptsT[it], ptsV[it]) }
-                        i = blockEnd
+                    DisplayMode.SMOOTH -> {
+                        val mx = (prevX + x) * 0.5
+                        val my = (prevY + y) * 0.5
+                        path.quadTo(prevX, prevY, mx, my)
                     }
-                }
-                if (displayMode == DisplayMode.STEP) {
-                    // step-after：水平维持到下一点时刻再垂直跳变
-                    val it2 = path.getPathIterator(null)
-                    val coords = DoubleArray(6)
-                    val xs = ArrayList<Double>(); val ys = ArrayList<Double>()
-                    while (!it2.isDone) {
-                        when (it2.currentSegment(coords)) {
-                            java.awt.geom.PathIterator.SEG_MOVETO, java.awt.geom.PathIterator.SEG_LINETO -> {
-                                xs.add(coords[0]); ys.add(coords[1])
-                            }
-                        }
-                        it2.next()
-                    }
-                    path.reset()
-                    if (xs.isNotEmpty()) {
-                        path.moveTo(xs[0], ys[0])
-                        for (k in 1 until xs.size) {
-                            path.lineTo(xs[k], ys[k - 1]) // 水平维持前一采样值
-                            path.lineTo(xs[k], ys[k])     // 垂直跳变到新值
-                        }
-                    }
-                } else if (displayMode == DisplayMode.SMOOTH) {
-                    // 二次中点平滑：相邻降采样点间以当前点为控制点画 Quadratic 曲线
-                    val it2 = path.getPathIterator(null)
-                    val coords = DoubleArray(6)
-                    val xs = ArrayList<Double>(); val ys = ArrayList<Double>()
-                    while (!it2.isDone) {
-                        when (it2.currentSegment(coords)) {
-                            java.awt.geom.PathIterator.SEG_MOVETO, java.awt.geom.PathIterator.SEG_LINETO -> {
-                                xs.add(coords[0]); ys.add(coords[1])
-                            }
-                        }
-                        it2.next()
-                    }
-                    path.reset()
-                    if (xs.isNotEmpty()) {
-                        var px = xs[0]; var py = ys[0]
-                        path.moveTo(px, py)
-                        for (k in 1 until xs.size) {
-                            val cx = xs[k]; val cy = ys[k]
-                            val mx = (px + cx) / 2.0; val my = (py + cy) / 2.0
-                            path.quadTo(px, py, mx, my)
-                            px = cx; py = cy
-                        }
-                        path.lineTo(px, py)
-                    }
+                    else -> path.lineTo(x, y)
                 }
             }
+            prevX = x
+            prevY = y
+        }
+        // 降采样点集：连线/平滑用包络（保极值不失真），阶梯只需代表点
+        if (step <= 1) {
+            for (i in 0 until ptsCount) emitPt(ptsT[i], ptsV[i])
+        } else if (displayMode == DisplayMode.STEP) {
+            var i = 0
+            while (i < ptsCount) {
+                emitPt(ptsT[i], ptsV[i])
+                i += step
+            }
+        } else {
+            var i = 0
+            while (i < ptsCount) {
+                val blockEnd = min(ptsCount, i + step)
+                var minIdx = i
+                var maxIdx = i
+                for (j in i + 1 until blockEnd) {
+                    if (ptsV[j] < ptsV[minIdx]) minIdx = j
+                    if (ptsV[j] > ptsV[maxIdx]) maxIdx = j
+                }
+                val lastIdx = blockEnd - 1
+                val firstExt = if (minIdx <= maxIdx) minIdx else maxIdx
+                val secondExt = if (minIdx <= maxIdx) maxIdx else minIdx
+                emitPt(ptsT[i], ptsV[i])
+                if (firstExt > i) emitPt(ptsT[firstExt], ptsV[firstExt])
+                if (secondExt > firstExt) emitPt(ptsT[secondExt], ptsV[secondExt])
+                if (lastIdx > secondExt) emitPt(ptsT[lastIdx], ptsV[lastIdx])
+                i = blockEnd
+            }
+        }
+        if (!first && displayMode == DisplayMode.SMOOTH) {
+            path.lineTo(prevX, prevY)
         }
 
         if (dark && step <= 2 && displayMode != DisplayMode.SCATTER) {
@@ -1488,7 +1487,7 @@ class ScopeWaveformPanel : JPanel() {
         val fm = g2.fontMetrics
         for (variable in visibleVars) {
             val series = data[variable.channelId] ?: continue
-            val lastValid = series.asReversed().firstOrNull { !it.value.isNaN() }?.value
+            val lastValid = series.asReversed().firstOrNull { it.value.isFinite() }?.value
             var color = ScopePalette.colorForVar(variable)
             if (!dark) color = color.darker()
             val text = "${variable.name}: " + (if (lastValid != null) formatValue(lastValid) else "-")

@@ -56,12 +56,28 @@ def get_plugin_version():
 
 
 def get_agent_version():
-    """从 workspace Cargo.toml 读取 agent 版本（与插件版本联动是发布约定）。"""
-    with open(os.path.join(AGENT_DIR, "Cargo.toml"), "r", encoding="utf-8") as f:
+    """从 workspace Cargo.toml 的 [workspace.package] 读取 agent 版本（与插件版本联动是发布约定）。"""
+    cargo_toml = os.path.join(AGENT_DIR, "Cargo.toml")
+    try:
+        import tomllib
+        with open(cargo_toml, "rb") as f:
+            data = tomllib.load(f)
+        ver = data.get("workspace", {}).get("package", {}).get("version")
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except ImportError:
+        pass
+    in_workspace_pkg = False
+    with open(cargo_toml, "r", encoding="utf-8") as f:
         for line in f:
-            m = re.match(r'\s*version\s*=\s*"([^"]+)"', line)
-            if m:
-                return m.group(1)
+            stripped = line.strip()
+            if stripped.startswith("["):
+                in_workspace_pkg = stripped == "[workspace.package]"
+                continue
+            if in_workspace_pkg:
+                m = re.match(r'version\s*=\s*"([^"]+)"', stripped)
+                if m:
+                    return m.group(1)
     return None
 
 

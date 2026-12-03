@@ -9,8 +9,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.nio.file.Files
 import java.nio.file.Path
+import java.util.UUID
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 
 class ScopeDiagnosticStoreTest {
     @get:Rule val temp = TemporaryFolder()
@@ -65,6 +69,38 @@ class ScopeDiagnosticStoreTest {
         assertThrows(IllegalArgumentException::class.java) {
             ScopeMcpIncidents.attach(scope, pause, "xdebug_get_registers", wrong, "expected")
         }
+    }
+
+    @Test
+    fun rejectsCorruptNullFieldsAndOversizedDecompressedManifestWithoutBreakingList() {
+        val directory = temp.newFolder().toPath()
+        val store = ScopeDiagnosticStore(directory)
+        val valid = store.save(capture(), "Valid")
+
+        // 1. Gson 反序列化绕过 Kotlin 非空声明的坏归档：details 抛 IllegalArgumentException，list 跳过不炸
+        val nullId = "record-${UUID.randomUUID()}"
+        val nullFile = directory.resolve("$nullId.edt-record.zip")
+        ZipOutputStream(Files.newOutputStream(nullFile)).use { zip ->
+            zip.putNextEntry(ZipEntry("manifest.json"))
+            val badJson = """{"schema":1,"record":{"recordId":"$nullId","title":null,"bounds":{"fromNs":0,"toNs":10}},"frame":{"channels":[{"id":null}],"captureBounds":{"fromNs":0,"toNs":10}}}"""
+            zip.write(badJson.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+        }
+        assertThrows(IllegalArgumentException::class.java) { store.details(nullId) }
+
+        // 2. 实际解压字节超 8 MiB 的 ZIP 条目必须被 BoundedInputStream 拦截
+        val bombId = "record-${UUID.randomUUID()}"
+        val bombFile = directory.resolve("$bombId.edt-record.zip")
+        ZipOutputStream(Files.newOutputStream(bombFile)).use { zip ->
+            zip.putNextEntry(ZipEntry("manifest.json"))
+            val chunk = ByteArray(64 * 1024) { ' '.code.toByte() }
+            repeat(132) { zip.write(chunk) } // > 8 MiB decompressed
+            zip.closeEntry()
+        }
+        assertThrows(IllegalArgumentException::class.java) { store.details(bombId) }
+
+        // 坏归档不得阻断正常记录枚举
+        assertEquals(listOf(valid.record), store.list())
     }
 
     private fun capture(state: String = "Running", pc: String = "0x10"): ScopeMcpFrame {

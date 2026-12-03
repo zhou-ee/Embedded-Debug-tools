@@ -434,11 +434,14 @@ impl RttChannel {
             self.slow_drains += 1;
         }
         for frame in &frames {
-            if frame.kind != TYPE_CONFIG {
-                if let Some(prev) = self.last_seq {
-                    self.frames_lost = self
-                        .frames_lost
-                        .saturating_add(u32::from(frame.seq.wrapping_sub(prev.wrapping_add(1))));
+            // 跳过 CONFIG 与独立序号空间的 LOG 帧，避免混合通道里日志帧污染 scope 序号空间虚增 frames_lost
+            if frame.kind == TYPE_CONFIG || frame.kind == TYPE_LOG {
+                continue;
+            }
+            if let Some(prev) = self.last_seq {
+                let delta = frame.seq.wrapping_sub(prev.wrapping_add(1));
+                if delta < 0x80 {
+                    self.frames_lost = self.frames_lost.saturating_add(u32::from(delta));
                 }
             }
             self.last_seq = Some(frame.seq);
@@ -507,7 +510,8 @@ fn down_session_matches(
     expected: Option<u32>,
     backend: &mut dyn DebugBackend,
 ) -> Result<bool, String> {
-    let Some(expected) = expected else {
+    // expected 为 None 或 Some(0) 时无法与"目标重启清零控制块"区分，保守按重启处理
+    let Some(expected) = expected.filter(|&w| w != 0) else {
         return Ok(false);
     };
     let offsets = read_exact(backend, control.descriptor + 12, 8)?;

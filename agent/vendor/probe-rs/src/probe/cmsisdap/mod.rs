@@ -81,13 +81,13 @@ impl std::fmt::Display for CmsisDapFactory {
 
 impl ProbeFactory for CmsisDapFactory {
     fn open(&self, selector: &DebugProbeSelector) -> Result<Box<dyn DebugProbe>, DebugProbeError> {
-        let probe = CmsisDap::new_from_device(tools::open_device_from_selector(selector)?)?;
-        // EDT 补丁：登记 V2 接口句柄供采样流水线共享（见 v2_registry.rs / PATCH.md）
+        let mut probe = CmsisDap::new_from_device(tools::open_device_from_selector(selector)?)?;
+        // EDT 补丁：登记 V2 接口句柄供采样流水线共享，Drop 时按 token 精确注销释放 WinUSB 句柄
         if let Some((interface, in_ep, out_ep)) = probe.v2_endpoints() {
-            v2_registry::register(
+            probe.v2_reg_key = Some(v2_registry::register(
                 selector.serial_number.as_deref(),
                 v2_registry::V2Endpoint { interface, in_ep, out_ep },
-            );
+            ));
         }
         Ok(Box::new(probe))
     }
@@ -119,6 +119,9 @@ pub struct CmsisDap {
 
     jtag_state: JtagDriverState,
     jtag_buffer: JtagBuffer,
+
+    /// EDT 补丁：v2_registry 登记键与代次 token，Drop 时自动注销释放独占 WinUSB 句柄
+    v2_reg_key: Option<(String, u64)>,
 }
 
 impl std::fmt::Debug for CmsisDap {
@@ -183,6 +186,7 @@ impl CmsisDap {
             batch: Vec::new(),
             jtag_state: JtagDriverState::default(),
             jtag_buffer: JtagBuffer::new(packet_size - 1),
+            v2_reg_key: None,
         })
     }
 
@@ -1342,6 +1346,12 @@ impl Drop for CmsisDap {
         }
 
         let _ = self.detach();
+
+        // EDT 补丁：探针销毁时注销 v2_registry，避免全局注册表持有克隆的 nusb::Interface
+        // 导致独占 WinUSB 句柄永不释放
+        if let Some((key, token)) = self.v2_reg_key.take() {
+            v2_registry::unregister_token(&key, token);
+        }
     }
 }
 

@@ -96,9 +96,10 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
         val t = tail
         val c = tailCount
         t[c] = sample
-        tailCount = c + 1
+        // 在 volatile tailCount 发布前更新运行极值，保证无锁读方按 happens-before 看到一致的极值
         if (sample.timestampNanos < tailMinNanos) tailMinNanos = sample.timestampNanos
         if (sample.timestampNanos > tailMaxNanos) tailMaxNanos = sample.timestampNanos
+        tailCount = c + 1
         if (c + 1 >= chunkSize) {
             @Suppress("UNCHECKED_CAST")
             val frozen = t as Array<ScopeSample>
@@ -139,20 +140,20 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
         return chunks.lastOrNull()?.samples?.lastOrNull()
     }
 
-    /** 末有效值（跳过 NaN），O(尾块长度)——表格快速查询。 */
+    /** 末有效值（跳过 NaN/±Infinity），O(尾块长度)——表格快速查询。 */
     fun lastValidValue(): Float? {
         val c = tailCount
         var i = c - 1
         val t = tail
         while (i >= 0) {
-            t[i]?.let { if (!it.value.isNaN()) return it.value }
+            t[i]?.let { if (it.value.isFinite()) return it.value }
             i--
         }
         for (chunk in chunks.asReversed()) {
             i = chunk.samples.size - 1
             while (i >= 0) {
                 val v = chunk.samples[i]
-                if (!v.value.isNaN()) return v.value
+                if (v.value.isFinite()) return v.value
                 i--
             }
         }

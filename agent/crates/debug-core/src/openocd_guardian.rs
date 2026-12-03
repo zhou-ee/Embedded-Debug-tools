@@ -71,7 +71,8 @@ pub fn spawn(cmd: &mut Command, port: u16, token: &str) -> std::io::Result<(Chil
             .args(cmd.get_args())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
+            // 不继承父进程 stderr，避免父进程管道满引发反压死锁（guardian 自身落盘独立日志文件）
+            .stderr(Stdio::null())
             .creation_flags(0x08000000);
         return guardian.spawn().map(|child| (child, true));
     }
@@ -143,6 +144,7 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32, St
     let parent = Parent(handle);
     let dir = std::env::temp_dir().join("embedded-debug-tools");
     let _ = std::fs::create_dir_all(&dir);
+    prune_old_guardian_logs(&dir);
     let launch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -209,6 +211,11 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32, St
                 if attempts == 1 || attempts.is_multiple_of(30) {
                     record(&format!("shutdown unavailable: {e}; keeping guardian for retry, no force termination"));
                 }
+                // 若 OpenOCD 启动期未成功绑定 Tcl 端口，连续 120s 无响应后退出守护循环，防止孤儿进程永久驻留
+                if attempts >= 120 {
+                    record("shutdown retry limit reached (120s); exiting guardian without force termination");
+                    return Ok(1);
+                }
             }
             // Retain ownership and retry if server is briefly busy. Killing a
             // USB owner here would reproduce the failure this guardian fixes.
@@ -216,6 +223,32 @@ pub fn run(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<i32, St
         } else {
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+#[cfg(windows)]
+fn prune_old_guardian_logs(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut logs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_name()?.to_str()?;
+            if !(name.starts_with("openocd-") && name.ends_with(".log")) {
+                return None;
+            }
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .collect();
+    if logs.len() <= 20 {
+        return;
+    }
+    logs.sort_by_key(|b| std::cmp::Reverse(b.0));
+    for (_, stale) in logs.into_iter().skip(20) {
+        let _ = std::fs::remove_file(stale);
     }
 }
 

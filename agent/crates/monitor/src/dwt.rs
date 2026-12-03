@@ -18,6 +18,16 @@ pub(crate) const DWT_FUNCTION: u64 = 0xE000_1028; // bit24 MATCHED
 /// ARMv7-M 属保留编码；0b0011/0b0100 只置 MATCHED 不停机（ITM 数据追踪语义）；
 /// 0b0101 只对写停机。
 pub(crate) const DWT_FN_DATA_RW_4B: u32 = (0b10 << 10) | 0b0110;
+/// ARMv8-M (DWTv2, M23/M33/M55/M85)：DATAVSIZE=0b10(4B), ACTION=0b01(DebugEvent), MATCH=0b0110(Data R/W)。
+pub(crate) const DWT_V2_FN_DATA_RW_4B: u32 = (0b10 << 10) | (0b01 << 4) | 0b0110;
+const CPUID: u64 = 0xE000_ED00;
+
+pub(crate) fn is_armv8m(backend: &mut dyn DebugBackend) -> bool {
+    let cpuid = backend.read_u32(CPUID).unwrap_or(0);
+    let part_no = (cpuid >> 4) & 0xFFF;
+    // Cortex-M23(0xD20), M33(0xD21), M55(0xD22), M85(0xD23), M35P(0xD31)
+    matches!(part_no, 0xD20..=0xD23 | 0xD31)
+}
 
 /// DWT_CTRL（0xE0001000）bits[31:28] = NUMCOMP：比较器实际数量（实现定义，
 /// 并非所有 Cortex-M 都是 4 个：M0/M0+ 可能没有 DWT，M7 可达 8）。
@@ -70,12 +80,14 @@ impl Engine {
         if let Some(demcr) = self.with_backend(|b| b.read_u32(DEMCR)) {
             self.with_backend(|b| b.write_u32(DEMCR, demcr | (1 << 24)));
         }
-        // 比较器数量以芯片 NUMCOMP 为准（M4 典型 4，M0 可能 0，M7 可达 8），
-        // 硬编码 4 会在比较器更少的芯片上写到不存在的寄存器（静默失效）
-        let comp_count = self
-            .backend
-            .as_mut()
-            .map_or(0, |b| num_comparators(b.as_mut()));
+        let (comp_count, fn_value, write_mask) = self.backend.as_mut().map_or((0, DWT_FN_DATA_RW_4B, true), |b| {
+            let v8 = is_armv8m(b.as_mut());
+            (
+                num_comparators(b.as_mut()),
+                if v8 { DWT_V2_FN_DATA_RW_4B } else { DWT_FN_DATA_RW_4B },
+                !v8,
+            )
+        });
         let mut requested = addrs.iter();
         for n in 0..comp_count {
             let Some(&addr) = requested.clone().next() else { break };
@@ -89,10 +101,12 @@ impl Engine {
                 let programmed = self.with_backend(|b| {
                     b.write_u32(func, 0)?;
                     b.write_u32(comp, addr as u32)?;
-                    // MASK=2：匹配 4 字节区域
-                    b.write_u32(mask, 2)?;
+                    if write_mask {
+                        // ARMv7-M MASK=2：匹配 4 字节区域（ARMv8-M DWT_MASK 为 RAZ/WI）
+                        b.write_u32(mask, 2)?;
+                    }
                     // 最后写 FUNCTION 使能（DATAVSIZE=4B，读或写触发停机）
-                    b.write_u32(func, DWT_FN_DATA_RW_4B)
+                    b.write_u32(func, fn_value)
                 }).is_some();
                 if programmed {
                     self.owned_watchpoints.push((n, addr));
@@ -135,8 +149,12 @@ impl Engine {
 
 
     pub(crate) fn read_watchpoints(&mut self) -> Vec<u64> {
+        let comp_count = self
+            .backend
+            .as_mut()
+            .map_or(0, |b| num_comparators(b.as_mut()));
         let mut out = Vec::new();
-        for n in 0..MAX_WATCHPOINTS {
+        for n in 0..comp_count {
             let func = self.with_backend(|b| b.read_u32(DWT_FUNCTION + 0x10 * n as u64));
             let comp = self.with_backend(|b| b.read_u32(DWT_COMP + 0x10 * n as u64));
             if let (Some(f), Some(c)) = (func, comp) {
@@ -151,9 +169,13 @@ impl Engine {
 
     pub(crate) fn watchpoint_is_ours(backend: &mut dyn DebugBackend, slot: usize, addr: u64) -> Result<bool, BackendError> {
         let offset = 0x10 * slot as u64;
+        let v8 = is_armv8m(backend);
         let comp = backend.read_u32(DWT_COMP + offset)?;
-        let mask = backend.read_u32(DWT_MASK + offset)?;
         let function = backend.read_u32(DWT_FUNCTION + offset)?;
+        if v8 {
+            return Ok(comp as u64 == addr && (function & 0x3F) == (DWT_V2_FN_DATA_RW_4B & 0x3F));
+        }
+        let mask = backend.read_u32(DWT_MASK + offset)?;
         // 归属判定只比**读回稳定字段**：COMP 地址 + MASK + FUNCTION bits[3:0]。
         // **硬件 FUNCTION 读回不保留 DATAVSIZE（bit11:10 只写）**——STM32G431
         // 实测：写 0x806 读回 0x06（未命中）/ 0x01000006（命中含 MATCHED）。

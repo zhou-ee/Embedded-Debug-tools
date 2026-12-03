@@ -87,7 +87,9 @@ pub(crate) fn capture(backend: &mut dyn DebugBackend) -> Result<Option<FaultSnap
                 return None;
             }
             let bytes = backend.read_bytes(u64::from(sp), 32).ok()?;
-            decode_frame(&bytes, sp, stack, lr)
+            // INVSTATE (CFSR bit 17) 故障栈帧的 EPSR.T 位天然为 0，必须放行避免丢弃真实故障现场
+            let allow_invalid_t = status & (1 << 17) != 0;
+            decode_frame(&bytes, sp, stack, lr, allow_invalid_t)
         });
     if !backend.is_halted().map_err(|e| e.to_string())? {
         return Err("Target resumed during fault capture".into());
@@ -119,6 +121,7 @@ fn decode_frame(
     stack_pointer: u32,
     stack: &'static str,
     exc_return: u32,
+    allow_invalid_t: bool,
 ) -> Option<ExceptionFrame> {
     let word = |i: usize| {
         Some(u32::from_le_bytes(
@@ -128,7 +131,10 @@ fn decode_frame(
     let xpsr = word(7)?;
     let pc = word(6)?;
     let returns_to_thread = exc_return & 8 != 0;
-    if xpsr & (1 << 24) == 0 || (xpsr & 0x1ff == 0) != returns_to_thread || pc & 1 != 0 {
+    if (!allow_invalid_t && xpsr & (1 << 24) == 0)
+        || (xpsr & 0x1ff == 0) != returns_to_thread
+        || pc & 1 != 0
+    {
         return None;
     }
     Some(ExceptionFrame {

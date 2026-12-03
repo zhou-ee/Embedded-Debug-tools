@@ -200,6 +200,8 @@ struct Parser<'a> {
     names: &'a [String],
     ctx: &'a HashMap<String, f64>,
     pos: usize,
+    /// 短路未求值分支或纯语法校验模式：仍严格校验语法，但忽略除零/缺标识符等运行时错误。
+    dry_run: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -221,11 +223,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn to_i64(&self, v: f64) -> Result<i64, String> {
+        if !v.is_finite() {
+            return if self.dry_run {
+                Ok(0)
+            } else {
+                Err("位运算的操作数非法".into())
+            };
+        }
+        Ok(v as i64)
+    }
+
     fn parse_or(&mut self) -> Result<f64, String> {
         let mut left = self.parse_and()?;
         while self.peek() == Some(Tok::Or) {
             self.next();
-            let right = self.parse_and()?;
+            let prev_dry = self.dry_run;
+            if truthy(left) {
+                self.dry_run = true;
+            }
+            let right_res = self.parse_and();
+            self.dry_run = prev_dry;
+            let right = right_res?;
             left = if truthy(left) || truthy(right) { 1.0 } else { 0.0 };
         }
         Ok(left)
@@ -235,7 +254,13 @@ impl<'a> Parser<'a> {
         let mut left = self.parse_not()?;
         while self.peek() == Some(Tok::And) {
             self.next();
-            let right = self.parse_not()?;
+            let prev_dry = self.dry_run;
+            if !truthy(left) {
+                self.dry_run = true;
+            }
+            let right_res = self.parse_not();
+            self.dry_run = prev_dry;
+            let right = right_res?;
             left = if truthy(left) && truthy(right) { 1.0 } else { 0.0 };
         }
         Ok(left)
@@ -287,7 +312,7 @@ impl<'a> Parser<'a> {
         while self.peek() == Some(Tok::BitOr) {
             self.next();
             let right = self.parse_bitxor()?;
-            left = ((to_i64(left)?) | (to_i64(right)?)) as f64;
+            left = ((self.to_i64(left)?) | (self.to_i64(right)?)) as f64;
         }
         Ok(left)
     }
@@ -297,7 +322,7 @@ impl<'a> Parser<'a> {
         while self.peek() == Some(Tok::BitXor) {
             self.next();
             let right = self.parse_bitand()?;
-            left = ((to_i64(left)?) ^ (to_i64(right)?)) as f64;
+            left = ((self.to_i64(left)?) ^ (self.to_i64(right)?)) as f64;
         }
         Ok(left)
     }
@@ -307,7 +332,7 @@ impl<'a> Parser<'a> {
         while self.peek() == Some(Tok::BitAnd) {
             self.next();
             let right = self.parse_shift()?;
-            left = ((to_i64(left)?) & (to_i64(right)?)) as f64;
+            left = ((self.to_i64(left)?) & (self.to_i64(right)?)) as f64;
         }
         Ok(left)
     }
@@ -319,14 +344,14 @@ impl<'a> Parser<'a> {
                 Some(Tok::Shl) => {
                     self.next();
                     let right = self.parse_addsub()?;
-                    let shift = to_i64(right)?.clamp(0, 63) as u32;
-                    left = ((to_i64(left)?) << shift) as f64;
+                    let shift = self.to_i64(right)?.clamp(0, 63) as u32;
+                    left = ((self.to_i64(left)?) << shift) as f64;
                 }
                 Some(Tok::Shr) => {
                     self.next();
                     let right = self.parse_addsub()?;
-                    let shift = to_i64(right)?.clamp(0, 63) as u32;
-                    left = ((to_i64(left)?) >> shift) as f64;
+                    let shift = self.to_i64(right)?.clamp(0, 63) as u32;
+                    left = ((self.to_i64(left)?) >> shift) as f64;
                 }
                 _ => break,
             }
@@ -364,6 +389,10 @@ impl<'a> Parser<'a> {
                     self.next();
                     let right = self.parse_unary()?;
                     if right == 0.0 {
+                        if self.dry_run {
+                            left = 0.0;
+                            continue;
+                        }
                         return Err("除以零".into());
                     }
                     left /= right;
@@ -372,6 +401,10 @@ impl<'a> Parser<'a> {
                     self.next();
                     let right = self.parse_unary()?;
                     if right == 0.0 {
+                        if self.dry_run {
+                            left = 0.0;
+                            continue;
+                        }
                         return Err("除以零".into());
                     }
                     left = (left / right).floor();
@@ -380,6 +413,10 @@ impl<'a> Parser<'a> {
                     self.next();
                     let right = self.parse_unary()?;
                     if right == 0.0 {
+                        if self.dry_run {
+                            left = 0.0;
+                            continue;
+                        }
                         return Err("除以零".into());
                     }
                     left %= right;
@@ -403,7 +440,7 @@ impl<'a> Parser<'a> {
             Some(Tok::BitNot) => {
                 self.next();
                 let v = self.parse_unary()?;
-                Ok(!(to_i64(v)?) as f64)
+                Ok(!(self.to_i64(v)?) as f64)
             }
             _ => self.parse_primary(),
         }
@@ -414,10 +451,13 @@ impl<'a> Parser<'a> {
             Some(Tok::Num(v)) => Ok(v),
             Some(Tok::Ident(idx)) => {
                 let name = &self.names[idx];
-                self.ctx
-                    .get(name)
-                    .copied()
-                    .ok_or_else(|| format!("未知标识符: {name}"))
+                if let Some(&v) = self.ctx.get(name) {
+                    Ok(v)
+                } else if self.dry_run {
+                    Ok(0.0)
+                } else {
+                    Err(format!("未知标识符: {name}"))
+                }
             }
             Some(Tok::LParen) => {
                 let v = self.parse_or()?;
@@ -431,13 +471,6 @@ impl<'a> Parser<'a> {
 
 fn truthy(v: f64) -> bool {
     v != 0.0
-}
-
-fn to_i64(v: f64) -> Result<i64, String> {
-    if !v.is_finite() {
-        return Err("位运算的操作数非法".into());
-    }
-    Ok(v as i64)
 }
 
 /// 求值条件表达式，返回布尔结果。
@@ -455,6 +488,7 @@ pub fn evaluate(source: &str, ctx: &HashMap<String, f64>) -> Result<bool, String
         names: &lexer.names,
         ctx,
         pos: 0,
+        dry_run: false,
     };
     let value = parser.parse_or()?;
     if parser.pos != lexer.tokens.len() {
@@ -469,11 +503,26 @@ pub fn validate(source: &str, known_names: &dyn Fn(&str) -> bool) -> Result<(), 
     if src.is_empty() {
         return Ok(());
     }
+    if src.len() > 512 {
+        return Err("条件表达式过长".into());
+    }
     let lexer = lex(src)?;
     for name in &lexer.names {
         if !known_names(name) {
             return Err(format!("未知标识符: {name}"));
         }
+    }
+    let empty = HashMap::new();
+    let mut parser = Parser {
+        tokens: &lexer.tokens,
+        names: &lexer.names,
+        ctx: &empty,
+        pos: 0,
+        dry_run: true,
+    };
+    parser.parse_or()?;
+    if parser.pos != lexer.tokens.len() {
+        return Err("语法错误：存在多余内容".into());
     }
     Ok(())
 }
@@ -567,5 +616,24 @@ mod tests {
     #[test]
     fn hex_literal() {
         assert!(evaluate("r1 == 0xFF", &ctx()).unwrap());
+    }
+
+    #[test]
+    fn short_circuit_prevents_div_by_zero() {
+        let mut m = ctx();
+        m.insert("zero".into(), 0.0);
+        assert!(!evaluate("zero != 0 && 100 / zero > 5", &m).unwrap());
+        assert!(evaluate("zero == 0 || 100 / zero > 5", &m).unwrap());
+        // 短路分支里若有语法错误，仍应被及时捕获
+        assert!(evaluate("zero != 0 && (100 /", &m).is_err());
+    }
+
+    #[test]
+    fn validate_checks_full_syntax() {
+        let known = |name: &str| matches!(name, "r0" | "r1");
+        assert!(validate("r0 != 0 && 100 / r0 > 5", &known).is_ok());
+        assert!(validate("r0 == (", &known).is_err());
+        assert!(validate("1 + * 2", &known).is_err());
+        assert!(validate("r0 == 1 2", &known).is_err());
     }
 }

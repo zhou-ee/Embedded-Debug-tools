@@ -113,7 +113,7 @@ class SymbolPickDialog(
         }
         (tree.model as DefaultTreeModel).reload()
         if (q.isNotEmpty()) {
-            for (i in 0 until tree.rowCount) {
+            for (i in tree.rowCount - 1 downTo 0) {
                 tree.expandRow(i)
             }
         }

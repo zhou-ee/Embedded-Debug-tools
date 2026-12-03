@@ -35,13 +35,16 @@ internal fun reconcileWatchTree(tree: JTree, items: List<WatchItem>) {
                 node.evalTypeText = null
                 node.evalExpandInFlight = false
             }
+            val evalRefreshed = sameBinding && data.isTop && data.entry.evalOnly &&
+                data.entry.evalXValue !== node.evalXValue
             if (data.isTop && data.entry.evalOnly) {
-                node.evalXValue = node.evalXValue ?: data.entry.evalXValue
+                node.evalXValue = data.entry.evalXValue
                 node.evalHasChildren = data.entry.evalHasChildren
+                if (evalRefreshed) node.evalExpandInFlight = false
             }
 
-            // Lazy children from the current GDB evaluation still belong to this binding.
-            val keepLazyChildren = sameBinding && data.entry.evalOnly && data.node.members.isEmpty() &&
+            // Lazy children from the current GDB evaluation still belong to this binding until evalXValue refreshes.
+            val keepLazyChildren = sameBinding && !evalRefreshed && data.entry.evalOnly && data.node.members.isEmpty() &&
                 node.childCount > 0 && (node.getChildAt(0) as LiveWatchTreeNode).evalXValue != null
             if (!keepLazyChildren) {
                 val members = data.node.members.map { symbol ->
