@@ -570,22 +570,23 @@ fn rtt_fixture(rd: u32, data: &[u8]) -> (RecordingBackend, Arc<Mutex<RecordedSta
 }
 #[test]
 fn rtt_wrap_preserves_config_scope_and_log_with_one_consumer() {
-    let mut data = edt_frame(2, 254, &[3, 0xe8, 3, 0, 0, 0, 0, 0]);
-    data.extend(edt_frame(4, 255, b"alive"));
+    let mut data = edt_frame(1, 254, &[0; 12]);
+    data.extend(edt_frame(2, 255, &[3, 0xe8, 3, 0, 0, 0, 0, 0]));
+    data.extend(edt_frame(4, 17, b"alive"));
     data.extend(edt_frame(1, 0, &[0; 12]));
     let (mut b, state) = rtt_fixture(1010, &data);
     let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
     assert_eq!(
         p.scope.rd_off, 1010,
-        "attach must preserve queued bytes, including CONFIG"
+        "attach must preserve queued bytes"
     );
     let (frames, lines) = p.poll(&mut b).unwrap();
     assert_eq!(
         frames.iter().map(|f| f.kind).collect::<Vec<_>>(),
-        vec![2, 1]
+        vec![1, 2, 1]
     );
     assert_eq!(lines, vec!["alive"]);
-    assert_eq!(p.scope.frames_lost, 0);
+    assert_eq!(p.scope.frames_lost, 0, "CONFIG shares the scope sequence");
     assert_eq!(p.bad_frames(), 0);
     assert_eq!(
         state.lock().unwrap().writes,
@@ -730,10 +731,11 @@ fn decoder_preserves_sync_split_and_counts_exact_seq_loss() {
     assert!(d.feed(&[0, 9, 0xa5]).is_empty());
     assert_eq!(d.feed(&frame[1..]).len(), 1);
     let mut bytes = edt_frame(1, 254, &[0; 12]);
-    bytes.extend(edt_frame(1, 1, &[0; 12])); // missing 255 and 0
+    bytes.extend(edt_frame(2, 1, &[3, 0xe8, 3, 0, 0, 0, 0, 0])); // missing 255 and 0
+    bytes.extend(edt_frame(1, 2, &[0; 12]));
     let (mut b, _) = rtt_fixture(0, &bytes);
     let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
-    assert_eq!(p.poll(&mut b).unwrap().0.len(), 2);
+    assert_eq!(p.poll(&mut b).unwrap().0.len(), 3);
     assert_eq!(p.scope.frames_lost, 2);
 }
 #[test]

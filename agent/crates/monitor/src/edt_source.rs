@@ -434,8 +434,8 @@ impl RttChannel {
             self.slow_drains += 1;
         }
         for frame in &frames {
-            // 跳过 CONFIG 与独立序号空间的 LOG 帧，避免混合通道里日志帧污染 scope 序号空间虚增 frames_lost
-            if frame.kind == TYPE_CONFIG || frame.kind == TYPE_LOG {
+            // CONFIG 与示波数据共用帧序号，只有 LOG 使用独立序号。
+            if frame.kind == TYPE_LOG {
                 continue;
             }
             if let Some(prev) = self.last_seq {
