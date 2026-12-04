@@ -2,12 +2,29 @@ package org.embedded.monitor.settings
 
 import com.intellij.util.xmlb.XmlSerializer
 import org.embedded.monitor.agent.ScopeTargetResolver
+import org.jdom.Element
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ScopePreferencesTest {
+    @Test
+    fun rttReadLimitDefaultsTo128AndSurvivesWorkspaceSerialization() {
+        val oldXml = Element("State").addContent(
+            Element("option").setAttribute("name", "scopeSource").setAttribute("value", "rtt"),
+        )
+        val old = XmlSerializer.deserialize(oldXml, EmbeddedMonitorSettings.State::class.java)
+        val settings = EmbeddedMonitorSettings()
+        settings.loadState(old)
+        assertEquals(128, settings.rttReadLimitBytes)
+        settings.update { it.rttReadLimitBytes = 192 }
+        settings.loadState(XmlSerializer.deserialize(XmlSerializer.serialize(settings.state), EmbeddedMonitorSettings.State::class.java))
+        assertEquals(192, settings.rttReadLimitBytes)
+        settings.loadState(settings.state.copy(rttReadLimitBytes = 129))
+        assertEquals(128, settings.rttReadLimitBytes)
+    }
+
     @Test
     fun independentRatesInheritLegacyValueAndSurviveWorkspaceSerialization() {
         val settings = EmbeddedMonitorSettings()

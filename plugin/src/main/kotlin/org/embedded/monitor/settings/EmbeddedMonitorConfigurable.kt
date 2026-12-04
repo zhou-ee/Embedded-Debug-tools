@@ -1,6 +1,7 @@
 package org.embedded.monitor.settings
 
 import com.intellij.openapi.options.Configurable
+import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.project.Project
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
@@ -34,6 +35,9 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
     private val pauseOnBpCheck = JBCheckBox("命中断点暂停时挂起高频轮询（避免干扰 GDB 单步/恢复，仅单次快照刷新）", true)
     private val speedSpinner = javax.swing.JSpinner(javax.swing.SpinnerNumberModel(4_000_000, 100_000, 50_000_000, 100_000))
     private val scopeFrequency = ScopeFrequencyField()
+    private val rttReadLimitField = JBTextField(6).apply {
+        toolTipText = "请输入 4–256 字节之间的 4 字节倍数，默认 128 字节。"
+    }
     private var rateSource = "swd"
     private val watchFreqCombo = com.intellij.openapi.ui.ComboBox(EmbeddedMonitorSettings.VALID_WATCH_FREQS.map { "$it Hz" }.toTypedArray())
     private val mcpAccessCheck = JBCheckBox("允许 MCP 客户端只读访问本项目的示波和实时监视数据")
@@ -71,6 +75,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             .addComponentToRightColumn(pauseOnBpCheck)
             .addLabeledComponent("SWD 时钟 (Hz)：", speedSpinner)
             .addLabeledComponent("示波采样率 (Hz)：", scopeFrequency)
+            .addLabeledComponent("RTT 单次读取上限 (字节)：", rttReadLimitField)
             .addLabeledComponent("实时变量刷新率：", watchFreqCombo)
             .addSeparator()
             .addComponentToRightColumn(mcpAccessCheck)
@@ -132,6 +137,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         speedSpinner.value = s.speedHz
         rateSource = s.scopeSource
         scopeFrequency.showRate(rateSource, settings.scopeFrequency(rateSource))
+        rttReadLimitField.text = settings.rttReadLimitBytes.toString()
         watchFreqCombo.selectedItem = "${EmbeddedMonitorSettings.snapWatchFreq(s.watchRefreshFreq)} Hz"
         mcpAccessCheck.isSelected = EmbeddedMonitorMcpAccess.getInstance(project).isEnabled()
         loadDebugPermissions()
@@ -156,6 +162,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             pauseOnBpCheck.isSelected != s.pausePollingOnBreakpoint ||
             (speedSpinner.value as Int) != s.speedHz ||
             scopeFrequency.rateHz != settings.scopeFrequency(rateSource) ||
+            rttReadLimitField.text.trim().toIntOrNull() != settings.rttReadLimitBytes ||
             // 两侧都过 snapWatchFreq 归一，避免存量非法值导致"应用"按钮永久点亮
             currentSelectedWatchFreq != EmbeddedMonitorSettings.snapWatchFreq(s.watchRefreshFreq) ||
             mcpAccessCheck.isSelected != EmbeddedMonitorMcpAccess.getInstance(project).isEnabled() ||
@@ -165,12 +172,16 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
     }
 
     override fun apply() {
+        val rttReadLimit = rttReadLimitField.text.trim().toIntOrNull()
+            ?.takeIf { EmbeddedMonitorSettings.isValidRttReadLimit(it) }
+            ?: throw ConfigurationException("RTT 单次读取上限须为 4–256 字节之间的 4 字节倍数。")
         val selectedWatchFreq = watchFreqCombo.selectedItem?.toString()?.substringBefore(" ")?.toIntOrNull() ?: 5
         val snappedWatchFreq = EmbeddedMonitorSettings.snapWatchFreq(selectedWatchFreq)
         val oldElfOverride = settings.elfOverride
         val oldElfAuto = settings.elfAuto
         val oldPausePolling = settings.pausePollingOnBreakpoint
         val oldWatchFreq = settings.watchRefreshFreq
+        val oldRttReadLimit = settings.rttReadLimitBytes
         EmbeddedMonitorMcpAccess.getInstance(project).setEnabled(mcpAccessCheck.isSelected)
         val selected = selectedDebugPermissions()
         if (selected != loadedDebugPermissions) {
@@ -194,11 +205,13 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             s.pausePollingOnBreakpoint = pauseOnBpCheck.isSelected
             s.speedHz = speedSpinner.value as Int
             s.watchRefreshFreq = snappedWatchFreq
+            s.rttReadLimitBytes = rttReadLimit
             s.elfOverride = newElfOverride
             s.elfAuto = newElfAuto
         }
         val svc = runCatching { org.embedded.monitor.agent.AgentService.getInstance(project) }.getOrNull()
         if (oldWatchFreq != snappedWatchFreq) svc?.setWatchFreq(snappedWatchFreq.toDouble())
+        if (oldRttReadLimit != rttReadLimit) svc?.pushRttReadLimit()
         if (scopeFrequency.rateHz != settings.scopeFrequency(rateSource)) {
             if (svc == null) settings.setScopeFrequency(rateSource, scopeFrequency.rateHz)
             else svc.setScopeFreq(scopeFrequency.rateHz, rateSource)

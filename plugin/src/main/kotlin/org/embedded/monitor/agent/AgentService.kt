@@ -1819,6 +1819,7 @@ class AgentService(private val project: Project) : Disposable {
                         currentEffectiveBackend = eff.backend
                         currentEffectiveAttachOnly = eff.attachOnly
                         isAttachedToDebugSession = isDebugging || attachedSessions.isNotEmpty()
+                        p.addProperty("rttReadLimitBytes", settings.rttReadLimitBytes)
                     }
                     client.request("connect", p, timeoutMs = 12000).thenAccept { resp ->
                         if (resp.get("ok")?.asBoolean != true) {
@@ -3009,6 +3010,25 @@ class AgentService(private val project: Project) : Disposable {
     }
 
     val currentScopeFreqHz: Double get() = settings.scopeFrequency()
+
+    internal fun pushRttReadLimit() {
+        synchronized(scopeConfigLock) {
+            if (disposed) return
+            pushExecutor.execute {
+                if (disposed) return@execute
+                val client = clientRef.get() ?: return@execute
+                val limit = settings.rttReadLimitBytes
+                val params = JsonObject().apply { addProperty("rttReadLimitBytes", limit) }
+                client.request("set_rtt_read_limit", params, 5000).whenComplete { reply, error ->
+                    if (disposed || clientRef.get() !== client || settings.rttReadLimitBytes != limit) return@whenComplete
+                    if (error != null || reply?.get("ok")?.asBoolean != true) {
+                        val detail = error?.let(::extractError) ?: reply?.get("error")?.asString ?: "Agent 未确认设置"
+                        notify("RTT 单次读取上限更新失败：$detail")
+                    }
+                }
+            }
+        }
+    }
 
     fun setScopeFreq(freq: Double, source: String = settings.scopeSource) {
         if (disposed) return

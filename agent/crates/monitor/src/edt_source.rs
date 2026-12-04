@@ -25,6 +25,11 @@ pub const TYPE_CONTROL_ERROR: u8 = 0x11;
 pub const TYPE_HEARTBEAT: u8 = 0x12;
 pub const MAX_PAYLOAD: usize = 1024;
 pub const MAX_SAMPLE_RATE_HZ: u32 = 1000;
+pub const DEFAULT_RTT_READ_LIMIT_BYTES: usize = 128;
+
+pub fn is_valid_rtt_read_limit(bytes: usize) -> bool {
+    (4..=256).contains(&bytes) && bytes.is_multiple_of(4)
+}
 
 pub(super) fn clamp_sample_rate_hz(rate_hz: u32) -> u32 {
     rate_hz.clamp(1, MAX_SAMPLE_RATE_HZ)
@@ -390,9 +395,9 @@ impl RttChannel {
         Ok(())
     }
 
-    /// 按快照排空环形缓冲（256 字节有界块 + 逐块 ACK + 解码）。
+    /// 按快照分块排空环形缓冲，逐块确认并解码。
     /// 硬错误已在 snapshot 报出；这里的读/ACK 失败均为软错误（read_error）。
-    fn drain(&mut self, backend: &mut dyn DebugBackend) -> Vec<Frame> {
+    fn drain(&mut self, backend: &mut dyn DebugBackend, read_limit: usize) -> Vec<Frame> {
         let started = Instant::now();
         let wr = self.cur_wr;
         let size = self.buf_size;
@@ -404,7 +409,7 @@ impl RttChannel {
         while avail > 0 {
             // Bounded blocks avoid long chains of CMSIS-DAP packets in one Tcl
             // request; drain the snapshot fully, advancing by bytes actually read.
-            let seg = avail.min(256).min(size - self.rd_off);
+            let seg = avail.min(read_limit as u32).min(size - self.rd_off);
             let data = match read_exact(
                 backend,
                 u64::from(self.buf_addr) + u64::from(self.rd_off),
@@ -501,6 +506,7 @@ pub struct RttPoller {
     pub restart: bool,
     next_log_poll: Instant,
     pub log_error: Option<String>,
+    read_limit: usize,
 }
 
 /// 下行通道 WrOff 是否仍与会话基线一致。true = 外部消费者回绕（跟随），
@@ -584,7 +590,12 @@ impl RttPoller {
             restart: false,
             next_log_poll: Instant::now(),
             log_error: None,
+            read_limit: DEFAULT_RTT_READ_LIMIT_BYTES,
         })
+    }
+
+    pub(super) fn set_read_limit(&mut self, bytes: usize) {
+        self.read_limit = bytes;
     }
 
     /// Write the complete control frame before publishing WrOff. Partial or
@@ -627,7 +638,7 @@ impl RttPoller {
             self.scope.rd_off = 0;
             self.scope.rd_zero = false;
         }
-        let mut frames = self.scope.drain(backend);
+        let mut frames = self.scope.drain(backend, self.read_limit);
         if Instant::now() >= self.next_log_poll {
             self.next_log_poll = Instant::now() + Duration::from_millis(50);
             let mut log_frames = Vec::new();
@@ -640,7 +651,7 @@ impl RttPoller {
                         // 下一轮日志节拍再取
                     }
                     Ok(()) => {
-                        log_frames = log.drain(backend);
+                        log_frames = log.drain(backend, self.read_limit);
                         if let Some(error) = log.read_error.take() {
                             self.log_error = Some(error);
                             self.next_log_poll = Instant::now() + Duration::from_secs(1);

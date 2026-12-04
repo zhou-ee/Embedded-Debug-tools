@@ -98,6 +98,7 @@ pub struct Session {
     pump_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     watch_freq: Mutex<Option<f64>>,
     scope_freq: Mutex<Option<f64>>,
+    rtt_read_limit: Mutex<usize>,
     scope_perf_in_flight: Arc<AtomicBool>,
     elf_queries_in_flight: Arc<AtomicUsize>,
     watch_targets: Mutex<Option<Vec<MemTarget>>>,
@@ -136,6 +137,7 @@ impl Session {
             pump_join: Mutex::new(None),
             watch_freq: Mutex::new(None),
             scope_freq: Mutex::new(None),
+            rtt_read_limit: Mutex::new(monitor::edt_source::DEFAULT_RTT_READ_LIMIT_BYTES),
             scope_perf_in_flight: Arc::new(AtomicBool::new(false)),
             elf_queries_in_flight: Arc::new(AtomicUsize::new(0)),
             watch_targets: Mutex::new(None),
@@ -190,6 +192,7 @@ impl Session {
         if let Some(freq) = *self.scope_freq.lock() {
             let _ = cmd_tx.send(Command::SetScopeFreq(freq));
         }
+        let _ = cmd_tx.send(Command::SetRttReadLimit(*self.rtt_read_limit.lock()));
         if let Some(targets) = self.watch_targets.lock().clone() {
             let _ = cmd_tx.send(Command::UpdateWatchTargets(targets));
         }
@@ -421,8 +424,12 @@ impl Session {
             }
             "connect" => {
                 let params = parse_connect_params(p)?;
+                let read_limit = p.get("rttReadLimitBytes").map(parse_rtt_read_limit).transpose()?;
                 if params.kind == BackendKind::Openocd && params.attach_only {
                     check_openocd_attachable(params.tcl_port)?;
+                }
+                if let Some(bytes) = read_limit {
+                    *self.rtt_read_limit.lock() = bytes;
                 }
                 self.engine_connect(params)?;
                 self.send(response_ok(id, Value::Null));
@@ -579,6 +586,12 @@ impl Session {
                 let freq = p.get("freq").and_then(Value::as_f64).ok_or("缺少 freq")?;
                 *self.scope_freq.lock() = Some(freq);
                 let _ = self.send_cmd(Command::SetScopeFreq(freq));
+                self.send(response_ok(id, Value::Null));
+            }
+            "set_rtt_read_limit" => {
+                let bytes = parse_rtt_read_limit(&p["rttReadLimitBytes"])?;
+                *self.rtt_read_limit.lock() = bytes;
+                let _ = self.send_cmd(Command::SetRttReadLimit(bytes));
                 self.send(response_ok(id, Value::Null));
             }
             "set_watch_freq" => {
@@ -1126,6 +1139,14 @@ fn parse_connect_params(p: &Value) -> Result<ConnectParams, String> {
 /// 所有来自 JSON 的 addr/size 统一在协议入口校验：Cortex-M 为 32 位地址空间，
 /// 超范围请求在下游无 checked 算术处会溢出（debug panic 杀引擎线程 / release
 /// 回绕产生巨型读块导致巨量分配 abort）
+fn parse_rtt_read_limit(value: &Value) -> Result<usize, String> {
+    value
+        .as_u64()
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .filter(|&bytes| monitor::edt_source::is_valid_rtt_read_limit(bytes))
+        .ok_or_else(|| "rttReadLimitBytes 必须为 4 到 256 之间的 4 字节倍数".into())
+}
+
 fn validate_mem_range(addr: u64, size: u64) -> Result<(), String> {
     if size == 0 {
         return Err("size 必须为正".into());
@@ -1288,6 +1309,34 @@ pub fn serve_one(listener: &TcpListener, token: String) {
 mod tests {
     use super::*;
     use crossbeam_channel::unbounded;
+
+    #[test]
+    fn updates_rtt_read_limit_and_rejects_invalid_values() {
+        let (writer, responses) = unbounded();
+        let session = Session::new(writer, "test".into());
+        let (commands, engine) = unbounded();
+        *session.shared.cmd_slot.lock() = Some(commands);
+        assert_eq!(*session.rtt_read_limit.lock(), 128);
+
+        let set_limit = |bytes| {
+            session.dispatch(&Request {
+                id: 1,
+                method: "set_rtt_read_limit".into(),
+                params: json!({"rttReadLimitBytes": bytes}),
+            })
+        };
+        for bytes in [0, 129, 260] {
+            assert!(set_limit(bytes).is_err());
+        }
+        assert!(engine.is_empty());
+        assert_eq!(*session.rtt_read_limit.lock(), 128);
+
+        set_limit(64).unwrap();
+        assert!(matches!(engine.try_recv(), Ok(Command::SetRttReadLimit(64))));
+        assert_eq!(*session.rtt_read_limit.lock(), 64);
+        let response = serde_json::from_str::<Value>(&responses.try_recv().unwrap()).unwrap();
+        assert_eq!(response["ok"], true);
+    }
 
     #[test]
     fn slow_scope_perf_does_not_block_halt_or_disconnect() {

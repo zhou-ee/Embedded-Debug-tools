@@ -605,11 +605,30 @@ fn rtt_wrap_preserves_config_scope_and_log_with_one_consumer() {
 #[test]
 fn rtt_multi_chunk_wrap_does_not_skip_bytes() {
     let payload = vec![b'x'; 800];
-    let (mut b, _) = rtt_fixture(900, &edt_frame(4, 1, &payload));
-    let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
-    let (_, lines) = p.poll(&mut b).unwrap();
-    assert_eq!(lines, vec!["x".repeat(800)]);
-    assert_eq!(p.bad_frames(), 0);
+    let data = edt_frame(4, 1, &payload);
+    for (saved_limit, live_limit, expected) in
+        [(None, None, 128), (Some(192), None, 192), (None, Some(64), 64)]
+    {
+        let (mut b, state) = rtt_fixture(900, &data);
+        let (mut e, _, _) = engine(true);
+        if let Some(bytes) = saved_limit {
+            e.handle_command(Command::SetRttReadLimit(bytes));
+        }
+        e.install_rtt_poller(edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap());
+        if let Some(bytes) = live_limit {
+            e.handle_command(Command::SetRttReadLimit(bytes));
+        }
+        let poller = e.rtt_poller.as_mut().unwrap();
+        let (_, lines) = poller.poll(&mut b).unwrap();
+        assert_eq!(lines, vec!["x".repeat(800)]);
+        assert_eq!(poller.bad_frames(), 0);
+        let state = state.lock().unwrap();
+        let chunks = state.reads.iter()
+            .filter(|(addr, _)| (0x2000_1000..0x2000_1400).contains(addr))
+            .map(|(_, bytes)| *bytes);
+        assert_eq!(chunks.clone().max(), Some(expected));
+        assert_eq!(chunks.sum::<usize>(), data.len());
+    }
 }
 #[test]
 fn named_scope_survives_log_failure_and_does_not_consume_terminal() {

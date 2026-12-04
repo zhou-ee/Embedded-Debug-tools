@@ -123,26 +123,43 @@ class ScopeSourceLifecycleTest {
     }
 
     @Test
+    fun changingRttReadLimitUpdatesTheRunningAgent() {
+        val project = projectRule.project
+        val service = AgentService.getInstance(project)
+        val settings = EmbeddedMonitorSettings.getInstance(project)
+        FakeAgent(service, running = true).use { agent ->
+            settings.update { it.rttReadLimitBytes = 64 }
+            service.pushRttReadLimit()
+            val update = agent.nextRequest("set_rtt_read_limit")
+            assertEquals(64, update.getAsJsonObject("params").get("rttReadLimitBytes").asInt)
+            agent.reply(update)
+        }
+    }
+
+    @Test
     fun sourceChangedDuringConnectIsRetriedAndStoppingInvalidatesItsReply() {
         val project = projectRule.project
         val service = AgentService.getInstance(project)
         val settings = EmbeddedMonitorSettings.getInstance(project)
         settings.setScopeSource("uart")
-        settings.state.apply {
-            backend = "openocd"
-            autoSwitchBackendOnDebug = false
-            attachOnly = false
-            tclPort = 0
+        settings.update {
+            it.backend = "openocd"
+            it.autoSwitchBackendOnDebug = false
+            it.attachOnly = false
+            it.tclPort = 0
+            it.rttReadLimitBytes = 192
         }
         FakeAgent(service, running = true).use { agent ->
             val connection = service.connectEngine()
             val first = agent.nextRequest("connect")
             assertEquals("sim", first.getAsJsonObject("params").get("backend").asString)
+            assertEquals(192, first.getAsJsonObject("params").get("rttReadLimitBytes").asInt)
             agent.reply(agent.select("swd"), rateApplied = true)
             agent.reply(first, success = false)
 
             val replacement = agent.nextRequest("connect")
             assertEquals("openocd", replacement.getAsJsonObject("params").get("backend").asString)
+            assertEquals(192, replacement.getAsJsonObject("params").get("rttReadLimitBytes").asInt)
             EventQueue.invokeAndWait { service.disconnectEngine() }
             agent.reply(agent.nextRequest("disconnect"))
             agent.reply(replacement, success = false)

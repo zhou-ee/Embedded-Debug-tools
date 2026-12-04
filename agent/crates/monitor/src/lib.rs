@@ -68,6 +68,7 @@ pub enum Command {
         generation: Option<u64>,
     },
     SetScopeFreq(f64),
+    SetRttReadLimit(usize),
     SetWatchFreq(f64),
     SetBreakpoints(Vec<BreakpointDef>),
     SetSymbolRefs(Vec<SymbolRef>),
@@ -378,6 +379,7 @@ struct Engine {
     /// 示波数据源：0 = SWD 轮询（默认），1 = RTT 推送，2 = UART 串口
     scope_source_kind: u8,
     rtt_poller: Option<edt_source::RttPoller>,
+    rtt_read_limit: usize,
     uart_source: Option<edt_uart::UartSource>,
     uart_port: String,
     uart_baud: u32,
@@ -518,6 +520,7 @@ impl Engine {
             scope_seq: 0,
             scope_source_kind: 0,
             rtt_poller: None,
+            rtt_read_limit: edt_source::DEFAULT_RTT_READ_LIMIT_BYTES,
             uart_source: None,
             uart_port: String::new(),
             uart_baud: 921600,
@@ -1044,6 +1047,14 @@ impl Engine {
                     self.next_scope = Instant::now();
                 }
             }
+            Command::SetRttReadLimit(bytes) => {
+                if edt_source::is_valid_rtt_read_limit(bytes) {
+                    self.rtt_read_limit = bytes;
+                    if let Some(poller) = self.rtt_poller.as_mut() {
+                        poller.set_read_limit(bytes);
+                    }
+                }
+            }
             Command::SetWatchFreq(freq) => {
                 self.stream_dirty = true;
                 // clamp 对 NaN 返回 NaN → Duration::from_secs_f64 panic（库直调可达，
@@ -1301,6 +1312,7 @@ impl Engine {
                     "frames": self.perf_frames,
                     "burstWallUs": self.perf_burst_wall_us,
                     "framesDegraded": self.perf_frames_degraded,
+                    "edtRttReadLimitBytes": self.rtt_read_limit,
                     "edtFramesLost": self
                         .rtt_poller
                         .as_ref()
@@ -2508,7 +2520,8 @@ impl Engine {
         self.scope_discard_until = Some(Instant::now() + Duration::from_millis(150));
     }
 
-    fn install_rtt_poller(&mut self, poller: edt_source::RttPoller) {
+    fn install_rtt_poller(&mut self, mut poller: edt_source::RttPoller) {
+        poller.set_read_limit(self.rtt_read_limit);
         self.emit(Event::Log {
             message: format!(
                 "EDT Scope Stream：RTT 控制块已定位 @0x{:08x}（通道 {}）",

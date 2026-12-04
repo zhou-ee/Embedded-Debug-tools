@@ -74,6 +74,7 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
         var scopeFreqHz: Double = 100.0,
         var scopeSwdFreqHz: Double = 0.0,
         var scopeRttFreqHz: Double = 0.0,
+        var rttReadLimitBytes: Int = DEFAULT_RTT_READ_LIMIT_BYTES,
         var scopeUartFreqHz: Double = 0.0,
         /** 手动指定 ELF；空 = 自动探测 */
         var elfOverride: String = "",
@@ -133,6 +134,9 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
     fun setScopeSerialPort(v: String) = synchronized(stateLock) { state.scopeSerialPort = v }
     fun setScopeSerialBaud(v: Int) = synchronized(stateLock) { state.scopeSerialBaud = v }
     val speedHz: Int get() = synchronized(stateLock) { state.speedHz }
+    val rttReadLimitBytes: Int get() = synchronized(stateLock) {
+        state.rttReadLimitBytes.takeIf(::isValidRttReadLimit) ?: DEFAULT_RTT_READ_LIMIT_BYTES
+    }
     fun scopeFrequency(source: String = scopeSource): Double = synchronized(stateLock) {
         val saved = when (source) {
             "rtt" -> state.scopeRttFreqHz
@@ -166,6 +170,10 @@ class EmbeddedMonitorSettings : PersistentStateComponent<EmbeddedMonitorSettings
     }
 
     companion object {
+        const val DEFAULT_RTT_READ_LIMIT_BYTES = 128
+
+        fun isValidRttReadLimit(bytes: Int): Boolean = bytes in 4..256 && bytes % 4 == 0
+
         val VALID_WATCH_FREQS = listOf(2, 5, 10, 15)
         val RTT_SCOPE_RATES_HZ = listOf(100, 200, 500, 1000)
 
