@@ -1094,6 +1094,57 @@ fn raw_sample(generation: u32, index: u32, data: &[u8]) -> edt_source::Frame {
 }
 
 #[test]
+fn rtt_batches_keep_slot_gaps_and_timestamps_across_batch_wrap() {
+    let (mut e, _, _) = engine(true);
+    let targets = [(0x20002000, 4)];
+    e.scope_source_kind = 1;
+    e.scope_targets = vec![ScopeTarget { addr: u64::from(targets[0].0), size: 4 }];
+    e.rtt_request_generation = 0x12a;
+    let mut config = raw_config(e.rtt_request_generation, 1000, &targets);
+    config.payload[7] = 1;
+    let batch = |number: u16, generation, mask| {
+        let mut payload = number.to_le_bytes().to_vec();
+        payload.extend([generation, mask]);
+        for value in [1.0f32, 2.0, 3.0, 4.0] {
+            payload.extend(value.to_le_bytes());
+        }
+        edt_source::Frame { kind: edt_source::TYPE_SCOPE_BATCH, seq: 0, payload }
+    };
+    let frames = [
+        config,
+        batch(65535, 0x2a, 0x0b),
+        batch(65535, 0x2a, 0x0b),
+        batch(0, 0x2b, 0x0f),
+        batch(0, 0x2a, 0x0f),
+        batch(2, 0x2a, 1),
+    ];
+    let bytes: Vec<_> = frames.iter().enumerate()
+        .flat_map(|(seq, frame)| edt_frame(frame.kind, seq as u8, &frame.payload))
+        .collect();
+    let (mut backend, _) = rtt_fixture(0, &bytes);
+    let mut poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+    let (frames, _) = poller.poll(&mut backend).unwrap();
+    assert_eq!(poller.bad_frames(), 0);
+    assert_eq!(poller.scope.frames_lost, 0);
+    e.ingest_scope_edt(frames);
+    assert_eq!(e.edt_drop_dup, 1);
+    assert_eq!(e.edt_drop_gen, 1);
+    assert_eq!(e.rtt_clock.samples_lost, 5);
+    let first = e.scope_buffer[0].t;
+    let time_ms: Vec<_> = e.scope_buffer.iter().map(|s| ((s.t - first) * 1000.0).round() as u32).collect();
+    assert_eq!(time_ms, [0, 1, 3, 4, 5, 6, 7, 12]);
+    let values: Vec<_> = e.scope_buffer.iter()
+        .map(|sample| f32::from_le_bytes(sample.values["0x20002000"].as_slice().try_into().unwrap()))
+        .collect();
+    assert_eq!(values, [1.0, 2.0, 4.0, 1.0, 2.0, 3.0, 4.0, 1.0]);
+
+    e.rtt_request_generation += 256;
+    e.ingest_scope_edt(vec![batch(3, 0x2a, 0x0f)]);
+    assert_eq!(e.edt_drop_gen, 2, "low byte reuse must wait for a full CONFIG");
+    assert_eq!(e.scope_buffer.len(), 8);
+}
+
+#[test]
 fn rtt_control_wrap_is_atomic_and_does_not_publish_partial_write() {
     let (mut b, state) = control_fixture(240, 220);
     let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
@@ -1163,10 +1214,12 @@ fn rtt_rate_change_sends_only_the_supported_rates() {
             .read_bytes(0x20004000 + u64::from(rd), (wr - rd) as usize)
             .unwrap();
         let mut frames = edt_source::FrameDecoder::new().feed(&bytes);
-        assert_eq!(frames.len(), 1);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].kind, edt_source::TYPE_BATCH_REQUEST);
         let frame = frames.pop().unwrap();
         assert_eq!(frame.kind, edt_source::TYPE_SELECT);
         let generation = u32::from_le_bytes(frame.payload[4..8].try_into().unwrap());
+        assert_eq!(frames[0].payload, generation.to_le_bytes());
         let rate_hz = u32::from_le_bytes(frame.payload[8..12].try_into().unwrap());
         (generation, rate_hz)
     };
@@ -1589,8 +1642,8 @@ fn edt_confirmed_selection_revokes_pending_stop() {
         !e.edt_stop_pending && e.edt_stop_ctrl.is_none(),
         "confirmed selection must revoke the stale stop"
     );
-    // 下行环里选择帧已写入（1 目标：12+8 payload + 8 头尾 = 28B）
-    assert_eq!(state.lock().unwrap().words[&0x20000084], 28);
+    // The batch offer (12 B) and legacy one-target SELECT (28 B) share one publication.
+    assert_eq!(state.lock().unwrap().words[&0x20000084], 40);
 }
 
 #[test]

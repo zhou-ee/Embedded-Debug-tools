@@ -11,7 +11,7 @@ V1.2.60 保留原帧头，并增加带目标采样序号的 `0x05` 帧。Agent �
 | 0 | 2 | SYNC：`A5 5A` |
 | 2 | 1 | TYPE |
 | 3 | 1 | SEQ：每个物理传输通道独立递增，按 256 回绕 |
-| 4 | 2 | LEN：payload 长度，主机上限 1024；示例固件上限 200 |
+| 4 | 2 | LEN：payload 长度，主机上限 1024；示例固件批量帧上限 260，日志上限 200 |
 | 6 | LEN | payload |
 | 6+LEN | 2 | CRC-16/CCITT-FALSE，初值 `FFFF`，计算 TYPE 至 payload |
 
@@ -22,10 +22,19 @@ V1.2.60 保留原帧头，并增加带目标采样序号的 `0x05` 帧。Agent �
 | `04` LOG | UTF-8 文本 |
 | `05` SCOPE_INDEXED | 目标采样周期序号（u32）、M 个 `f32` |
 | `06` SCOPE_RAW | 目标采样周期序号（u32）、generation（u32）、按配置通道顺序的原始字节 |
+| `07` SCOPE_BATCH | 批次号（u16）、generation 低字节、有效位掩码、四个采样槽的原始字节 |
 
-EDT_CTRL 下行流激活（CONFIG v2，带地址与 generation）时目标发送 `06`；generation 随帧携带，宿主据此拒绝旧会话样本。无下行流的旧固件发送 `05`（不校验 generation）。
+EDT_CTRL 下行流激活时，CONFIG v2 携带地址、通道宽度和完整 32 位代次。固件通常发送 `06`，协商后 RTT 可以发送 `07`。旧版固定通道固件继续发送 `05`。
 
 `03` 为上行保留类型（未使用）。SEQ 按尝试发送的帧递增，包括写入失败的帧；同一通道的 CONFIG 也占用 SEQ。示例将 CONFIG/SCOPE 放在 channel 1 `EDT_SCOPE`，LOG 放在 channel 2 `EDT_LOG`。Terminal channel 0 留给普通 RTT 文本。
+
+### RTT 批量采样
+
+新 Agent 在同一次 EDT_CTRL 写入中，把载荷为完整代次（u32）的 `13` BATCH_REQUEST 放在非空 SELECT 前。新固件收到紧邻且代次相同的两帧后，用 CONFIG v2 的第 7 字节（从 0 开始）置 1 确认批量模式。旧固件会跳过请求并正常处理原格式 SELECT。普通 SELECT 和 UART 继续使用单点模式。
+
+目标端用完整采样周期序号除以 4 后取低 16 位作为批次号。掩码的低 4 位指示四个槽是否有效，高 4 位保留为 0。四槽按时间顺序排列，各槽按 CONFIG 按序存放通道原始字节。无效槽置零，整组无有效槽时省略该帧。配置切换时丢弃尚未发送的旧组。
+
+三路 4 字节变量每帧 60 字节，其中四槽占 48 字节。1000 Hz 下波形帧约占 15 KB/s，首点等待同批后续样本的时间最多约 3 ms。Agent 先校验 CONFIG 中的完整代次，再检查数据帧的低字节。批次号按 16 位回绕展开，在 1000 Hz 下周期为 262.144 秒，半圈以内的连续观测可用于计算缺失的采样位置。
 
 ### `12` HEARTBEAT（主机→下位机，V1.2.84 起统一 RTT/UART 下行）
 
@@ -65,7 +74,7 @@ RTT 推送的采样率有 1000、500、200、100 Hz 四档，分别对应 1、2�
 
 RTT / UART 通过 `SELECT` 下发采样率。改频会下发新配置代次，`scopeData.intervalUs` 使用目标在 `CONFIG` 中回报的生效采样率。没有下行控制的旧固件使用自身的采样率。前端 `seq0` 只统计 Agent 发出的样本，用于检查主机到 UI 的消费完整性。
 
-`scope_perf` 提供 `edtRateHz`、`edtFramesLost`（8 位 SEQ 模 256，跨越整圈时不完整）、`edtSamplesLost`（目标 u32 索引缺失）、`edtBadFrames`（CRC/LEN 错误）、`edtSlowDrains`（单次排空超过 25ms 的次数，观测背压）、`edtStopPending`（停止帧尚未送达）。目标端另有 `edt_scope_dropped_frames`、`edt_log_dropped_frames`、`edt_rtt_init_status` 可通过 ELF 查看。
+`scope_perf` 提供 `edtRateHz`、`edtFramesLost`（8 位 SEQ 模 256，跨越整圈时不完整）、`edtSamplesLost`（按目标采样位置统计）、`edtBadFrames`（CRC/LEN 错误）、`edtSlowDrains`（单次排空达到 25 ms 的次数）、`edtStopPending`（停止帧尚未送达）。目标端另有 `edt_scope_dropped_frames`、`edt_log_dropped_frames`、`edt_rtt_init_status` 可通过 ELF 查看。批量模式下，一个丢弃的波形帧可能对应四个采样位置。
 
 RTT 面板用 `edtRequestedRateHz` 和 `edtConfirmedRateHz` 区分请求与生效值。当前配置还未确认时，`edtConfirmedRateHz` 为 `null`。`edtScopeBadFrames` 和 `edtScopeSlowDrains` 仅统计示波读取，`scopeBindingGeneration` 用于排除旧绑定的诊断。目标索引缺口、传输帧缺口和无效帧可能重叠，Agent 到插件的 IPC 样本缺口单独统计。
 

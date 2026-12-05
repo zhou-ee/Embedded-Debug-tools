@@ -21,6 +21,7 @@
 #define EDT_TYPE_LOG 0x04u
 #define EDT_TYPE_SCOPE_INDEXED 0x05u
 #define EDT_TYPE_SCOPE_RAW 0x06u
+#define EDT_TYPE_SCOPE_BATCH 0x07u
 #define EDT_TYPE_SELECT 0x10u
 #define EDT_TYPE_CONTROL_ERROR 0x11u
 /* 主机保活心跳（主机→下位机，零载荷）。主机 2s 一拍；超过 6s（3 拍+裕量）
@@ -29,7 +30,10 @@
 #define EDT_TYPE_HEARTBEAT 0x12u
 #define EDT_HOST_TIMEOUT_MS 6000u
 #define EDT_DISCOVERY_RTT_RETRY_MS 200u
-#define EDT_MAX_PAYLOAD 200u
+#define EDT_TYPE_BATCH_REQUEST 0x13u
+#define EDT_BATCH_SLOTS 4u
+#define EDT_MAX_LOG_PAYLOAD 200u
+#define EDT_MAX_PAYLOAD (4u + EDT_BATCH_SLOTS * 8u * 8u)
 
 /* 可选 UART 链路钩子：纯 RTT 工程或宿主离线测试无需包含 STM32 HAL 头文件，
  * 未链接 edt_uart.cpp 时自动退化为空操作；链接 edt_uart.cpp 时强符号覆盖生效。 */
@@ -54,6 +58,8 @@ static uint8_t rtt_cfg_sent;
 static uint32_t last_rtt_cfg_try_ms;
 static uint8_t dynamic_scope;
 static uint32_t generation, ch_addr[8], ch_size[8];
+static uint32_t batch_request_generation, batch_number;
+static uint8_t batch_width, batch_payload[EDT_MAX_PAYLOAD];
 /* 每条链路独立装配缓冲：共享缓冲会让一条链路的半帧混入另一链路的
  * 字节，CRC 互相破坏（V1.2.88 审查问题 5） */
 static uint8_t ctrl_rtt[128];
@@ -164,6 +170,39 @@ static int send_frame(uint8_t type, const uint8_t* payload, uint16_t len) {
   return send_frame_link(0u, type, payload, len);
 }
 
+static void flush_scope_batch(void) {
+  if (!batch_payload[3]) return;
+  for (unsigned slot = 0; slot < EDT_BATCH_SLOTS; ++slot) {
+    if (!(batch_payload[3] & (1u << slot)))
+      memset(batch_payload + 4u + slot * batch_width, 0, batch_width);
+  }
+  (void)send_frame(EDT_TYPE_SCOPE_BATCH, batch_payload,
+                   (uint16_t)(4u + EDT_BATCH_SLOTS * batch_width));
+  batch_payload[3] = 0;
+}
+
+static uint16_t read_scope_values(uint8_t *data) {
+  uint16_t length = 0;
+  for (unsigned i = 0; i < ch_count; ++i) {
+    if (!edt_scope_read_target(ch_addr[i], data + length, ch_size[i])) return 0;
+    length += (uint16_t)ch_size[i];
+  }
+  return length;
+}
+
+static void collect_scope_batch(uint32_t index) {
+  const uint32_t number = index / EDT_BATCH_SLOTS;
+  const unsigned slot = index % EDT_BATCH_SLOTS;
+  if (batch_payload[3] && batch_number != number) flush_scope_batch();
+  batch_number = number;
+  batch_payload[0] = (uint8_t)number;
+  batch_payload[1] = (uint8_t)(number >> 8);
+  batch_payload[2] = (uint8_t)generation;
+  uint8_t *data = batch_payload + 4u + slot * batch_width;
+  if (read_scope_values(data)) batch_payload[3] |= (uint8_t)(1u << slot);
+  if (slot == EDT_BATCH_SLOTS - 1u) flush_scope_batch();
+}
+
 void edt_scope_init(uint32_t hz, uint8_t m) {
   /* HAL_GetTick has 1 ms resolution. Higher rates require a timer ISR/timebase. */
   rate_hz = !hz ? 1000u : (hz > 1000u ? 1000u : hz);
@@ -178,6 +217,8 @@ void edt_scope_init(uint32_t hz, uint8_t m) {
   last_rtt_cfg_try_ms = 0;
   dynamic_scope = m == 0;
   generation = 0;
+  batch_request_generation = 0;
+  batch_width = batch_payload[3] = 0;
   memset(ch_addr, 0, sizeof(ch_addr));
   memset(ch_size, 0, sizeof(ch_size));
   ctrl_rtt_len = 0;
@@ -205,7 +246,7 @@ void edt_log_send(const char* text) {
   if (host_link_down) return; /* 主机断连：空闲日志一并静默 */
   uint16_t n = 0;
   if (!text) return;
-  while (n < EDT_MAX_PAYLOAD && text[n]) ++n;
+  while (n < EDT_MAX_LOG_PAYLOAD && text[n]) ++n;
   (void)send_frame(EDT_TYPE_LOG, (const uint8_t*)text, n);
 }
 
@@ -213,20 +254,24 @@ static void control_error(uint32_t id, uint8_t code) {
   uint8_t payload[5]; put_u32(payload, id); payload[4] = code;
   (void)send_frame(EDT_TYPE_CONTROL_ERROR, payload, sizeof(payload));
 }
-static void apply_selection(const uint8_t* p, size_t n) {
+static void apply_selection(const uint8_t* p, size_t n, uint32_t batch_request) {
   if (n < 12) return;
   uint32_t id = get_u32(p + 4), hz = get_u32(p + 8);
   unsigned count = p[1];
   if (p[0] != 1 || p[2] || p[3] || count > 8 || n != 12u + 8u * count || !hz) {
     control_error(id, 1); return;
   }
+  unsigned sample_width = 0;
   for (unsigned i = 0; i < count; ++i) {
     uint32_t addr = get_u32(p + 12 + i * 8), size = get_u32(p + 16 + i * 8);
     if (size != 1 && size != 2 && size != 4 && size != 8) { control_error(id, 3); return; }
     if (!edt_scope_address_valid(addr, size)) { control_error(id, 2); return; }
+    sample_width += size;
   }
   hz = hz > 1000u ? 1000u : hz; /* 1 ms HAL timebase, advertised actual rate. */
-  int same = dynamic_scope && id == generation && hz == rate_hz && count == ch_count;
+  uint8_t next_batch_width = batch_request && batch_request == id ? (uint8_t)sample_width : 0u;
+  int same = dynamic_scope && id == generation && hz == rate_hz && count == ch_count &&
+             next_batch_width == batch_width;
   for (unsigned i = 0; same && i < count; ++i)
     same = ch_addr[i] == get_u32(p + 12 + i * 8) && ch_size[i] == get_u32(p + 16 + i * 8);
   if (!same) {
@@ -235,6 +280,8 @@ static void apply_selection(const uint8_t* p, size_t n) {
       ch_addr[i] = get_u32(p + 12 + i * 8); ch_size[i] = get_u32(p + 16 + i * 8);
     }
     sent_config = 0; sample_index = 0;
+    batch_width = next_batch_width;
+    batch_payload[3] = 0;
   }
   config_dirty = 1; /* Retry is idempotent; re-ACK without restarting time. */
   rtt_cfg_sent = 0;
@@ -244,24 +291,38 @@ static void control_parse(uint8_t *buf, size_t *len_io, uint8_t src) {
   size_t len = *len_io;
   while (len >= 2) {
     if (buf[0] != EDT_SYNC0 || buf[1] != EDT_SYNC1) {
+      if (src == 1u) batch_request_generation = 0;
       memmove(buf, buf + 1, --len); continue;
     }
     if (len < 6) break;
     size_t payload_len = buf[4] | ((size_t)buf[5] << 8);
-    if (payload_len > 76) { memmove(buf, buf + 1, --len); continue; }
+    if (payload_len > 76) {
+      if (src == 1u) batch_request_generation = 0;
+      memmove(buf, buf + 1, --len); continue;
+    }
     size_t total = payload_len + 8;
     if (len < total) break;
     uint16_t expected = buf[6 + payload_len] | ((uint16_t)buf[7 + payload_len] << 8);
     if (crc16(buf + 2, (uint32_t)(4 + payload_len)) != expected) {
+      if (src == 1u) batch_request_generation = 0;
       memmove(buf, buf + 1, --len); continue;
     }
-    if (buf[2] == EDT_TYPE_SELECT) {
+    uint32_t batch_request = src == 1u ? batch_request_generation : 0u;
+    if (src == 1u) batch_request_generation = 0;
+    if (src == 1u && buf[2] == EDT_TYPE_BATCH_REQUEST && payload_len == 4u) {
+      batch_request_generation = get_u32(buf + 6);
+    } else if (buf[2] == EDT_TYPE_SELECT) {
       /* CRC 已通过：先切上行链路再应用选择，确保非法参数的 CONTROL_ERROR 回往新链路 */
       host_link = src;
       host_hb_seen = 1; /* SELECT 同样证明主机在线 */
-      apply_selection(buf + 6, payload_len);
+      apply_selection(buf + 6, payload_len, batch_request);
     } else if (buf[2] == EDT_TYPE_HEARTBEAT) {
       host_link = src; /* 有效心跳同样切换（CRC 已过） */
+      if (src != 1u && batch_width) {
+        batch_width = batch_payload[3] = 0;
+        config_dirty = 1;
+        rtt_cfg_sent = 0;
+      }
       host_hb_seen = 1;
     }
     len -= total; memmove(buf, buf + total, len);
@@ -300,6 +361,7 @@ static uint16_t encode_config_payload(uint8_t* cfg) {
   cfg[0] = ch_count;
   cfg[5] = dynamic_scope ? 2 : 1;
   cfg[6] = dynamic_scope ? 8 : 4;
+  cfg[7] = batch_width ? 1u : 0u;
   put_u32(cfg + 1, rate_hz);
   if (dynamic_scope) {
     put_u32(cfg + 8, generation);
@@ -328,6 +390,7 @@ void edt_scope_task(uint32_t now_ms) {
     host_link_down = 1;
   }
   if (host_link_down) {
+    batch_payload[3] = 0;
     return; /* 完全静默（下行解析已在上方运行，SELECT/心跳可随时唤醒） */
   }
   if (!sent_config || config_dirty || (ch_count && (uint32_t)(now_ms - last_config_ms) >= 1000u)) {
@@ -357,16 +420,15 @@ void edt_scope_task(uint32_t now_ms) {
   uint32_t index = (uint32_t)(((uint64_t)(now_ms - start_ms) * rate_hz) / 1000u);
   if (index == sample_index) return;
   sample_index = index; // Advance even on overflow; host can measure true loss.
+  if (batch_width) {
+    collect_scope_batch(sample_index);
+    return;
+  }
   if (dynamic_scope) {
     uint8_t payload[8 + 8 * 8]; put_u32(payload, sample_index); put_u32(payload + 4, generation);
-    uint16_t length = 8;
-    for (unsigned i = 0; i < ch_count; ++i) {
-      if (!edt_scope_read_target(ch_addr[i], payload + length, ch_size[i])) {
-        ++edt_scope_dropped_frames; return;
-      }
-      length += (uint16_t)ch_size[i];
-    }
-    (void)send_frame(EDT_TYPE_SCOPE_RAW, payload, length);
+    const uint16_t length = read_scope_values(payload + 8);
+    if (!length) { ++edt_scope_dropped_frames; return; }
+    (void)send_frame(EDT_TYPE_SCOPE_RAW, payload, (uint16_t)(8u + length));
     return;
   }
   for (unsigned i = 0; i < ch_count; ++i)

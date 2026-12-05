@@ -2879,7 +2879,7 @@ impl Engine {
         {
             return;
         }
-        let frame = edt_source::selection_frame(
+        let frame = edt_source::rtt_selection_frames(
             self.rtt_request_generation,
             self.edt_requested_rate_hz(self.scope_freq),
             &self.edt_requested_targets(),
@@ -3018,7 +3018,7 @@ impl Engine {
                         if self
                             .rtt_config
                             .as_ref()
-                            .is_some_and(|old| old.generation != config.generation)
+                            .is_some_and(|old| old.generation != config.generation || old.batched != config.batched)
                         {
                             self.rtt_clock.reconfigure(now_epoch);
                         }
@@ -3062,7 +3062,8 @@ impl Engine {
                 }
                 edt_source::TYPE_SCOPE
                 | edt_source::TYPE_SCOPE_INDEXED
-                | edt_source::TYPE_SCOPE_RAW => {
+                | edt_source::TYPE_SCOPE_RAW
+                | edt_source::TYPE_SCOPE_BATCH => {
                     if self
                         .scope_discard_until
                         .is_some_and(|until| Instant::now() < until)
@@ -3077,17 +3078,53 @@ impl Engine {
                         self.edt_drop_noconfig = self.edt_drop_noconfig.saturating_add(1);
                         continue;
                     };
+                    let sample_size = config.sizes.iter().sum::<u32>() as usize;
+                    let require_gen_match = self.scope_source_kind == 2
+                        || (self.scope_source_kind == 1
+                            && self.rtt_poller.as_ref().is_some_and(|p| p.control.is_some()));
+                    if f.kind == edt_source::TYPE_SCOPE_BATCH {
+                        if self.scope_source_kind != 1 || !config.batched
+                            || config.generation != Some(self.rtt_request_generation)
+                        {
+                            self.edt_drop_gen = self.edt_drop_gen.saturating_add(1);
+                            continue;
+                        }
+                        if sample_size == 0 || f.payload.len() != 4 + edt_source::SCOPE_BATCH_SLOTS * sample_size {
+                            self.edt_drop_size = self.edt_drop_size.saturating_add(1);
+                            continue;
+                        }
+                        if f.payload[2] != self.rtt_request_generation as u8 {
+                            self.edt_drop_gen = self.edt_drop_gen.saturating_add(1);
+                            continue;
+                        }
+                        let batch = u16::from_le_bytes([f.payload[0], f.payload[1]]);
+                        let mask = f.payload[3];
+                        if !(1..=0x0f).contains(&mask) {
+                            self.edt_drop_size = self.edt_drop_size.saturating_add(1);
+                            continue;
+                        }
+                        if self.rtt_clock.is_duplicate_batch(batch) {
+                            self.edt_drop_dup = self.edt_drop_dup.saturating_add(1);
+                            continue;
+                        }
+                        for (slot, data) in f.payload[4..].chunks_exact(sample_size).enumerate() {
+                            if mask & (1 << slot) != 0 {
+                                let index = u32::from(batch) * edt_source::SCOPE_BATCH_SLOTS as u32 + slot as u32;
+                                let t = self.rtt_clock.batch_sample(now_epoch, self.rtt_rate_hz, index);
+                                self.push_edt_sample(t, data);
+                            }
+                        }
+                        continue;
+                    }
+                    if config.batched {
+                        self.edt_drop_gen = self.edt_drop_gen.saturating_add(1);
+                        continue;
+                    }
                     let (index, data) = if f.kind == edt_source::TYPE_SCOPE_RAW {
                         if f.payload.len() < 9 {
                             continue;
                         }
                         let generation = u32::from_le_bytes(f.payload[4..8].try_into().unwrap());
-                        let require_gen_match = self.scope_source_kind == 2
-                            || (self.scope_source_kind == 1
-                                && self
-                                    .rtt_poller
-                                    .as_ref()
-                                    .is_some_and(|p| p.control.is_some()));
                         if config.generation != Some(generation)
                             || (require_gen_match && generation != self.rtt_request_generation)
                         {
@@ -3115,34 +3152,12 @@ impl Engine {
                         }
                         (None, f.payload.as_slice())
                     };
-                    if data.is_empty() || data.len() != config.sizes.iter().sum::<u32>() as usize {
+                    if data.is_empty() || data.len() != sample_size {
                         self.edt_drop_size = self.edt_drop_size.saturating_add(1);
                         continue;
                     }
-                    let Some(t) = self.rtt_clock.sample(now_epoch, self.rtt_rate_hz, index) else {
-                        self.edt_drop_dup = self.edt_drop_dup.saturating_add(1);
-                        continue;
-                    };
-                    let mut values = HashMap::with_capacity(self.scope_targets.len());
-                    for (target, channel) in
-                        self.scope_targets.iter().zip(&self.rtt_target_channels)
-                    {
-                        let value = channel
-                            .and_then(|ci| {
-                                let sz = usize::try_from(*config.sizes.get(ci)?).ok()?;
-                                let offset = config.sizes.get(..ci)?.iter().try_fold(
-                                    0usize,
-                                    |acc, &s| acc.checked_add(usize::try_from(s).ok()?),
-                                )?;
-                                let end = offset.checked_add(sz)?;
-                                data.get(offset..end).map(|s| s.to_vec())
-                            })
-                            .unwrap_or_default();
-                        values.insert(format!("0x{:08x}", target.addr), value);
-                    }
-                    self.scope_seq += 1;
-                    self.perf_frames += 1;
-                    self.scope_buffer.push(ScopeSample { t, values });
+                    let t = self.rtt_clock.sample(now_epoch, self.rtt_rate_hz, index);
+                    self.push_edt_sample(t, data);
                 }
                 edt_source::TYPE_CONTROL_ERROR if f.payload.len() == 5 => {
                     let generation = u32::from_le_bytes(f.payload[..4].try_into().unwrap());
@@ -3156,6 +3171,28 @@ impl Engine {
                 _ => {}
             }
         }
+    }
+
+    fn push_edt_sample(&mut self, t: Option<f64>, data: &[u8]) {
+        let Some(t) = t else {
+            self.edt_drop_dup = self.edt_drop_dup.saturating_add(1);
+            return;
+        };
+        let config = self.rtt_config.as_ref().expect("sample requires an accepted CONFIG");
+        let mut values = HashMap::with_capacity(self.scope_targets.len());
+        for (target, channel) in self.scope_targets.iter().zip(&self.rtt_target_channels) {
+            let value = channel
+                .and_then(|ci| {
+                    let size = *config.sizes.get(ci)? as usize;
+                    let offset = config.sizes.get(..ci)?.iter().sum::<u32>() as usize;
+                    data.get(offset..offset + size).map(|s| s.to_vec())
+                })
+                .unwrap_or_default();
+            values.insert(format!("0x{:08x}", target.addr), value);
+        }
+        self.scope_seq += 1;
+        self.perf_frames += 1;
+        self.scope_buffer.push(ScopeSample { t, values });
     }
 
     fn sample_scope(&mut self) {

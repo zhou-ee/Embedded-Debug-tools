@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-static uint8_t last[208];
+static uint8_t last[268];
 static unsigned writes, failed;
 static uint8_t uart_last[208];
 static unsigned uart_writes, uart_enabled, uart_last_error;
@@ -83,6 +83,82 @@ static size_t build_heartbeat_frame(uint8_t* out) {
 static void select_vars(uint32_t id, uint32_t hz, unsigned count, const unsigned* order) {
   memset(down, 0, sizeof(down)); down_pos = 0;
   down_len = build_select_frame(down, id, hz, count, order, 0);
+}
+
+static void select_batches(uint32_t id, const unsigned* order) {
+  down_pos = 0;
+  memset(down, 0, 12);
+  down[0] = 0xa5; down[1] = 0x5a; down[2] = 0x13; down[4] = 4;
+  put32(down + 6, id);
+  uint16_t checksum = crc(down + 2, 8);
+  memcpy(down + 10, &checksum, 2);
+  down_len = 12 + build_select_frame(down + 12, id, 1000, 3, order, 0);
+}
+
+static void assert_batch(unsigned number, unsigned generation, unsigned mask) {
+  assert(last[2] == 0x07 && last[4] == 52 && last[5] == 0);
+  assert((last[6] | ((unsigned)last[7] << 8)) == number);
+  assert(last[8] == generation && last[9] == mask);
+  assert(crc(last + 2, 56) == (last[58] | ((unsigned)last[59] << 8)));
+}
+
+static void test_scope_batches(void) {
+  const unsigned order[] = {0, 1, 2};
+  uint32_t start = 2000;
+  edt_scope_init(1000, 0);
+  writes = failed = uart_enabled = 0;
+  memset(memory, 0x21, sizeof(memory));
+  select_batches(0x12a, order);
+  fragment = 7;
+  config[13] = 0;
+  for (;;) {
+    edt_scope_task(start);
+    if (config[13] == 1) break;
+    assert(++start < 2004);
+  }
+  fragment = 256;
+  assert(last[2] == 2 && config[13] == 1);
+
+  unsigned before = writes;
+  edt_scope_task(start + 1);
+  assert(writes == before);
+  edt_scope_task(start + 3);
+  assert_batch(0, 0x2a, 0x0a);
+  for (unsigned slot = 0; slot < 4; ++slot)
+    for (unsigned byte = 0; byte < 12; ++byte)
+      assert(last[10 + slot * 12 + byte] == ((slot & 1) ? 0x21 : 0));
+
+  edt_scope_task(start + 4); // Partial old window.
+  select_batches(0x22a, order); // Same low byte, different full generation.
+  const uint32_t next = start + 5;
+  edt_scope_task(next);
+  assert(last[2] == 2 && config[13] == 1 && config[15] == 2);
+  edt_scope_task(next + 1);
+  select_batches(0x22a, order); // Repeated SELECT preserves the partial window.
+  edt_scope_task(next + 2);
+  edt_scope_task(next + 3);
+  assert_batch(0, 0x2a, 0x0e);
+
+  const uint32_t before_wrap = next + 65535u * 4u;
+  down_pos = 0; down_len = build_heartbeat_frame(down);
+  edt_scope_task(before_wrap);
+  for (uint32_t tick = 1; tick <= 3; ++tick) edt_scope_task(before_wrap + tick);
+  assert_batch(65535, 0x2a, 0x0f);
+  for (uint32_t tick = 4; tick <= 7; ++tick) edt_scope_task(before_wrap + tick);
+  assert_batch(0, 0x2a, 0x0f);
+
+  for (uint32_t tick = 8; tick <= 10; ++tick) edt_scope_task(before_wrap + tick);
+  failed = 1;
+  edt_scope_task(before_wrap + 11);
+  assert(edt_scope_dropped_frames == 1);
+  for (uint32_t tick = 12; tick <= 15; ++tick) edt_scope_task(before_wrap + tick);
+  assert_batch(2, 0x2a, 0x0f);
+
+  select_vars(0x22a, 1000, 3, order); // An unprefixed legacy SELECT restores single samples.
+  edt_scope_task(before_wrap + 16);
+  assert(last[2] == 2 && config[13] == 0);
+  edt_scope_task(before_wrap + 17);
+  assert(last[2] == 6);
 }
 static uint32_t index(void) {
   return last[6] | ((uint32_t)last[7] << 8) | ((uint32_t)last[8] << 16) | ((uint32_t)last[9] << 24);
@@ -220,6 +296,7 @@ int main(void) {
   edt_scope_init(1000, 1);
   assert(edt_scope_host_link_down() == 0);
 
+  test_scope_batches();
   puts("producer regressions passed");
   return 0;
 }

@@ -26,6 +26,8 @@ edt_scope_task(sample_ms);
 
 channel 1 `EDT_SCOPE` 为 8192 字节，channel 2 `EDT_LOG` 为 512 字节；channel 0 仍为 Terminal。三通道帧长 24 字节，示波缓冲在 1 kHz 下约可承受 340 ms 主机停顿。主机逐读块确认已消费字节，避免读取积压期间继续占用整批容量。集成到其他目标时应按 RAM 预算与采样率调整容量。
 
+动态地址采样可由 Agent 协商 RTT 四槽批量帧。三路 4 字节变量每帧 60 字节，1 kHz 下波形帧约占 15 KB/s。固定通道模式和普通 SELECT 继续支持原有单点帧。
+
 `edt_rtt_init_status == 0` 表示额外缓冲配置成功。`edt_scope_dropped_frames` 和 `edt_log_dropped_frames` 分别记录写入失败的整帧；包含 CONFIG 写入失败。上位机的 `edtSamplesLost` 还会统计主循环错过的采样周期，两者含义不同。
 
 ## UART 链路（g4_tool_test 已启用；V1.2.85 起上行跟随主机活动链路）
@@ -62,4 +64,4 @@ gcc -std=c11 -Wall -Wextra -Werror -I examples/edt-rtt examples/edt-rtt/edt_scop
 ./tmp/scope_stream_test.exe
 ```
 
-测试用 mock 传输检查整帧写入、CONFIG 重试、真实周期序号、缓冲失败后序号推进、200 Hz 采样与独立日志 SEQ，不访问硬件。
+测试用 mock 传输检查整帧写入、CONFIG 重试、真实周期序号、缓冲失败后序号推进、200 Hz 采样、独立日志 SEQ，以及批量帧的协商、有效位掩码和批次号回绕。

@@ -17,12 +17,15 @@ pub const TYPE_CONFIG: u8 = 0x02;
 pub const TYPE_LOG: u8 = 0x04;
 pub const TYPE_SCOPE_INDEXED: u8 = 0x05;
 pub const TYPE_SCOPE_RAW: u8 = 0x06;
+pub const TYPE_SCOPE_BATCH: u8 = 0x07;
 pub const TYPE_SELECT: u8 = 0x10;
 pub const TYPE_CONTROL_ERROR: u8 = 0x11;
 /// 主机保活心跳（主机→下位机）：RTT 与 UART 下行链路统一语义。
 /// 目标侧超过 3 拍无任何下行帧（心跳/SELECT）即判定主机断连，
 /// 停止采样并完全静默，收到 SELECT/心跳即恢复。
 pub const TYPE_HEARTBEAT: u8 = 0x12;
+pub const TYPE_BATCH_REQUEST: u8 = 0x13;
+pub const SCOPE_BATCH_SLOTS: usize = 4;
 pub const MAX_PAYLOAD: usize = 1024;
 pub const MAX_SAMPLE_RATE_HZ: u32 = 1000;
 pub const DEFAULT_RTT_READ_LIMIT_BYTES: usize = 128;
@@ -56,6 +59,7 @@ pub struct StreamConfig {
     pub addresses: Option<Vec<u32>>,
     pub sizes: Vec<u32>,
     pub generation: Option<u32>,
+    pub batched: bool,
 }
 
 impl StreamConfig {
@@ -80,7 +84,7 @@ impl StreamConfig {
                 let (entries, _) = payload[8..].as_chunks::<4>();
                 Some(entries.iter().copied().map(u32::from_le_bytes).collect())
             }
-            2 if payload.len() == 12 + 8 * channel_count && payload[6] == 8 && payload[7] == 0 => {
+            2 if payload.len() == 12 + 8 * channel_count && payload[6] == 8 && payload[7] <= 1 => {
                 generation = Some(u32::from_le_bytes(payload[8..12].try_into().unwrap()));
                 sizes.clear();
                 let mut addresses = Vec::with_capacity(channel_count);
@@ -107,6 +111,7 @@ impl StreamConfig {
             addresses,
             sizes,
             generation,
+            batched: generation.is_some() && payload[7] == 1,
         })
     }
 }
@@ -124,6 +129,20 @@ pub fn selection_frame(generation: u32, rate_hz: u32, targets: &[(u32, u32)]) ->
     frame.extend(payload);
     frame.extend(crc16_ccitt(&frame[2..]).to_le_bytes());
     frame
+}
+
+/// The optional frame and plain SELECT share one RTT down-ring publication.
+/// Firmware that predates batching ignores the prefix and applies SELECT.
+pub fn rtt_selection_frames(generation: u32, rate_hz: u32, targets: &[(u32, u32)]) -> Vec<u8> {
+    let selection = selection_frame(generation, rate_hz, targets);
+    if targets.is_empty() {
+        return selection;
+    }
+    let mut frames = vec![SYNC0, SYNC1, TYPE_BATCH_REQUEST, generation as u8, 4, 0];
+    frames.extend(generation.to_le_bytes());
+    frames.extend(crc16_ccitt(&frames[2..]).to_le_bytes());
+    frames.extend(selection);
+    frames
 }
 
 /// 主机保活心跳帧（零载荷）：SYNC/TYPE=0x12/SEQ/LEN=0/CRC。
@@ -703,7 +722,7 @@ impl RttPoller {
         frames.retain(|f| {
             matches!(
                 f.kind,
-                TYPE_SCOPE | TYPE_SCOPE_INDEXED | TYPE_SCOPE_RAW | TYPE_CONFIG | TYPE_CONTROL_ERROR
+                TYPE_SCOPE | TYPE_SCOPE_INDEXED | TYPE_SCOPE_RAW | TYPE_SCOPE_BATCH | TYPE_CONFIG | TYPE_CONTROL_ERROR
             )
         });
         Ok((frames, lines))
@@ -736,15 +755,28 @@ impl SampleClock {
         self.next.is_some()
     }
     pub fn sample(&mut self, now: f64, hz: f64, index: Option<u32>) -> Option<f64> {
+        self.sample_with_index_mask(now, hz, index, u32::MAX)
+    }
+
+    pub fn batch_sample(&mut self, now: f64, hz: f64, index: u32) -> Option<f64> {
+        // A 16-bit batch number and two slot bits form an 18-bit sample index.
+        self.sample_with_index_mask(now, hz, Some(index), u32::from(u16::MAX) * 4 + 3)
+    }
+
+    pub fn is_duplicate_batch(&self, batch: u16) -> bool {
+        self.last_index.is_some_and(|index| index / SCOPE_BATCH_SLOTS as u32 == u32::from(batch))
+    }
+
+    fn sample_with_index_mask(&mut self, now: f64, hz: f64, index: Option<u32>, index_mask: u32) -> Option<f64> {
         let dt = 1.0 / hz.max(1.0);
         let mut t = self.next.unwrap_or(now);
         if let Some(index) = index {
             if let Some(prev) = self.last_index {
-                let delta = index.wrapping_sub(prev);
+                let delta = index.wrapping_sub(prev) & index_mask;
                 if delta == 0 {
                     return None;
                 }
-                if delta < 0x8000_0000 {
+                if delta <= index_mask / 2 {
                     self.samples_lost = self.samples_lost.saturating_add(u64::from(delta - 1));
                     t += f64::from(delta - 1) * dt;
                 } else {
