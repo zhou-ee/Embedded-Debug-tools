@@ -2,6 +2,7 @@
 //! 移植原版 core/backend.py 的 OpenOCDClient / OpenOCDBackend。
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
@@ -518,6 +519,60 @@ impl DebugBackend for OpenOcdBackend {
             )));
         }
         Ok(bytes)
+    }
+
+    fn read_rtt_block(
+        &mut self,
+        addr: u64,
+        available: usize,
+        read_limit: usize,
+    ) -> Result<Vec<u8>, BackendError> {
+        if !addr.is_multiple_of(4) {
+            // An odd-length frame can leave RdOff unaligned. Read its short
+            // prefix separately so subsequent payload reads use word access.
+            let prefix = 4 - (addr % 4) as usize;
+            return self.read_mmio(addr, 1, available.min(read_limit).min(prefix));
+        }
+        let word_limit = read_limit & !3;
+        let word_bytes = (available & !3).min(4 * word_limit);
+        if word_bytes == 0 {
+            return self.read_mmio(addr, 1, available.min(read_limit));
+        }
+        if word_bytes <= word_limit {
+            return self.read_mmio(addr, 4, word_bytes / 4);
+        }
+
+        // Keep every SWD read within the user's limit. Flatten the bounded
+        // reads into one Tcl reply and acknowledge the copied bytes together.
+        let mut command = String::from("list");
+        for offset in (0..word_bytes).step_by(word_limit) {
+            let words = (word_bytes - offset).min(word_limit) / 4;
+            let block_addr = addr + offset as u64;
+            write!(command, " {{*}}[read_memory 0x{block_addr:x} 32 {words}]").unwrap();
+        }
+        let response = self.tcl(&command)?;
+        check_inband_error(&response)?;
+        let words = parse_u32_tokens(&response);
+        if words.len() != word_bytes / 4 {
+            return Err(BackendError::Transfer(format!(
+                "RTT short read @{addr:#x}: expected {word_bytes}, got {}",
+                words.len() * 4
+            )));
+        }
+        Ok(words.into_iter().flat_map(u32::to_le_bytes).collect())
+    }
+
+    fn reopen_shared_rtt_transport(&mut self) -> bool {
+        if !self.attach_only || self.abandoned || self.child.is_some() || self.is_connected() {
+            return false;
+        }
+        if self.try_connect_tcl().is_ok()
+            && self.tcl("version").is_ok_and(|reply| reply.contains("Open On-Chip Debugger"))
+        {
+            return true;
+        }
+        self.stream = None;
+        false
     }
 
     fn read_mmio(&mut self, addr: u64, width: usize, count: usize) -> Result<Vec<u8>, BackendError> {
@@ -1384,6 +1439,82 @@ mod tests {
         let error = backend.scope_burst(&[(0x20000000, 4)], 2, Duration::from_millis(1)).unwrap_err();
         assert!(error.is_fatal());
         assert!(!backend.is_connected());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rtt_group_keeps_the_per_read_limit_and_aligns_the_ring_prefix() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let words = vec!["0x04030201"; 128].join(" ");
+            let grouped = concat!(
+                "list {*}[read_memory 0x20000004 32 32] {*}[read_memory 0x20000084 32 32] ",
+                "{*}[read_memory 0x20000104 32 32] {*}[read_memory 0x20000184 32 32]\x1a"
+            );
+            for (command, reply) in [
+                ("read_memory 0x20000001 8 3\x1a", "0x10 0x20 0x30\x1a".to_string()),
+                (grouped, format!("{words}\x1a")),
+                (grouped, "0x04030201\x1a".to_string()),
+            ] {
+                let mut request = Vec::new();
+                reader.read_until(super::FRAME, &mut request).unwrap();
+                assert_eq!(request, command.as_bytes());
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let mut backend = super::OpenOcdBackend::new("unused".into(), String::new(), None, 4_000_000)
+            .with_tcl_port(address.port());
+        backend.try_connect_tcl().unwrap();
+        assert_eq!(backend.read_rtt_block(0x20000001, 999, 128).unwrap(), [0x10, 0x20, 0x30]);
+        assert_eq!(backend.read_rtt_block(0x20000004, 999, 128).unwrap(), [1, 2, 3, 4].repeat(128));
+        let short = backend.read_rtt_block(0x20000004, 999, 128).unwrap_err();
+        assert!(short.to_string().contains("expected 512, got 4"));
+        assert!(backend.is_connected());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn shared_rtt_reopens_a_fresh_socket_and_keeps_the_quirk_owner() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            {
+                let (stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut reader = BufReader::new(stream);
+                reader.get_ref().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                reader.read_until(super::FRAME, &mut request).unwrap();
+                assert_eq!(request, b"read_memory 0x20000000 32 1\x1a");
+            }
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for (command, reply) in [
+                ("version\x1a", "Open On-Chip Debugger 0.12.0\x1a"),
+                ("read_memory 0x20000000 32 1\x1a", "0x04030201\x1a"),
+                ("cmsis-dap quirk disable\x1a", "\x1a"),
+            ] {
+                let mut request = Vec::new();
+                reader.read_until(super::FRAME, &mut request).unwrap();
+                assert_eq!(request, command.as_bytes());
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let mut backend = super::OpenOcdBackend::new("unused".into(), String::new(), None, 4_000_000)
+            .with_attach_only(true)
+            .with_tcl_port(address.port());
+        backend.try_connect_tcl().unwrap();
+        backend.rtt_quirk_original = Some(false);
+        backend.rtt_quirk_checked = true;
+        assert!(backend.read_rtt_block(0x20000000, 4, 128).unwrap_err().is_fatal());
+        assert!(backend.reopen_shared_rtt_transport());
+        backend.configure_buffered_scope(true).unwrap();
+        assert_eq!(backend.read_rtt_block(0x20000000, 4, 128).unwrap(), [1, 2, 3, 4]);
+        backend.disconnect();
         worker.join().unwrap();
     }
 

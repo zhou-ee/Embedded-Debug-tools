@@ -70,6 +70,30 @@ pub trait DebugBackend: Send {
     fn read_bytes(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, BackendError>;
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), BackendError>;
 
+    /// Read a non-empty contiguous prefix of RTT ring data. Each hardware
+    /// read stays within read_limit. The caller publishes RdOff after delivery.
+    fn read_rtt_block(
+        &mut self,
+        addr: u64,
+        available: usize,
+        read_limit: usize,
+    ) -> Result<Vec<u8>, BackendError> {
+        let len = available.min(read_limit);
+        let data = self.read_bytes(addr, len)?;
+        if data.len() != len {
+            return Err(BackendError::Transfer(format!(
+                "RTT short read @{addr:#x}: expected {len}, got {}",
+                data.len()
+            )));
+        }
+        Ok(data)
+    }
+
+    /// Reopen the command socket of an existing shared debug session.
+    fn reopen_shared_rtt_transport(&mut self) -> bool {
+        false
+    }
+
     /// Width-specific MMIO. Hardware backends must not retry at a different width.
     fn read_mmio(&mut self, addr: u64, width: usize, count: usize) -> Result<Vec<u8>, BackendError> {
         self.read_bytes(addr, width * count)

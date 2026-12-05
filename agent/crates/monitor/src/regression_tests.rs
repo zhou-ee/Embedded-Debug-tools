@@ -10,6 +10,7 @@ struct RecordedState {
     cleared_bps: Vec<u64>,
     resumes: usize,
     disconnects: usize,
+    can_reopen_rtt: bool,
     halted: bool,
     burst: BurstFrames,
     watch_burst: Vec<Vec<Vec<u8>>>,
@@ -36,6 +37,9 @@ impl DebugBackend for RecordingBackend {
     }
     fn is_shared(&self) -> bool {
         self.shared
+    }
+    fn reopen_shared_rtt_transport(&mut self) -> bool {
+        self.shared && self.state.lock().unwrap().can_reopen_rtt
     }
     fn supports_watch_interleave(&self) -> bool {
         true
@@ -719,6 +723,36 @@ fn wrapped_partial_frame_survives_a_later_read_failure() {
     assert_eq!(p.scope.rd_off, 6);
     assert_eq!(p.bad_frames(), 0);
 }
+#[test]
+fn shared_rtt_socket_reopen_keeps_the_partial_frame_and_cursor() {
+    let data = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
+    let (mut backend, state) = rtt_fixture(1010, &data);
+    let mut poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+    state.lock().unwrap().short_read_at = Some(0x20001000);
+    assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+    assert_eq!(poller.scope.rd_off, 0);
+    {
+        let mut state = state.lock().unwrap();
+        state.short_read_at = None;
+        state.can_reopen_rtt = true;
+    }
+    backend.shared = true;
+    let (mut engine, _, events) = engine(true);
+    engine.backend = Some(Box::new(backend));
+    engine.scope_source_kind = 1;
+    engine.scope_targets = vec![ScopeTarget { addr: 0x20000000, size: 4 }];
+    engine.rtt_poller = Some(poller);
+    engine.on_backend_error(BackendError::ConnectionLost("Tcl RPC timed out".into()));
+
+    let poller = engine.rtt_poller.as_mut().unwrap();
+    let (frames, _) = poller.poll(engine.backend.as_deref_mut().unwrap()).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(poller.scope.rd_off, 6);
+    assert_eq!(poller.bad_frames(), 0);
+    assert_eq!(state.lock().unwrap().disconnects, 0);
+    assert!(!events.try_iter().any(|event| matches!(event, Event::Disconnected { .. })));
+}
+
 #[test]
 fn rtt_invalid_offsets_are_rejected_before_allocating_or_reading_ring() {
     let (mut b, state) = rtt_fixture(0, &[]);

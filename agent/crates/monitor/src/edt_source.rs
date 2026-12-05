@@ -427,24 +427,21 @@ impl RttChannel {
         }
         let mut frames = Vec::new();
         while avail > 0 {
-            // Bounded blocks avoid long chains of CMSIS-DAP packets in one Tcl
-            // request; drain the snapshot fully, advancing by bytes actually read.
-            let seg = avail.min(read_limit as u32).min(size - self.rd_off);
-            let data = match read_exact(
-                backend,
+            let data = match backend.read_rtt_block(
                 u64::from(self.buf_addr) + u64::from(self.rd_off),
-                seg as usize,
+                avail.min(size - self.rd_off) as usize,
+                read_limit,
             ) {
                 Ok(data) => data,
                 Err(error) => {
-                    self.read_error = Some(error);
+                    self.read_error = Some(error.to_string());
                     break;
                 }
             };
+            let seg = data.len() as u32;
             let rd = (self.rd_off + seg) % size;
-            // Releasing each copied block immediately gives the producer space
-            // during a long backlog drain. Waiting for the whole snapshot to be
-            // read can overflow a ring that was still healthy at poll start.
+            // Release space after each delivered block, including when the
+            // backend groups several reads into one delivery.
             if let Err(error) = backend.write_u32(self.descriptor + 16, rd) {
                 self.read_error = Some(format!("RTT ACK failed: {error}"));
                 break;

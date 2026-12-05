@@ -1474,6 +1474,20 @@ impl Engine {
 
     fn on_backend_error(&mut self, err: BackendError) {
         if err.is_fatal() {
+            if self.scope_source_kind == 1
+                && !self.scope_targets.is_empty()
+                && self.rtt_poller.is_some()
+                && Instant::now() >= self.next_reconnect
+                && self.backend.as_mut().is_some_and(|b| b.reopen_shared_rtt_transport())
+            {
+                let now = Instant::now();
+                self.next_reconnect = now + RECONNECT_INTERVAL;
+                self.next_scope = now;
+                self.emit(Event::Log {
+                    message: format!("EDT RTT：已恢复现有调试会话的 Tcl 连接（{err}）"),
+                });
+                return;
+            }
             if let Some(mut b) = self.backend.take() {
                 b.disconnect();
             }
@@ -2490,7 +2504,12 @@ impl Engine {
                 return;
             }
         }
-        self.next_scope = Instant::now() + Duration::from_millis(2);
+        let interval = Duration::from_millis(2);
+        self.next_scope = if self.scope_source_kind == 1 {
+            poll_started + interval
+        } else {
+            Instant::now() + interval
+        };
     }
 
     fn try_switch_rtt_hint(&mut self) {
