@@ -420,7 +420,7 @@ class AgentService(private val project: Project) : Disposable {
     private var scopeMcpNominalPeriodNs: Long? = null
     private var scopeMcpSawSequence = false
     internal val scopeFrameStamp: ScopeFrameState.Stamp get() = scopeFrames.stamp
-    var scopeCapacity: Int = 50000
+    var scopeCapacity: Int = 100_000
     private val scopeSampleCounter = AtomicLong(0)
     private val scopeErrorCounter = AtomicLong(0)
     private val scopeDroppedCounter = AtomicLong(0)

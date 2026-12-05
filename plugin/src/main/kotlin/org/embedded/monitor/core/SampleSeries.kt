@@ -44,7 +44,7 @@ class SampleSeries(private val chunkSize: Int = 1024) : AbstractList<ScopeSample
     /** 采样追加入口：缺样解码 + 空档判定 + 容量淘汰。需在 bufLock 内调用。
      *  返回值 = 真实缺样周期数（长跳档按节拍折算 + 引擎显式 NaN 标记）；
      *  容量淘汰是环形缓冲的正常滚动，不计入缺样——此前把淘汰计入导致
-     *  系列填满（50s@1kHz）后"缺样"以 1024/秒 永久虚增。 */
+     *  系列填满后，“缺样”会随旧采样淘汰持续虚增。 */
     fun appendSample(
         timestampNanos: Long, bytes: ByteArray?, variable: ScopeVariable,
         periodNanos: Long, capacity: Int, breakBefore: Boolean = false,

@@ -97,10 +97,10 @@
 
 ```
 Embedded Debug tools/
-├── plugin/               # 前端 CLion 插件工程 (基于 Kotlin / IntelliJ SDK, V1.2.110)
+├── plugin/               # 前端 CLion 插件工程 (基于 Kotlin / IntelliJ SDK, V1.2.111)
 │   ├── src/main/kotlin/  # 变量监视、示波器、SVD 寄存器 UI、MCP 工具与 IPC 交互实现
 │   └── src/test/kotlin/  # 前端自动化测试集 (覆盖 240+ 项单测)
-├── agent/                # 后端 Rust Agent 工作空间 (v1.2.110)
+├── agent/                # 后端 Rust Agent 工作空间 (v1.2.111)
 │   └── crates/
 │       ├── embedded-clion-agent/ # Sidecar TCP JSON-RPC 守护进程
 │       ├── monitor/              # 高速采样引擎 (环形缓冲、1kHz 示波、节拍调度)
@@ -180,6 +180,8 @@ python package.py
 #### 共享时间选区
 
 在时间横轴的波形上按住 **Shift** 拖选，或从工具栏的选区图标使用当前视窗、输入起止时间。选区高亮跨所有分区，供 FFT、诊断记录和 MCP 共用。选区跨固件或数据源等采样流切换时清除。
+
+每个通道的实时历史缓冲上限为 **100,000 点**，在连续接收 1000 Hz 采样时约可回看 100 秒。
 
 CSV 导出菜单可选 **时间选区**、**当前时间视窗** 或 **全部保留采样**。选区和视窗导出可见通道的原始点，保留纳秒时间戳、缺样和无符号回绕信息。视窗自动裁到各通道共同保留的区间。选区若已滚出缓冲，请重新选取。导出全部保留采样沿用原 CSV 布局。
 
