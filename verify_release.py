@@ -27,6 +27,19 @@ def archive_files(archive):
     return set(names)
 
 
+def read_plugin_descriptor(archive, version):
+    jar_name = f"embedded-debug-plugin/lib/embedded-debug-plugin-{version}.jar"
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive.read(jar_name))) as jar:
+            descriptor = ET.fromstring(jar.read("META-INF/plugin.xml"))
+    except (KeyError, ET.ParseError) as error:
+        raise ValueError("The plugin JAR has no valid META-INF/plugin.xml") from error
+    actual_version = descriptor.findtext("version")
+    if actual_version != version:
+        raise ValueError(f"Plugin descriptor version {actual_version!r} does not match {version}")
+    return descriptor
+
+
 def verify_packages(base_path, standalone_path, version, executable_name, protocol):
     jar_name = f"embedded-debug-plugin/lib/embedded-debug-plugin-{version}.jar"
     agent_name = f"embedded-debug-plugin/bin/{executable_name}"
@@ -39,13 +52,7 @@ def verify_packages(base_path, standalone_path, version, executable_name, protoc
         for name in sorted(base_files):
             if base.read(name) != standalone.read(name):
                 raise ValueError(f"Packages differ at {name}")
-        with zipfile.ZipFile(io.BytesIO(base.read(jar_name))) as jar:
-            try:
-                actual_version = ET.fromstring(jar.read("META-INF/plugin.xml")).findtext("version")
-            except (KeyError, ET.ParseError) as error:
-                raise ValueError("The plugin JAR has no valid META-INF/plugin.xml") from error
-        if actual_version != version:
-            raise ValueError(f"Plugin descriptor version {actual_version!r} does not match {version}")
+        read_plugin_descriptor(base, version)
 
         with tempfile.TemporaryDirectory(prefix="edt-release-") as folder:
             executable = Path(folder) / executable_name

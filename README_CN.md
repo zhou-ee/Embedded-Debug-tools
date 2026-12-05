@@ -119,6 +119,10 @@ Embedded Debug tools/
 
 ## 🛠️ 安装与快速上手
 
+### 从 CLion 安装和更新（Windows）
+
+在 **设置 → 插件 → 齿轮 → 管理插件仓库** 中添加 [GitHub 插件仓库地址](https://github.com/zhou-ee/Embedded-Debug-tools/releases/latest/download/updatePlugins.xml)，然后搜索并安装 **Embedded Monitor**。CLion 会从该仓库检查 Windows Standalone 安装包的更新。如果此前从磁盘安装，且 CLion 提示缺少更新来源，可将该仓库选为插件的更新来源。
+
 ### 方式一：直接安装官方预编译发布包（推荐）
 1. 在 GitHub [Releases](../../releases) 页面下载最新发布的 `embedded-debug-plugin-<版本号>-standalone.zip`；
 2. 打开 CLion，进入设置 **Settings** (`Ctrl+Alt+S`) -> **Plugins** -> 点击齿轮 ⚙️ -> **Install Plugin from Disk...**；

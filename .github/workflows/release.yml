@@ -40,6 +40,12 @@ jobs:
           $version = $env:GITHUB_REF_NAME -creplace '^v', 'V'
           python package.py --tag "$env:GITHUB_REF_NAME" --plugin-zip "release-inputs/plugin/embedded-debug-plugin-$version.zip" --agent "release-inputs/agent/embedded-clion-agent.exe"
 
+      - name: Generate CLion plugin repository index
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -creplace '^v', 'V'
+          python generate_update_repository.py --plugin-zip "release/embedded-debug-plugin-$version-standalone.zip" --repository-url "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY" --tag "$env:GITHUB_REF_NAME" --output release/updatePlugins.xml
+
       - name: Generate SHA256
         shell: pwsh
         run: |
@@ -59,6 +65,7 @@ jobs:
           if ($zips.Count -ne 2 -or $checksums.Count -ne 2) {
             throw 'Expected two plugin ZIPs and two SHA256 files'
           }
-          $assets = $zips + $checksums
+          $index = Get-Item -LiteralPath 'release/updatePlugins.xml' -ErrorAction Stop
+          $assets = $zips + $checksums + @($index.FullName)
           gh release create "$env:GITHUB_REF_NAME" @assets --title "$env:GITHUB_REF_NAME" --verify-tag --generate-notes --draft
           gh release edit "$env:GITHUB_REF_NAME" --draft=false
