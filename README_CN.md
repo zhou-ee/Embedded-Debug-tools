@@ -97,10 +97,10 @@
 
 ```
 Embedded Debug tools/
-├── plugin/               # 前端 CLion 插件工程 (基于 Kotlin / IntelliJ SDK, V1.2.111)
+├── plugin/               # 前端 CLion 插件工程 (基于 Kotlin / IntelliJ SDK, V1.2.112)
 │   ├── src/main/kotlin/  # 变量监视、示波器、SVD 寄存器 UI、MCP 工具与 IPC 交互实现
 │   └── src/test/kotlin/  # 前端自动化测试集 (覆盖 240+ 项单测)
-├── agent/                # 后端 Rust Agent 工作空间 (v1.2.111)
+├── agent/                # 后端 Rust Agent 工作空间 (v1.2.112)
 │   └── crates/
 │       ├── embedded-clion-agent/ # Sidecar TCP JSON-RPC 守护进程
 │       ├── monitor/              # 高速采样引擎 (环形缓冲、1kHz 示波、节拍调度)

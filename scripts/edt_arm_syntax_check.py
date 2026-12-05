@@ -6,11 +6,11 @@
 这类仅部分工具链提供的内置函数）。本脚本复现目标工具链视角的编译。
 
 用法：
-  python scripts/edt_arm_syntax_check.py            # 从 PATH 找 arm-none-eabi-gcc
-  EDT_ARM_GCC=<路径> python scripts/edt_arm_syntax_check.py
-  python scripts/edt_arm_syntax_check.py <gcc 路径>
+  python scripts/edt_arm_syntax_check.py            # 从 PATH 找 arm-none-eabi-g++
+  EDT_ARM_GXX=<路径> python scripts/edt_arm_syntax_check.py
+  python scripts/edt_arm_syntax_check.py <g++ 路径>
 
-edt_scope.c 经 edt_uart.h 依赖 STM32 HAL 头；额外 include 目录（os.pathsep
+edt_scope.cpp 可选与 edt_uart.h 联用；额外 include 目录（os.pathsep
 分隔）通过 EDT_ARM_SYNTAX_INC 提供，例如：
   EDT_ARM_SYNTAX_INC="<工程>/Drivers/STM32G4xx_HAL_Driver/Inc;<工程>/Drivers/CMSIS/Device/ST/STM32G4xx/Include;<工程>/Drivers/CMSIS/Include"
 
@@ -22,32 +22,34 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, "examples", "edt-rtt", "edt_scope.c")
+SRC = os.path.join(ROOT, "examples", "edt-rtt", "edt_scope.cpp")
 INC = os.path.join(ROOT, "examples", "edt-rtt")
 
 
-def find_gcc(explicit: str | None) -> str:
+def find_gxx(explicit: str | None) -> str:
     if explicit:
         return explicit
-    env = os.environ.get("EDT_ARM_GCC")
-    if env and os.path.isfile(env):
-        return env
-    on_path = shutil.which("arm-none-eabi-gcc")
+    for env_key in ("EDT_ARM_GXX", "EDT_ARM_GCC"):
+        env = os.environ.get(env_key)
+        if env and os.path.isfile(env):
+            return env
+    on_path = shutil.which("arm-none-eabi-g++")
     if on_path:
         return on_path
     print(
-        "未找到 arm-none-eabi-gcc：请安装后加入 PATH，"
-        "或用 EDT_ARM_GCC 环境变量/第一个参数指定完整路径"
+        "未找到 arm-none-eabi-g++：请安装后加入 PATH，"
+        "或用 EDT_ARM_GXX 环境变量/第一个参数指定完整路径"
     )
     sys.exit(2)
 
 
 def main() -> int:
-    gcc = find_gcc(sys.argv[1] if len(sys.argv) > 1 else None)
+    gxx = find_gxx(sys.argv[1] if len(sys.argv) > 1 else None)
     cmd = [
-        gcc,
+        gxx,
         "-mcpu=cortex-m4",
         "-mthumb",
+        "-std=gnu++17",
         "-fsyntax-only",
         "-Wall",
         "-Wextra",

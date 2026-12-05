@@ -1,5 +1,5 @@
 /** EDT Scope Stream 的 UART 传输适配（基于 PYRo G4 UART 驱动）。
- *  上行由 edt_scope.c 按主机活动链路路由；下行经 PYRo 驱动 ISR 写入其内部环形缓冲，
+ *  上行由 edt_scope.cpp 按主机活动链路路由；下行经 PYRo 驱动 ISR 写入其内部环形缓冲，
  *  edt_uart_poll_control() 在主循环任务态通过 poll_rx 排空并喂控制解析器——
  *  ISR 内绝不解析/外发（RTT 锁自旋与 HAL 锁重入都会冻结目标）。 */
 #include "edt_uart.h"

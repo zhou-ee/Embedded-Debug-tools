@@ -2879,7 +2879,7 @@ impl Engine {
         {
             return;
         }
-        let frame = edt_source::rtt_selection_frames(
+        let frame = edt_source::selection_frame(
             self.rtt_request_generation,
             self.edt_requested_rate_hz(self.scope_freq),
             &self.edt_requested_targets(),
@@ -2977,6 +2977,24 @@ impl Engine {
                             continue;
                         }
                     };
+                    if self.scope_source_kind == 1 && !config.batched {
+                        if self.rtt_config.take().is_some() {
+                            self.rtt_target_channels.fill(None);
+                            self.rtt_clock.reset_index_base();
+                        }
+                        if !self.scope_targets.is_empty() {
+                            self.rtt_selection_dirty = true;
+                            let warning = "EDT Scope Stream：RTT 示波需要四样本批量帧，请烧录支持该协议的固件。";
+                            if self.rtt_mapping_warning.as_deref() != Some(warning) {
+                                self.rtt_mapping_warning = Some(warning.into());
+                                self.emit(Event::Log { message: warning.into() });
+                            }
+                        }
+                        continue;
+                    }
+                    if self.scope_source_kind == 2 && config.batched {
+                        continue;
+                    }
                     if self.scope_source_kind == 1
                         && self
                             .rtt_poller
@@ -3063,7 +3081,10 @@ impl Engine {
                 edt_source::TYPE_SCOPE
                 | edt_source::TYPE_SCOPE_INDEXED
                 | edt_source::TYPE_SCOPE_RAW
-                | edt_source::TYPE_SCOPE_BATCH => {
+                | edt_source::TYPE_SCOPE_BATCH
+                    if (self.scope_source_kind == 1 && f.kind == edt_source::TYPE_SCOPE_BATCH)
+                        || (self.scope_source_kind == 2 && f.kind != edt_source::TYPE_SCOPE_BATCH) =>
+                {
                     if self
                         .scope_discard_until
                         .is_some_and(|until| Instant::now() < until)
@@ -3079,13 +3100,8 @@ impl Engine {
                         continue;
                     };
                     let sample_size = config.sizes.iter().sum::<u32>() as usize;
-                    let require_gen_match = self.scope_source_kind == 2
-                        || (self.scope_source_kind == 1
-                            && self.rtt_poller.as_ref().is_some_and(|p| p.control.is_some()));
                     if f.kind == edt_source::TYPE_SCOPE_BATCH {
-                        if self.scope_source_kind != 1 || !config.batched
-                            || config.generation != Some(self.rtt_request_generation)
-                        {
+                        if config.generation.is_some_and(|gen| gen != self.rtt_request_generation) {
                             self.edt_drop_gen = self.edt_drop_gen.saturating_add(1);
                             continue;
                         }
@@ -3093,7 +3109,7 @@ impl Engine {
                             self.edt_drop_size = self.edt_drop_size.saturating_add(1);
                             continue;
                         }
-                        if f.payload[2] != self.rtt_request_generation as u8 {
+                        if f.payload[2] != config.generation.unwrap_or(0) as u8 {
                             self.edt_drop_gen = self.edt_drop_gen.saturating_add(1);
                             continue;
                         }
@@ -3116,18 +3132,12 @@ impl Engine {
                         }
                         continue;
                     }
-                    if config.batched {
-                        self.edt_drop_gen = self.edt_drop_gen.saturating_add(1);
-                        continue;
-                    }
                     let (index, data) = if f.kind == edt_source::TYPE_SCOPE_RAW {
                         if f.payload.len() < 9 {
                             continue;
                         }
                         let generation = u32::from_le_bytes(f.payload[4..8].try_into().unwrap());
-                        if config.generation != Some(generation)
-                            || (require_gen_match && generation != self.rtt_request_generation)
-                        {
+                        if config.generation != Some(generation) || generation != self.rtt_request_generation {
                             self.edt_drop_gen = self.edt_drop_gen.saturating_add(1);
                             continue;
                         }

@@ -1,11 +1,11 @@
 # RTT 示波目标端示例（V1.2.60）
 
-这四个 `edt_*.c/h` 是已应用到 `E:\Software\Develop\Embeded\Pack\g4_tool_test\edt` 的修复副本。这里不另行复制 SEGGER 官方库。帧协议见 `docs/protocol-scope-stream.md`。
+这四个 `edt_*.cpp/h` 是已应用到 `E:\Software\Develop\Embeded\Pack\g4_tool_test\edt` 的 C++17 封装副本（保留 `extern "C"` 兼容入口）。这里不另行复制 SEGGER 官方库。帧协议见 `docs/protocol-scope-stream.md`。
 
 ## 集成
 
 1. 使用 SEGGER RTT 官方库，配置 `SEGGER_RTT_MAX_NUM_UP_BUFFERS >= 3`。
-2. 将本目录的四个 `edt_*.c/h` 加入固件工程，包含路径中加入 SEGGER RTT 头文件目录。
+2. 将本目录的四个 `edt_*.cpp/h` 加入固件工程，包含路径中加入 SEGGER RTT 头文件目录。
 3. 启动时调用一次 `edt_rtt_init()`，随后调用 `edt_scope_init(1000, 3)`。不要在后续日志初始化中再次调用 `SEGGER_RTT_Init()`。
 4. 每个采样周期填入三通道，并传入与数据生成对应的同一个 tick：
 
@@ -24,9 +24,9 @@ edt_scope_task(sample_ms);
 
 ## 缓冲和诊断
 
-channel 1 `EDT_SCOPE` 为 8192 字节，channel 2 `EDT_LOG` 为 512 字节；channel 0 仍为 Terminal。三通道帧长 24 字节，示波缓冲在 1 kHz 下约可承受 340 ms 主机停顿。主机逐读块确认已消费字节，避免读取积压期间继续占用整批容量。集成到其他目标时应按 RAM 预算与采样率调整容量。
+channel 1 `EDT_SCOPE` 为 8192 字节，channel 2 `EDT_LOG` 为 512 字节，channel 0 为 Terminal。三通道批量帧为 60 字节，示波缓冲在 1 kHz 下约可承受 540 ms 主机停顿。主机逐读块确认已消费字节。集成到其他目标时应按 RAM 预算与采样率调整容量。
 
-动态地址采样可由 Agent 协商 RTT 四槽批量帧。三路 4 字节变量每帧 60 字节，1 kHz 下波形帧约占 15 KB/s。固定通道模式和普通 SELECT 继续支持原有单点帧。
+RTT 的固定通道和动态选择都使用四样本批量帧。三路 4 字节变量每帧 60 字节，1 kHz 下波形帧约占 15 KB/s。动态选择由 Agent 直接发送 SELECT，使用新 Agent 时须烧录支持批量帧的固件。
 
 `edt_rtt_init_status == 0` 表示额外缓冲配置成功。`edt_scope_dropped_frames` 和 `edt_log_dropped_frames` 分别记录写入失败的整帧；包含 CONFIG 写入失败。上位机的 `edtSamplesLost` 还会统计主循环错过的采样周期，两者含义不同。
 
@@ -39,7 +39,7 @@ NVIC 的 `USART1_IRQn` 使能必须由驱动自查完成——缺失时 RX 字�
 ORE 溢出，下行通路全断且无任何报错**（真机实测复现过）。`edt_uart.c`（C 版）
 已由 `edt_uart.cpp` 取代。
 
-`edt_uart.cpp/h` 提供与 RTT 同帧同 SEQ 的 UART 链路：`edt_uart_init(&huart1)` 绑定实例。
+`edt_uart.cpp/h` 提供 UART 链路，使用原有的单点示波帧和独立帧序号。`edt_uart_init(&huart1)` 绑定实例。
 **上行跟随主机活动链路**（V1.2.85）：目标跟踪下行帧来源（`host_link`），上行帧（SCOPE/CONFIG/LOG）只发主机当前链路——主机在 RTT 时 UART 静默、反之亦然；未收到任何主机帧前双路发发现帧（旧"双路镜像任选消费"语义已废）。
 **下行通路**（V1.2.77）：主机的 SELECT/HEARTBEAT 帧经 PYRo 驱动 ISR 回调只入环形缓冲（多协议回调链运行在中断上下文，必须轻量——在 ISR 里解析/外发会在 1KB 主栈上溢出并冻结目标，且 RTT 写与主循环互锁；真机实测复现），`edt_uart_poll_control()` 由 `edt_scope_task` 在主循环任务态排空并喂控制解析器。`pyro_uart_drv` 的 `poll_rx` 顺带补挂因 HAL 锁被阻塞 TX 占用而失败的接收重启（ISR 内重挂返回 BUSY 时置 pending，绝不让 RX 静默死亡）。`send_frame` 的"发送成功"语义为活动链路接受即可——不能被非活动链路（SKIP）否决 CONFIG 首发与 config_dirty 重试，否则任务在 CONFIG 门停摆、示波帧永不发出（真机实测复现）。g4_tool_test 经 CubeMX 启用 USART1：PA9=TX、PA10=RX，921600 8N1；三通道 f32@1kHz 占用 921600 波特容量的 78%，更多通道需降频或提高波特率。注意：UART 下行仅承载示波链路（SELECT 只含示波目标；V1.2.81 起监视链路不走 UART，监视值需 SWD/RTT 调试通路）。
 
@@ -57,11 +57,11 @@ ORE 溢出，下行通路全断且无任何报错**（真机实测复现过）�
 
 ## 离线测试
 
-在仓库根目录运行（需要 C11 编译器）：
+在仓库根目录运行（需要 C++17 编译器）：
 
 ```powershell
-gcc -std=c11 -Wall -Wextra -Werror -I examples/edt-rtt examples/edt-rtt/edt_scope.c examples/edt-rtt/tests/scope_stream_test.c -o tmp/scope_stream_test.exe
+g++ -std=gnu++17 -Wall -Wextra -Werror -I examples/edt-rtt examples/edt-rtt/edt_scope.cpp examples/edt-rtt/tests/scope_stream_test.cpp -o tmp/scope_stream_test.exe
 ./tmp/scope_stream_test.exe
 ```
 
-测试用 mock 传输检查整帧写入、CONFIG 重试、真实周期序号、缓冲失败后序号推进、200 Hz 采样、独立日志 SEQ，以及批量帧的协商、有效位掩码和批次号回绕。
+测试用模拟传输检查整帧写入、CONFIG 重试、周期缺样、采样频率、独立帧序号、批量帧有效位与回绕，以及 UART 单点帧。

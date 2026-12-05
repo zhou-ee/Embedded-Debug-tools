@@ -527,17 +527,7 @@ fn edt_frame(kind: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
         (payload.len() >> 8) as u8,
     ];
     f.extend(payload);
-    let mut crc = 0xffffu16;
-    for &b in &f[2..] {
-        crc ^= u16::from(b) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-        }
-    }
+    let crc = edt_source::crc16(&f[2..]);
     f.extend(crc.to_le_bytes());
     f
 }
@@ -570,10 +560,10 @@ fn rtt_fixture(rd: u32, data: &[u8]) -> (RecordingBackend, Arc<Mutex<RecordedSta
 }
 #[test]
 fn rtt_wrap_preserves_config_scope_and_log_with_one_consumer() {
-    let mut data = edt_frame(1, 254, &[0; 12]);
+    let mut data = edt_frame(edt_source::TYPE_SCOPE_BATCH, 254, &[0; 12]);
     data.extend(edt_frame(2, 255, &[3, 0xe8, 3, 0, 0, 0, 0, 0]));
     data.extend(edt_frame(4, 17, b"alive"));
-    data.extend(edt_frame(1, 0, &[0; 12]));
+    data.extend(edt_frame(edt_source::TYPE_SCOPE_BATCH, 0, &[0; 12]));
     let (mut b, state) = rtt_fixture(1010, &data);
     let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
     assert_eq!(
@@ -583,7 +573,7 @@ fn rtt_wrap_preserves_config_scope_and_log_with_one_consumer() {
     let (frames, lines) = p.poll(&mut b).unwrap();
     assert_eq!(
         frames.iter().map(|f| f.kind).collect::<Vec<_>>(),
-        vec![1, 2, 1]
+        vec![7, 2, 7]
     );
     assert_eq!(lines, vec!["alive"]);
     assert_eq!(p.scope.frames_lost, 0, "CONFIG shares the scope sequence");
@@ -632,7 +622,7 @@ fn rtt_multi_chunk_wrap_does_not_skip_bytes() {
 }
 #[test]
 fn named_scope_survives_log_failure_and_does_not_consume_terminal() {
-    let data = edt_frame(5, 1, &[0; 16]);
+    let data = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 16]);
     let log = edt_frame(4, 1, b"message");
     let (mut b, state) = rtt_fixture(0, &edt_frame(4, 1, b"terminal"));
     {
@@ -687,7 +677,7 @@ fn named_scope_survives_log_failure_and_does_not_consume_terminal() {
 }
 #[test]
 fn rtt_short_read_and_failed_ack_leave_cursor_uncommitted() {
-    let data = edt_frame(1, 1, &[0; 12]);
+    let data = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
     let (mut b, state) = rtt_fixture(0, &data);
     let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
     state.lock().unwrap().short_read_at = Some(0x20001000);
@@ -709,7 +699,7 @@ fn rtt_short_read_and_failed_ack_leave_cursor_uncommitted() {
 }
 #[test]
 fn wrapped_partial_frame_survives_a_later_read_failure() {
-    let data = edt_frame(1, 1, &[0; 12]);
+    let data = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
     let (mut b, state) = rtt_fixture(1010, &data);
     let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
     state.lock().unwrap().short_read_at = Some(0x20001000);
@@ -745,13 +735,13 @@ fn rtt_invalid_offsets_are_rejected_before_allocating_or_reading_ring() {
 }
 #[test]
 fn decoder_preserves_sync_split_and_counts_exact_seq_loss() {
-    let frame = edt_frame(1, 4, &[0; 12]);
+    let frame = edt_frame(edt_source::TYPE_SCOPE_BATCH, 4, &[0; 12]);
     let mut d = edt_source::FrameDecoder::new();
     assert!(d.feed(&[0, 9, 0xa5]).is_empty());
     assert_eq!(d.feed(&frame[1..]).len(), 1);
-    let mut bytes = edt_frame(1, 254, &[0; 12]);
+    let mut bytes = edt_frame(edt_source::TYPE_SCOPE_BATCH, 254, &[0; 12]);
     bytes.extend(edt_frame(2, 1, &[3, 0xe8, 3, 0, 0, 0, 0, 0])); // missing 255 and 0
-    bytes.extend(edt_frame(1, 2, &[0; 12]));
+    bytes.extend(edt_frame(edt_source::TYPE_SCOPE_BATCH, 2, &[0; 12]));
     let (mut b, _) = rtt_fixture(0, &bytes);
     let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
     assert_eq!(p.poll(&mut b).unwrap().0.len(), 3);
@@ -773,7 +763,7 @@ fn rtt_signature_can_cross_scan_chunk_boundary() {
 #[test]
 fn indexed_samples_expose_target_loss_without_host_delay_gaps_and_use_config_rate() {
     let (mut e, _, events) = engine(true);
-    e.scope_source_kind = 1;
+    e.scope_source_kind = 2;
     e.scope_freq = 1000.0;
     e.scope_targets = vec![ScopeTarget {
         addr: 0x20002000,
@@ -842,20 +832,12 @@ fn edt_startup_drains_stale_samples_but_preserves_config_and_active_loss() {
         size: 4,
     }];
     e.scope_discard_until = Some(Instant::now() + Duration::from_millis(150));
-    let sample = |index: u32| {
-        let mut payload = index.to_le_bytes().to_vec();
-        payload.extend(1.25f32.to_le_bytes());
-        edt_source::Frame {
-            kind: 5,
-            seq: 1,
-            payload,
-        }
-    };
+    let sample = |index| rtt_f32_sample(index, &[1.25]);
     e.ingest_scope_edt(vec![
         edt_source::Frame {
             kind: 2,
             seq: 0,
-            payload: edt_config(200, &[0x20002000]),
+            payload: rtt_fixed_config(200, &[0x20002000]),
         },
         sample(10),
     ]);
@@ -863,7 +845,7 @@ fn edt_startup_drains_stale_samples_but_preserves_config_and_active_loss() {
     assert!(e.scope_buffer.is_empty());
     assert!(!e.rtt_clock.is_started());
     e.scope_discard_until = None;
-    e.ingest_scope_edt(vec![sample(100000), sample(100003)]);
+    e.ingest_scope_edt(vec![sample(100001), sample(100004)]);
     assert_eq!(e.scope_buffer.len(), 2);
     assert_eq!(
         e.rtt_clock.samples_lost, 2,
@@ -915,9 +897,9 @@ fn edt_four_channels_are_bound_by_address_across_remove_reorder_and_add() {
         edt_source::Frame {
             kind: 2,
             seq: 0,
-            payload: edt_config(1000, &addresses),
+            payload: rtt_fixed_config(1000, &addresses),
         },
-        edt_sample(1, &[1.0, 2.0, 3.0, 4.0]),
+        rtt_f32_sample(1, &[1.0, 2.0, 3.0, 4.0]),
     ]);
     let value = |e: &Engine, addr: u32| {
         f32::from_le_bytes(
@@ -933,7 +915,7 @@ fn edt_four_channels_are_bound_by_address_across_remove_reorder_and_add() {
         target(addresses[2].into()),
         target(addresses[3].into()),
     ]));
-    e.ingest_scope_edt(vec![edt_sample(2, &[10.0, 20.0, 30.0, 40.0])]);
+    e.ingest_scope_edt(vec![rtt_f32_sample(4, &[10.0, 20.0, 30.0, 40.0])]);
     assert_eq!(value(&e, addresses[2]), 30.0);
     assert_eq!(value(&e, addresses[3]), 40.0);
     e.handle_command(Command::UpdateScopeTargets(vec![
@@ -941,7 +923,7 @@ fn edt_four_channels_are_bound_by_address_across_remove_reorder_and_add() {
         target(addresses[1].into()),
         target(0x20002010),
     ]));
-    e.ingest_scope_edt(vec![edt_sample(3, &[100.0, 200.0, 300.0, 400.0])]);
+    e.ingest_scope_edt(vec![rtt_f32_sample(8, &[100.0, 200.0, 300.0, 400.0])]);
     assert_eq!(value(&e, addresses[3]), 400.0);
     assert_eq!(value(&e, addresses[1]), 200.0);
     assert!(e.scope_buffer.last().unwrap().values["0x20002010"].is_empty());
@@ -977,10 +959,11 @@ fn edt_legacy_or_missing_address_map_cannot_mislabel_other_variables() {
         },
         edt_sample(2, &[77.0]),
     ]);
-    assert!(e.scope_buffer[0].values["0x20002000"].is_empty());
+    assert!(e.scope_buffer.is_empty());
+    assert!(e.rtt_config.is_none());
     assert!(events
         .try_iter()
-        .any(|v| matches!(v, Event::Log { message } if message.contains("未声明变量地址"))));
+        .any(|v| matches!(v, Event::Log { message } if message.contains("RTT 示波需要四样本批量帧"))));
 }
 
 #[test]
@@ -1006,13 +989,13 @@ fn edt_eight_channels_and_config_changes_are_validated() {
         edt_source::Frame {
             kind: 2,
             seq: 0,
-            payload: edt_config(1000, &addresses),
+            payload: rtt_fixed_config(1000, &addresses),
         },
-        edt_sample(1, &[1., 2., 3., 4., 5., 6., 7., 8.]),
+        rtt_f32_sample(1, &[1., 2., 3., 4., 5., 6., 7., 8.]),
     ]);
     assert_eq!(e.scope_buffer[0].values["0x2000201c"], 8f32.to_le_bytes());
     let before = e.scope_buffer.len();
-    e.ingest_scope_edt(vec![edt_sample(2, &[1., 2., 3.])]);
+    e.ingest_scope_edt(vec![rtt_f32_sample(4, &[1., 2., 3.])]);
     assert_eq!(
         e.scope_buffer.len(),
         before,
@@ -1022,14 +1005,14 @@ fn edt_eight_channels_and_config_changes_are_validated() {
         edt_source::Frame {
             kind: 2,
             seq: 0,
-            payload: edt_config(200, &[addresses[7]]),
+            payload: rtt_fixed_config(200, &[addresses[7]]),
         },
-        edt_sample(3, &[99.]),
+        rtt_f32_sample(8, &[99.]),
     ]);
     assert_eq!(e.scope_buffer[0].values["0x2000201c"], 99f32.to_le_bytes());
     assert!(e.scope_buffer[0].values["0x20002000"].is_empty());
     // A truncated new CONFIG invalidates the previous map.
-    let mut bad = edt_config(200, &[addresses[0]]);
+    let mut bad = rtt_fixed_config(200, &[addresses[0]]);
     bad.pop();
     e.ingest_scope_edt(vec![
         edt_source::Frame {
@@ -1037,12 +1020,12 @@ fn edt_eight_channels_and_config_changes_are_validated() {
             seq: 0,
             payload: bad,
         },
-        edt_sample(4, &[123.]),
+        rtt_f32_sample(12, &[123.]),
     ]);
     assert!(e.rtt_config.is_none());
     assert_eq!(e.scope_buffer.len(), 1);
     for count in [0u8, 9] {
-        let mut bytes = edt_config(1000, &[addresses[0]]);
+        let mut bytes = rtt_fixed_config(1000, &[addresses[0]]);
         bytes[0] = count;
         assert!(edt_source::StreamConfig::parse(&bytes).is_err());
     }
@@ -1064,6 +1047,36 @@ fn control_fixture(wr: u32, rd: u32) -> (RecordingBackend, Arc<Mutex<RecordedSta
         put_bytes(&mut s, 0x08000180, b"EDT_CTRL\0");
     }
     (b, state)
+}
+
+fn rtt_fixed_config(rate_hz: u32, addresses: &[u32]) -> Vec<u8> {
+    let mut payload = edt_config(rate_hz, addresses);
+    payload[7] = 1;
+    payload
+}
+
+fn rtt_batch_config(generation: u32, rate: u32, targets: &[(u32, u32)]) -> edt_source::Frame {
+    let mut config = raw_config(generation, rate, targets);
+    config.payload[7] = 1;
+    config
+}
+
+fn rtt_batch_sample(generation: u32, index: u32, data: &[u8]) -> edt_source::Frame {
+    let slots = edt_source::SCOPE_BATCH_SLOTS;
+    let number = (index / slots as u32) as u16;
+    let slot = index as usize % slots;
+    let mut payload = vec![0; 4 + slots * data.len()];
+    payload[..2].copy_from_slice(&number.to_le_bytes());
+    payload[2] = generation as u8;
+    payload[3] = 1 << slot;
+    let start = 4 + slot * data.len();
+    payload[start..start + data.len()].copy_from_slice(data);
+    edt_source::Frame { kind: edt_source::TYPE_SCOPE_BATCH, seq: 1, payload }
+}
+
+fn rtt_f32_sample(index: u32, values: &[f32]) -> edt_source::Frame {
+    let data: Vec<_> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+    rtt_batch_sample(0, index, &data)
 }
 
 fn raw_config(generation: u32, rate: u32, targets: &[(u32, u32)]) -> edt_source::Frame {
@@ -1100,8 +1113,7 @@ fn rtt_batches_keep_slot_gaps_and_timestamps_across_batch_wrap() {
     e.scope_source_kind = 1;
     e.scope_targets = vec![ScopeTarget { addr: u64::from(targets[0].0), size: 4 }];
     e.rtt_request_generation = 0x12a;
-    let mut config = raw_config(e.rtt_request_generation, 1000, &targets);
-    config.payload[7] = 1;
+    let config = rtt_batch_config(e.rtt_request_generation, 1000, &targets);
     let batch = |number: u16, generation, mask| {
         let mut payload = number.to_le_bytes().to_vec();
         payload.extend([generation, mask]);
@@ -1112,6 +1124,7 @@ fn rtt_batches_keep_slot_gaps_and_timestamps_across_batch_wrap() {
     };
     let frames = [
         config,
+        raw_sample(e.rtt_request_generation, 0, &99f32.to_le_bytes()),
         batch(65535, 0x2a, 0x0b),
         batch(65535, 0x2a, 0x0b),
         batch(0, 0x2b, 0x0f),
@@ -1124,6 +1137,7 @@ fn rtt_batches_keep_slot_gaps_and_timestamps_across_batch_wrap() {
     let (mut backend, _) = rtt_fixture(0, &bytes);
     let mut poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
     let (frames, _) = poller.poll(&mut backend).unwrap();
+    assert_eq!(frames.len(), 6, "RTT must filter the legacy single-sample frame");
     assert_eq!(poller.bad_frames(), 0);
     assert_eq!(poller.scope.frames_lost, 0);
     e.ingest_scope_edt(frames);
@@ -1214,12 +1228,10 @@ fn rtt_rate_change_sends_only_the_supported_rates() {
             .read_bytes(0x20004000 + u64::from(rd), (wr - rd) as usize)
             .unwrap();
         let mut frames = edt_source::FrameDecoder::new().feed(&bytes);
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0].kind, edt_source::TYPE_BATCH_REQUEST);
+        assert_eq!(frames.len(), 1);
         let frame = frames.pop().unwrap();
         assert_eq!(frame.kind, edt_source::TYPE_SELECT);
         let generation = u32::from_le_bytes(frame.payload[4..8].try_into().unwrap());
-        assert_eq!(frames[0].payload, generation.to_le_bytes());
         let rate_hz = u32::from_le_bytes(frame.payload[8..12].try_into().unwrap());
         (generation, rate_hz)
     };
@@ -1232,7 +1244,7 @@ fn rtt_rate_change_sends_only_the_supported_rates() {
         let (generation, rate) = drain_control_frame(&mut e);
         assert_ne!(generation, last_generation);
         assert_eq!(rate, expected_hz);
-        e.ingest_scope_edt(vec![raw_config(generation, rate, &targets)]);
+        e.ingest_scope_edt(vec![rtt_batch_config(generation, rate, &targets)]);
         assert!(!e.rtt_selection_dirty);
         assert_eq!(e.rtt_rate_hz, f64::from(expected_hz));
         assert_eq!(e.confirmed_rtt_rate_hz(), Some(expected_hz));
@@ -1290,18 +1302,18 @@ fn dynamic_edt_selects_fourth_variable_and_rejects_stale_generation() {
             .collect(),
     ));
     let generation = e.rtt_request_generation;
-    e.ingest_scope_edt(vec![raw_config(generation.wrapping_sub(1), 1000, &targets)]);
+    e.ingest_scope_edt(vec![rtt_batch_config(generation.wrapping_sub(1), 1000, &targets)]);
     assert!(e.rtt_config.is_none());
     assert!(e.rtt_selection_dirty);
-    e.ingest_scope_edt(vec![raw_config(generation, 1000, &targets)]);
+    e.ingest_scope_edt(vec![rtt_batch_config(generation, 1000, &targets)]);
     assert!(!e.rtt_selection_dirty);
     let mut data = Vec::new();
     for v in [1f32, 2., 3., 4.] {
         data.extend(v.to_le_bytes());
     }
     e.ingest_scope_edt(vec![
-        raw_sample(generation.wrapping_sub(1), 1, &data),
-        raw_sample(generation, 1, &data),
+        rtt_batch_sample(generation.wrapping_sub(1), 1, &data),
+        rtt_batch_sample(generation, 1, &data),
     ]);
     assert_eq!(e.scope_buffer.len(), 1);
     assert_eq!(e.scope_buffer[0].values["0x2000500c"], 4f32.to_le_bytes());
@@ -1310,15 +1322,15 @@ fn dynamic_edt_selects_fourth_variable_and_rejects_stale_generation() {
         size: 4,
     }]));
     assert!(e.scope_buffer.is_empty());
-    e.ingest_scope_edt(vec![raw_sample(generation, 2, &data)]);
+    e.ingest_scope_edt(vec![rtt_batch_sample(generation, 2, &data)]);
     assert!(
         e.scope_buffer.is_empty(),
         "queued old samples must not become the new selection"
     );
     let newer = e.rtt_request_generation;
     e.ingest_scope_edt(vec![
-        raw_config(newer, 200, &targets[3..]),
-        raw_sample(newer, 1, &9f32.to_le_bytes()),
+        rtt_batch_config(newer, 200, &targets[3..]),
+        rtt_batch_sample(newer, 1, &9f32.to_le_bytes()),
     ]);
     assert_eq!(e.scope_buffer[0].values["0x2000500c"], 9f32.to_le_bytes());
     assert_eq!(e.rtt_rate_hz, 200.0);
@@ -1353,8 +1365,8 @@ fn dynamic_edt_preserves_raw_integer_and_float_widths() {
     data.extend(2.5f32.to_le_bytes());
     data.extend(0x0123456789abcdefu64.to_le_bytes());
     e.ingest_scope_edt(vec![
-        raw_config(42, 1000, &targets),
-        raw_sample(42, 1, &data),
+        rtt_batch_config(e.rtt_request_generation, 1000, &targets),
+        rtt_batch_sample(e.rtt_request_generation, 1, &data),
     ]);
     let sample = &e.scope_buffer[0];
     assert_eq!(sample.values["0x20005000"], vec![127]);
@@ -1370,7 +1382,7 @@ fn dynamic_edt_preserves_raw_integer_and_float_widths() {
 
 #[test]
 fn rtt_rdoff_rollback_detects_target_restart_before_touching_ring() {
-    let data = edt_frame(1, 1, &[0; 12]);
+    let data = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
     let (mut b, state) = rtt_fixture(600, &data);
     let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
     assert_eq!(p.scope.rd_off, 600);
@@ -1394,7 +1406,7 @@ fn rtt_rdoff_rollback_detects_target_restart_before_touching_ring() {
 
 #[test]
 fn rtt_rdoff_advance_by_foreign_consumer_is_followed_without_rebuild() {
-    let data = edt_frame(1, 1, &[0; 12]);
+    let data = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
     let (mut b, state) = rtt_fixture(600, &data);
     let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
     {
@@ -1425,10 +1437,10 @@ fn edt_reset_preserves_timeline_monotonicity_and_loss_counter() {
         edt_source::Frame {
             kind: 2,
             seq: 0,
-            payload: edt_config(1000, &[0x20002000]),
+            payload: rtt_fixed_config(1000, &[0x20002000]),
         },
-        edt_sample(1, &[1.0]),
-        edt_sample(2, &[2.0]),
+        rtt_f32_sample(1, &[1.0]),
+        rtt_f32_sample(4, &[2.0]),
     ]);
     assert_eq!(e.scope_buffer.len(), 2);
     let lost_before = e.rtt_clock.samples_lost;
@@ -1445,9 +1457,9 @@ fn edt_reset_preserves_timeline_monotonicity_and_loss_counter() {
         edt_source::Frame {
             kind: 2,
             seq: 0,
-            payload: edt_config(1000, &[0x20002000]),
+            payload: rtt_fixed_config(1000, &[0x20002000]),
         },
-        edt_sample(3, &[3.0]),
+        rtt_f32_sample(1, &[3.0]),
     ]);
     assert_eq!(e.scope_buffer.len(), 1);
     assert!(
@@ -1642,8 +1654,8 @@ fn edt_confirmed_selection_revokes_pending_stop() {
         !e.edt_stop_pending && e.edt_stop_ctrl.is_none(),
         "confirmed selection must revoke the stale stop"
     );
-    // The batch offer (12 B) and legacy one-target SELECT (28 B) share one publication.
-    assert_eq!(state.lock().unwrap().words[&0x20000084], 40);
+    // Only the 28-byte one-target SELECT is published.
+    assert_eq!(state.lock().unwrap().words[&0x20000084], 28);
 }
 
 #[test]
@@ -1670,8 +1682,8 @@ fn edt_restart_via_poll_path_resets_index_base() {
     };
     // 旧会话：CONFIG(gen) + 样本 index=1，经真实 poll 路径消费
     let old = serialize(&[
-        raw_config(gen, 1000, &[(0x20005000, 4)]),
-        raw_sample(gen, 1, &1f32.to_le_bytes()),
+        rtt_batch_config(gen, 1000, &[(0x20005000, 4)]),
+        rtt_batch_sample(gen, 1, &1f32.to_le_bytes()),
     ]);
     {
         let mut s = state.lock().unwrap();
@@ -1685,8 +1697,8 @@ fn edt_restart_via_poll_path_resets_index_base() {
     assert_eq!(e.scope_buffer.len(), 1);
     // 目标重启：wr/rd 清零，新会话帧与旧基准同索引（index=1）
     let fresh = serialize(&[
-        raw_config(gen, 1000, &[(0x20005000, 4)]),
-        raw_sample(gen, 1, &2f32.to_le_bytes()),
+        rtt_batch_config(gen, 1000, &[(0x20005000, 4)]),
+        rtt_batch_sample(gen, 1, &2f32.to_le_bytes()),
     ]);
     {
         let mut s = state.lock().unwrap();
@@ -1738,15 +1750,15 @@ fn edt_gen0_config_as_restart_evidence_resets_index_base() {
     let gen = e.rtt_request_generation;
     // 旧基准 last_index=1（经 ingest 建立游标仍为 0——重启检测盲区）
     e.ingest_scope_edt(vec![
-        raw_config(gen, 1000, &[(0x20005000, 4)]),
-        raw_sample(gen, 1, &1f32.to_le_bytes()),
+        rtt_batch_config(gen, 1000, &[(0x20005000, 4)]),
+        rtt_batch_sample(gen, 1, &1f32.to_le_bytes()),
     ]);
     assert_eq!(e.scope_buffer.len(), 1);
     // 重启但游标恰为 0：gen=0 CONFIG（宿主永不下发 0）→ 重发确认 → 新样本 index=1
     e.ingest_scope_edt(vec![
-        raw_config(0, 1000, &[]),
-        raw_config(gen, 1000, &[(0x20005000, 4)]),
-        raw_sample(gen, 1, &2f32.to_le_bytes()),
+        rtt_batch_config(0, 1000, &[]),
+        rtt_batch_config(gen, 1000, &[(0x20005000, 4)]),
+        rtt_batch_sample(gen, 1, &2f32.to_le_bytes()),
     ]);
     assert_eq!(
         e.scope_buffer.len(),
@@ -1758,7 +1770,7 @@ fn edt_gen0_config_as_restart_evidence_resets_index_base() {
 
 #[test]
 fn rtt_foreign_consumer_wrapping_past_ring_end_is_not_a_restart() {
-    let data = edt_frame(1, 1, &[0; 12]);
+    let data = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
     let (mut b, state) = rtt_fixture(1000, &data);
     let mut p = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
     assert_eq!(p.scope.rd_off, 1000);
@@ -1850,7 +1862,12 @@ fn edt_heartbeat_frame_structure() {
     assert_eq!(u16::from_le_bytes([f[4], f[5]]), 0, "zero payload");
     assert_eq!(f.len(), 8, "6 header + 2 crc");
     let crc = u16::from_le_bytes([f[6], f[7]]);
-    assert_eq!(crc, edt_source::crc16_ccitt(&f[2..6]), "crc over TYPE..LEN");
+    assert_eq!(crc, edt_source::crc16(&f[2..6]), "crc over TYPE..LEN");
+    assert_eq!(
+        edt_source::crc16(b"123456789"),
+        0x6F91,
+        "CRC-16/MCRF4XX check value matching pyro_crc"
+    );
 }
 
 #[test]
@@ -1966,11 +1983,7 @@ fn log_control_fixture(
 fn rtt_log_evidence_read_failure_keeps_acked_scope_frames() {
     let scope = {
         let mut f = edt_frame(2, 1, &[1, 0xe8, 3, 0, 0, 0, 0, 0]);
-        f.extend(edt_frame(5, 2, &{
-            let mut p = 1u32.to_le_bytes().to_vec();
-            p.extend(1f32.to_le_bytes());
-            p
-        }));
+        f.extend(edt_frame(edt_source::TYPE_SCOPE_BATCH, 2, &rtt_f32_sample(1, &[1.0]).payload));
         f
     };
     let (mut b, state) = log_control_fixture(&scope, 1000, 28);
@@ -1986,7 +1999,7 @@ fn rtt_log_evidence_read_failure_keeps_acked_scope_frames() {
     let (frames, _) = p.poll(&mut b).unwrap();
     assert_eq!(
         frames.iter().map(|f| f.kind).collect::<Vec<_>>(),
-        vec![2, 5],
+        vec![2, 7],
         "ACKed scope frames must survive a log-evidence read failure"
     );
     assert!(p.log_error.take().unwrap().contains("short read"));
@@ -2011,8 +2024,8 @@ fn rtt_log_confirmed_restart_delivers_scope_frames_then_rebuilds() {
     }]));
     let gen = e.rtt_request_generation;
     let frames = [
-        raw_config(gen, 1000, &[(0x20005000, 4)]),
-        raw_sample(gen, 1, &1f32.to_le_bytes()),
+        rtt_batch_config(gen, 1000, &[(0x20005000, 4)]),
+        rtt_batch_sample(gen, 1, &1f32.to_le_bytes()),
     ];
     let mut scope = Vec::new();
     for f in &frames {

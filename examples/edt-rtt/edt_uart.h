@@ -1,6 +1,6 @@
 /** EDT Scope Stream 的 UART 传输适配（基于 PYRo G4 UART 驱动）：
  *  供插件的 UART 数据源（kind=2）使用，绕开 RTT/DAP/USB 路径。
- *  上行由 edt_scope.c 按主机活动链路路由；轮询式阻塞发送，默认 921600 8N1。 */
+ *  上行由 edt_scope.cpp 按主机活动链路路由；轮询式阻塞发送，默认 921600 8N1。 */
 #ifndef EDT_UART_H
 #define EDT_UART_H
 

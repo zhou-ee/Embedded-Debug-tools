@@ -24,7 +24,6 @@ pub const TYPE_CONTROL_ERROR: u8 = 0x11;
 /// 目标侧超过 3 拍无任何下行帧（心跳/SELECT）即判定主机断连，
 /// 停止采样并完全静默，收到 SELECT/心跳即恢复。
 pub const TYPE_HEARTBEAT: u8 = 0x12;
-pub const TYPE_BATCH_REQUEST: u8 = 0x13;
 pub const SCOPE_BATCH_SLOTS: usize = 4;
 pub const MAX_PAYLOAD: usize = 1024;
 pub const MAX_SAMPLE_RATE_HZ: u32 = 1000;
@@ -51,7 +50,7 @@ pub(super) fn snap_rtt_sample_rate_hz(rate_hz: f64) -> u32 {
 }
 
 /// CONFIG v1 uses byte 5 = 1, byte 6 = 4, and a u32 address per f32 channel.
-/// Legacy CONFIG is decodable, but cannot safely identify selected variables.
+/// Byte 7 identifies the transport's sample format: one for RTT and zero for UART.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamConfig {
     pub channel_count: usize,
@@ -79,7 +78,7 @@ impl StreamConfig {
             1 if payload.len() == 8 + 4 * channel_count
                 && channel_count > 0
                 && payload[6] == 4
-                && payload[7] == 0 =>
+                && payload[7] <= 1 =>
             {
                 let (entries, _) = payload[8..].as_chunks::<4>();
                 Some(entries.iter().copied().map(u32::from_le_bytes).collect())
@@ -105,13 +104,14 @@ impl StreamConfig {
             }
             _ => return Err("unsupported or incomplete channel address map"),
         };
+        let batched = addresses.is_some() && payload[7] == 1;
         Ok(Self {
             channel_count,
             rate_hz,
             addresses,
             sizes,
             generation,
-            batched: generation.is_some() && payload[7] == 1,
+            batched,
         })
     }
 }
@@ -127,22 +127,8 @@ pub fn selection_frame(generation: u32, rate_hz: u32, targets: &[(u32, u32)]) ->
     let mut frame = vec![SYNC0, SYNC1, TYPE_SELECT, generation as u8];
     frame.extend((payload.len() as u16).to_le_bytes());
     frame.extend(payload);
-    frame.extend(crc16_ccitt(&frame[2..]).to_le_bytes());
+    frame.extend(crc16(&frame[2..]).to_le_bytes());
     frame
-}
-
-/// The optional frame and plain SELECT share one RTT down-ring publication.
-/// Firmware that predates batching ignores the prefix and applies SELECT.
-pub fn rtt_selection_frames(generation: u32, rate_hz: u32, targets: &[(u32, u32)]) -> Vec<u8> {
-    let selection = selection_frame(generation, rate_hz, targets);
-    if targets.is_empty() {
-        return selection;
-    }
-    let mut frames = vec![SYNC0, SYNC1, TYPE_BATCH_REQUEST, generation as u8, 4, 0];
-    frames.extend(generation.to_le_bytes());
-    frames.extend(crc16_ccitt(&frames[2..]).to_le_bytes());
-    frames.extend(selection);
-    frames
 }
 
 /// 主机保活心跳帧（零载荷）：SYNC/TYPE=0x12/SEQ/LEN=0/CRC。
@@ -150,7 +136,7 @@ pub fn rtt_selection_frames(generation: u32, rate_hz: u32, targets: &[(u32, u32)
 pub fn heartbeat_frame(seq: u8) -> Vec<u8> {
     let mut frame = vec![SYNC0, SYNC1, TYPE_HEARTBEAT, seq];
     frame.extend(0u16.to_le_bytes());
-    frame.extend(crc16_ccitt(&frame[2..]).to_le_bytes());
+    frame.extend(crc16(&frame[2..]).to_le_bytes());
     frame
 }
 
@@ -161,17 +147,32 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
-pub fn crc16_ccitt(data: &[u8]) -> u16 {
+const CRC16_MCRF4XX_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u16;
+        let mut bit = 0;
+        while bit < 8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0x8408
+            } else {
+                c >> 1
+            };
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+/// CRC-16/MCRF4XX（初值 0xFFFF，反射多项式 0x8408），与 PYRo `pyro_crc` 完全一致。
+pub fn crc16(data: &[u8]) -> u16 {
     let mut c: u16 = 0xFFFF;
     for &b in data {
-        c ^= (b as u16) << 8;
-        for _ in 0..8 {
-            c = if c & 0x8000 != 0 {
-                (c << 1) ^ 0x1021
-            } else {
-                c << 1
-            };
-        }
+        let idx = ((c ^ u16::from(b)) & 0x00FF) as usize;
+        c = (c >> 8) ^ CRC16_MCRF4XX_TABLE[idx];
     }
     c
 }
@@ -226,7 +227,7 @@ impl FrameDecoder {
                 break; // 帧未收全
             }
             let crc_expect = u16::from_le_bytes([self.buf[6 + len], self.buf[7 + len]]);
-            let crc_actual = crc16_ccitt(&self.buf[2..6 + len]);
+            let crc_actual = crc16(&self.buf[2..6 + len]);
             if crc_expect != crc_actual {
                 self.bad_frames += 1;
                 self.buf.drain(..2);
@@ -718,13 +719,8 @@ impl RttPoller {
             .filter(|f| f.kind == TYPE_LOG)
             .map(|f| String::from_utf8_lossy(&f.payload).into_owned())
             .collect();
-        // CONFIG and indexed SCOPE reach the engine; LOG is consumed once.
-        frames.retain(|f| {
-            matches!(
-                f.kind,
-                TYPE_SCOPE | TYPE_SCOPE_INDEXED | TYPE_SCOPE_RAW | TYPE_SCOPE_BATCH | TYPE_CONFIG | TYPE_CONTROL_ERROR
-            )
-        });
+        // RTT only delivers batched waveform data. LOG is consumed once here.
+        frames.retain(|f| matches!(f.kind, TYPE_SCOPE_BATCH | TYPE_CONFIG | TYPE_CONTROL_ERROR));
         Ok((frames, lines))
     }
 }
