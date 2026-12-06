@@ -304,6 +304,7 @@ pub fn find_control_block(backend: &mut dyn DebugBackend, base: u64, size: u64) 
 
 #[derive(Clone)]
 struct PendingRttAck {
+    prev_rd: u32,
     next_rd: u32,
     data: Vec<u8>,
     attempted: bool,
@@ -337,6 +338,12 @@ pub struct RttChannel {
 impl RttChannel {
     pub fn bad_frames(&self) -> u32 {
         self.decoder.bad_frames
+    }
+
+    fn pending_wrap_ack_attempted(&self) -> bool {
+        self.pending_ack
+            .as_ref()
+            .is_some_and(|pending| pending.attempted && pending.next_rd == 0)
     }
 }
 
@@ -404,16 +411,18 @@ impl RttChannel {
         self.rd_zero = false;
         self.prefetched.clear();
         let offsets_addr = self.descriptor + 12;
-        let ack = self.pending_ack.as_mut().and_then(|pending| {
+        let (ack, pending_marked_attempted) = match self.pending_ack.as_mut() {
             // After an ambiguous reply, observe the real RdOff before deciding
-            // whether the previous acknowledgement reached the target.
-            if pending.attempted {
-                None
-            } else {
+            // whether the previous acknowledgement reached the target. Never
+            // mark attempted if no request can be sent on a disconnected link.
+            Some(pending)
+                if !pending.attempted && prefetch_limit.is_some() && backend.is_connected() =>
+            {
                 pending.attempted = true;
-                Some(pending.next_rd)
+                (Some(pending.next_rd), true)
             }
-        });
+            _ => (None, false),
+        };
         let prefetched = prefetch_limit.map_or(Ok(None), |limit| {
             backend.read_rtt_snapshot(
                 offsets_addr,
@@ -429,14 +438,30 @@ impl RttChannel {
                 self.prefetched = snapshot.data;
                 Ok((snapshot.wr_off, snapshot.rd_off, snapshot.acknowledged))
             }
-            Ok(None) => read_exact(backend, offsets_addr, 8).map(|data| {
-                (
-                    u32::from_le_bytes(data[..4].try_into().unwrap()),
-                    u32::from_le_bytes(data[4..].try_into().unwrap()),
-                    false,
-                )
-            }),
-            Err(error) => Err(error.to_string()),
+            Ok(None) => {
+                if pending_marked_attempted {
+                    if let Some(pending) = self.pending_ack.as_mut() {
+                        pending.attempted = false;
+                    }
+                }
+                read_exact(backend, offsets_addr, 8).map(|data| {
+                    (
+                        u32::from_le_bytes(data[..4].try_into().unwrap()),
+                        u32::from_le_bytes(data[4..].try_into().unwrap()),
+                        false,
+                    )
+                })
+            }
+            Err(error) => {
+                if pending_marked_attempted
+                    && matches!(error, debug_core::BackendError::NotConnected)
+                {
+                    if let Some(pending) = self.pending_ack.as_mut() {
+                        pending.attempted = false;
+                    }
+                }
+                Err(error.to_string())
+            }
         };
         let (wr, rd, acknowledged) = match offsets {
             Ok(offsets) => offsets,
@@ -488,7 +513,17 @@ impl RttChannel {
         self.backlog_bytes = avail;
         self.peak_backlog_bytes = self.peak_backlog_bytes.max(avail);
         let mut frames = Vec::new();
-        let confirmed = self.pending_ack.take().filter(|pending| pending.next_rd == self.rd_off);
+        let confirmed = self.pending_ack.take().filter(|pending| {
+            if pending.next_rd == self.rd_off {
+                return true;
+            }
+            // If a foreign consumer moved RdOff strictly past our already-read
+            // [prev_rd..next_rd) block while WrOff stays ahead of RdOff, keep
+            // the bytes we already read instead of dropping them silently.
+            let advanced = (self.rd_off + size - pending.prev_rd) % size;
+            let pending_len = pending.data.len() as u32;
+            advanced > pending_len && advanced + avail < size
+        });
         let active = avail != 0 || confirmed.is_some();
         if let Some(pending) = confirmed {
             frames.extend(self.decoder.feed(&pending.data));
@@ -500,6 +535,7 @@ impl RttChannel {
                 backend.read_rtt_block(
                     u64::from(self.buf_addr) + u64::from(self.rd_off),
                     contiguous,
+                    avail as usize,
                     read_limit,
                 )
             } else {
@@ -521,7 +557,12 @@ impl RttChannel {
             // Keep at most the last group pending. Under pressure, release
             // even the final group immediately to maximize free ring space.
             if pipeline_ack && avail == seg && self.backlog_bytes < size / 2 {
-                self.pending_ack = Some(PendingRttAck { next_rd: rd, data, attempted: false });
+                self.pending_ack = Some(PendingRttAck {
+                    prev_rd: self.rd_off,
+                    next_rd: rd,
+                    data,
+                    attempted: false,
+                });
                 break;
             }
             // Release space after each delivered block, including when the
@@ -614,23 +655,38 @@ pub struct RttPoller {
     read_limit: usize,
 }
 
-/// 下行通道 WrOff 是否仍与会话基线一致。true = 外部消费者回绕（跟随），
-/// false = 目标重启（重建）。基线缺失（attach 读失败）保守按重启。
-fn down_session_matches(
-    control: &RttChannel,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionEvidence {
+    Intact,
+    Reset,
+    Inconclusive,
+}
+
+/// 下行通道 WrOff 会话证据裁决：
+/// - `Intact`：下行 WrOff 与非零会话基线一致（目标未重启，属外部回绕或本端确认）
+/// - `Reset`：下行 WrOff 与非零会话基线不符（确认目标已重启）
+/// - `Inconclusive`：无下行通道，或基线缺失/恰回绕至 0，不足以单凭下行通道判定
+fn down_session_evidence(
+    control: Option<&RttChannel>,
     expected: Option<u32>,
     backend: &mut dyn DebugBackend,
-) -> Result<bool, String> {
-    // expected 为 None 或 Some(0) 时无法与"目标重启清零控制块"区分，保守按重启处理
+) -> Result<SessionEvidence, String> {
+    let Some(control) = control else {
+        return Ok(SessionEvidence::Inconclusive);
+    };
     let Some(expected) = expected.filter(|&w| w != 0) else {
-        return Ok(false);
+        return Ok(SessionEvidence::Inconclusive);
     };
     let offsets = read_exact(backend, control.descriptor + 12, 8)?;
     let wr = u32::from_le_bytes(offsets[..4].try_into().unwrap());
     if wr >= control.buf_size {
         return Err("RTT control offsets invalid".into());
     }
-    Ok(wr == expected)
+    Ok(if wr == expected {
+        SessionEvidence::Intact
+    } else {
+        SessionEvidence::Reset
+    })
 }
 
 impl RttPoller {
@@ -729,18 +785,22 @@ impl RttPoller {
         let scope_started = Instant::now();
         self.scope.snapshot(backend, Some(self.read_limit))?;
         if self.scope.rd_zero {
-            let session_ok = match self.control.as_ref() {
-                Some(ctrl) => down_session_matches(ctrl, self.control_last_wr, backend)?,
-                // 无下行通道（旧固件）：无会话证据可查，保守按重启——
-                // 旧协议无 generation 保护，误判为外部回绕会啃一圈陈旧帧
-                None => false,
+            let evidence =
+                down_session_evidence(self.control.as_ref(), self.control_last_wr, backend)?;
+            let session_ok = match evidence {
+                SessionEvidence::Intact => true,
+                SessionEvidence::Reset => false,
+                // 若上一拍刚发出回绕到 RdOff=0 的流水线 ACK 且回执丢失，在缺乏
+                // 明确重启反证（无 EDT_CTRL 或下行 WrOff 恰回绕为 0）时按自身 ACK 落地处理；
+                // 其余场景（无在途回绕 ACK）继续保守判重启。
+                SessionEvidence::Inconclusive => self.scope.pending_wrap_ack_attempted(),
             };
             if !session_ok {
                 // 裁决发生在任何环内读取之前，无已确认数据可丢
                 self.restart = true;
                 return Err("RTT 目标已重启（RdOff 归零且下行会话证据不符），需重建会话".into());
             }
-            // 外部消费者恰好回绕到 0：跟随其游标，本轮照常排空
+            // 外部消费者恰好回绕到 0 或本端回绕 ACK 已落地：跟随其游标，本轮照常排空
             self.scope.rd_off = 0;
             self.scope.rd_zero = false;
         }
@@ -773,12 +833,9 @@ impl RttPoller {
             }
             if let Some(log) = self.log.as_mut() {
                 if log.rd_zero {
-                    let verdict = match self.control.as_ref() {
-                        Some(ctrl) => {
-                            down_session_matches(ctrl, self.control_last_wr, backend)
-                        }
-                        None => Ok(false),
-                    };
+                    let verdict =
+                        down_session_evidence(self.control.as_ref(), self.control_last_wr, backend)
+                            .map(|e| e == SessionEvidence::Intact);
                     match verdict {
                         // 证据读取失败：按日志通道软失败处理——本轮已 ACK
                         // 的示波帧必须交付，裁决推迟到下一轮日志节拍

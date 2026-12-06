@@ -31,8 +31,8 @@ const RTT_READ_SNAPSHOT: &str = concat!(
     "set rd $ack; incr bytes [expr {-$advance}]; set acknowledged 1}; ",
     "set result [list $wr $rd $acknowledged]; ",
     "set addr [expr {$buffer + $rd}]; if {$addr & 3} {return $result}; ",
-    "if {$bytes > $size - $rd} {set bytes [expr {$size - $rd}]}; ",
     "set cap $normal; if {$bytes >= $threshold} {set cap $burst}; ",
+    "if {$bytes > $size - $rd} {set bytes [expr {$size - $rd}]}; ",
     "if {$bytes > $cap} {set bytes $cap}; set words [expr {$bytes / 4}]; ",
     "while {$words > 0} {set count $block; if {$words < $count} {set count $words}; ",
     "set data [read_memory $addr 32 $count]; ",
@@ -561,7 +561,7 @@ impl DebugBackend for OpenOcdBackend {
             return Ok(None);
         }
         let word_limit = read_limit & !3;
-        let normal = 4 * word_limit;
+        let normal = (4 * word_limit).min(RTT_MAX_GROUP_BYTES);
         let burst = (8 * word_limit).min(RTT_MAX_GROUP_BYTES);
         let block = word_limit / 4;
         let requested_ack = ack.map_or(-1, i64::from);
@@ -592,9 +592,10 @@ impl DebugBackend for OpenOcdBackend {
             && *rd_off < capacity && *wr_off < capacity
             && (buffer + u64::from(*rd_off)).is_multiple_of(4)
         {
-            let available = ((*wr_off + capacity - *rd_off) % capacity).min(capacity - *rd_off) as usize;
-            let cap = if available >= RTT_BACKLOG_BYTES { burst } else { normal };
-            expected_words = available.min(cap) / 4;
+            let total_available = ((*wr_off + capacity - *rd_off) % capacity) as usize;
+            let cap = if total_available >= RTT_BACKLOG_BYTES { burst } else { normal };
+            let contiguous = total_available.min((capacity - *rd_off) as usize);
+            expected_words = contiguous.min(cap) / 4;
         }
         if data.len() != expected_words {
             return Err(BackendError::Transfer(format!(
@@ -619,6 +620,7 @@ impl DebugBackend for OpenOcdBackend {
         &mut self,
         addr: u64,
         available: usize,
+        backlog: usize,
         read_limit: usize,
     ) -> Result<Vec<u8>, BackendError> {
         if !addr.is_multiple_of(4) {
@@ -628,9 +630,9 @@ impl DebugBackend for OpenOcdBackend {
             return self.read_mmio(addr, 1, available.min(read_limit).min(prefix));
         }
         let word_limit = read_limit & !3;
-        // When the target has a backlog, amortize the Tcl round trip over more
-        // reads. Keep requests bounded to 1 KiB, even at the largest setting.
-        let group_limit = if available >= RTT_BACKLOG_BYTES { 8 } else { 4 };
+        // When the target has a backlog (evaluated across ring wrap), amortize
+        // the Tcl round trip over more reads. Keep requests bounded to 1 KiB.
+        let group_limit = if backlog.max(available) >= RTT_BACKLOG_BYTES { 8 } else { 4 };
         let word_bytes = (available & !3).min((group_limit * word_limit).min(RTT_MAX_GROUP_BYTES));
         if word_bytes == 0 {
             return self.read_mmio(addr, 1, available.min(read_limit));
@@ -650,6 +652,11 @@ impl DebugBackend for OpenOcdBackend {
         let response = self.tcl(&command)?;
         check_inband_error(&response)?;
         let words = parse_u32_tokens(&response);
+        if words.len() != response.split_whitespace().count() {
+            return Err(BackendError::Transfer(format!(
+                "Invalid RTT block data @{addr:#x}"
+            )));
+        }
         if words.len() != word_bytes / 4 {
             return Err(BackendError::Transfer(format!(
                 "RTT short read @{addr:#x}: expected {word_bytes}, got {}",
@@ -660,16 +667,34 @@ impl DebugBackend for OpenOcdBackend {
     }
 
     fn reopen_shared_rtt_transport(&mut self) -> bool {
-        if !self.attach_only || self.abandoned || self.child.is_some() || self.is_connected() {
+        if !self.is_shared() || self.abandoned || self.is_connected() {
             return false;
         }
-        if self.try_connect_tcl().is_ok()
-            && self.tcl("version").is_ok_and(|reply| reply.contains("Open On-Chip Debugger"))
+        if self.try_connect_tcl().is_err()
+            || !self.tcl("version").is_ok_and(|reply| reply.contains("Open On-Chip Debugger"))
         {
-            return true;
+            self.stream = None;
+            return false;
         }
-        self.stream = None;
-        false
+        // Re-apply silent debug level and quirk setting in case the shared
+        // OpenOCD server restarted on the same port, while preserving
+        // rtt_quirk_original so disconnect still restores the user's baseline.
+        if let Err(e) = self.tcl("debug_level -3") {
+            if e.is_fatal() {
+                self.stream = None;
+                return false;
+            }
+        }
+        if self.rtt_quirk_original == Some(false)
+            && self
+                .tcl("cmsis-dap quirk enable")
+                .and_then(|reply| check_inband_error(&reply))
+                .is_err()
+        {
+            self.stream = None;
+            return false;
+        }
+        true
     }
 
     fn read_mmio(&mut self, addr: u64, width: usize, count: usize) -> Result<Vec<u8>, BackendError> {
@@ -1619,12 +1644,63 @@ mod tests {
         let mut backend = super::OpenOcdBackend::new("unused".into(), String::new(), None, 4_000_000)
             .with_tcl_port(address.port());
         backend.try_connect_tcl().unwrap();
-        assert_eq!(backend.read_rtt_block(0x20000001, 999, 128).unwrap(), [0x10, 0x20, 0x30]);
-        assert_eq!(backend.read_rtt_block(0x20000004, 999, 128).unwrap(), [1, 2, 3, 4].repeat(128));
-        assert_eq!(backend.read_rtt_block(0x20000004, 2048, 128).unwrap(), [1, 2, 3, 4].repeat(256));
-        let short = backend.read_rtt_block(0x20000004, 999, 128).unwrap_err();
+        assert_eq!(backend.read_rtt_block(0x20000001, 999, 999, 128).unwrap(), [0x10, 0x20, 0x30]);
+        assert_eq!(backend.read_rtt_block(0x20000004, 999, 999, 128).unwrap(), [1, 2, 3, 4].repeat(128));
+        assert_eq!(backend.read_rtt_block(0x20000004, 1024, 2048, 128).unwrap(), [1, 2, 3, 4].repeat(256));
+        let short = backend.read_rtt_block(0x20000004, 999, 999, 128).unwrap_err();
         assert!(short.to_string().contains("expected 512, got 4"));
         assert!(backend.is_connected());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn rtt_block_rejects_non_numeric_tokens_and_snapshot_caps_normal_and_burst_across_wrap() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let burst_words = vec!["0x04030201"; 256].join(" ");
+            let grouped = concat!(
+                "list {*}[read_memory 0x20000004 32 32] {*}[read_memory 0x20000084 32 32] ",
+                "{*}[read_memory 0x20000104 32 32] {*}[read_memory 0x20000184 32 32]\x1a"
+            );
+            // 1. Stray non-numeric token alongside 128 words must be rejected.
+            {
+                let mut request = Vec::new();
+                reader.read_until(super::FRAME, &mut request).unwrap();
+                assert_eq!(request, grouped.as_bytes());
+                let mixed = format!("warn {}\x1a", vec!["0x04030201"; 128].join(" "));
+                stream.write_all(mixed.as_bytes()).unwrap();
+            }
+            // 2. read_limit=512 must cap normal at 1024 (not 2048 > burst=1024).
+            {
+                let mut request = Vec::new();
+                reader.read_until(super::FRAME, &mut request).unwrap();
+                let command = String::from_utf8(request).unwrap();
+                assert!(command.ends_with(" 0x2000000c 0x20001000 8192 0 128 1024 1024 2048 -1\x1a"));
+                stream.write_all("0x0 0x0 0\x1a".as_bytes()).unwrap();
+            }
+            // 3. Total ring backlog across wrap (7168 >= 2048) triggers 1024B burst
+            //    even though contiguous tail to ring end is only 1024B (< 2048).
+            {
+                let mut request = Vec::new();
+                reader.read_until(super::FRAME, &mut request).unwrap();
+                let command = String::from_utf8(request).unwrap();
+                assert!(command.ends_with(" 0x2000000c 0x20001000 8192 7168 32 512 1024 2048 -1\x1a"));
+                stream.write_all(format!("0x1800 0x1c00 0 {burst_words}\x1a").as_bytes()).unwrap();
+            }
+        });
+        let mut backend = super::OpenOcdBackend::new("unused".into(), String::new(), None, 4_000_000)
+            .with_tcl_port(address.port());
+        backend.try_connect_tcl().unwrap();
+        let bad = backend.read_rtt_block(0x20000004, 999, 999, 128).unwrap_err();
+        assert!(bad.to_string().contains("Invalid RTT block data"));
+        let empty = backend.read_rtt_snapshot(0x2000000c, 0x20001000, 8192, 0, 512, None).unwrap().unwrap();
+        assert!(empty.data.is_empty());
+        let burst = backend.read_rtt_snapshot(0x2000000c, 0x20001000, 8192, 7168, 128, None).unwrap().unwrap();
+        assert_eq!(burst.data.len(), 1024);
         worker.join().unwrap();
     }
 
@@ -1646,6 +1722,8 @@ mod tests {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             for (command, reply) in [
                 ("version\x1a", "Open On-Chip Debugger 0.12.0\x1a"),
+                ("debug_level -3\x1a", "\x1a"),
+                ("cmsis-dap quirk enable\x1a", "\x1a"),
                 ("read_memory 0x20000000 32 1\x1a", "0x04030201\x1a"),
                 ("cmsis-dap quirk disable\x1a", "\x1a"),
             ] {
@@ -1655,16 +1733,16 @@ mod tests {
                 stream.write_all(reply.as_bytes()).unwrap();
             }
         });
+        // Even without attach_only, a session reusing an external OpenOCD (child=None) is shared.
         let mut backend = super::OpenOcdBackend::new("unused".into(), String::new(), None, 4_000_000)
-            .with_attach_only(true)
             .with_tcl_port(address.port());
         backend.try_connect_tcl().unwrap();
         backend.rtt_quirk_original = Some(false);
         backend.rtt_quirk_checked = true;
-        assert!(backend.read_rtt_block(0x20000000, 4, 128).unwrap_err().is_fatal());
+        assert!(backend.read_rtt_block(0x20000000, 4, 4, 128).unwrap_err().is_fatal());
         assert!(backend.reopen_shared_rtt_transport());
         backend.configure_buffered_scope(true).unwrap();
-        assert_eq!(backend.read_rtt_block(0x20000000, 4, 128).unwrap(), [1, 2, 3, 4]);
+        assert_eq!(backend.read_rtt_block(0x20000000, 4, 4, 128).unwrap(), [1, 2, 3, 4]);
         backend.disconnect();
         worker.join().unwrap();
     }

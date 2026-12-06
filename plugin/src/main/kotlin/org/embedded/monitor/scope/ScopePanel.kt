@@ -1430,6 +1430,16 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         val targetDrops = rtt?.targetDrops ?: service.edtScopeTargetDrops
 
         actualRateLabel.text = String.format(Locale.ROOT, "%.0f Hz", actualHz)
+        val ringTip = rtt?.ring?.let {
+            String.format(
+                Locale.ROOT,
+                "RTT 环占用 %d/%d B（峰值 %d B，最大排空 %.1f ms）",
+                it.backlogBytes,
+                it.capacityBytes,
+                it.peakBacklogBytes,
+                it.maxDrainUs / 1000.0,
+            )
+        }
         if (isRtt) {
             val invalidLabel = if (rtt?.scopeOnlyCounters == false) "RTT 无效帧（含日志）" else "RTT 无效帧"
             val slowLabel = if (rtt?.scopeOnlyCounters == false) "RTT 慢排空（含日志）" else "RTT 慢排空"
@@ -1442,7 +1452,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 "IPC 样本缺口" to lost,
             ).filter { (_, n) -> n != null && n > 0 }.joinToString(" · ") { (label, n) -> "$label $n" }
             droppedLabel.foreground = JBColor.RED
-            droppedLabel.toolTipText = "RTT 慢排空指单次读取超过 25 ms。帧缺口、无效帧和采样序号缺样可能重叠。"
+            droppedLabel.toolTipText = buildString {
+                append("RTT 慢排空指单次读取超过 25 ms。帧缺口、无效帧和采样序号缺样可能重叠。")
+                if (ringTip != null) append(" ").append(ringTip)
+            }
         } else if (dropped > 0 || gaps > 0 || lost > 0 || (targetDrops ?: 0) > 0) {
             val targetPart = targetDrops?.let { " · 目标丢弃 $it" } ?: ""
             droppedLabel.text = String.format(
@@ -1452,6 +1465,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             droppedLabel.text = ""
         }
         if (!isRtt) droppedLabel.toolTipText = null
+        statusLabel.toolTipText = if (isRtt) ringTip else null
 
         val bufText = if (bufSpan > 0) String.format(Locale.ROOT, " (缓冲 %.0fHz/%.1fs)", bufHz, bufSpan) else ""
         val rateText = if (isRtt) {

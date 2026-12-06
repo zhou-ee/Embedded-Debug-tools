@@ -10,7 +10,11 @@ struct RecordedState {
     cleared_bps: Vec<u64>,
     resumes: usize,
     disconnects: usize,
+    disconnected: bool,
     can_reopen_rtt: bool,
+    reopens: usize,
+    drop_connection_at: Option<u64>,
+    read_delay: Option<Duration>,
     halted: bool,
     burst: BurstFrames,
     watch_burst: Vec<Vec<Vec<u8>>>,
@@ -37,13 +41,20 @@ impl DebugBackend for RecordingBackend {
         self.state.lock().unwrap().disconnects += 1;
     }
     fn is_connected(&self) -> bool {
-        true
+        !self.state.lock().unwrap().disconnected
     }
     fn is_shared(&self) -> bool {
         self.shared
     }
     fn reopen_shared_rtt_transport(&mut self) -> bool {
-        self.shared && self.state.lock().unwrap().can_reopen_rtt
+        let mut state = self.state.lock().unwrap();
+        if self.shared && state.can_reopen_rtt {
+            state.disconnected = false;
+            state.reopens += 1;
+            true
+        } else {
+            false
+        }
     }
     fn supports_watch_interleave(&self) -> bool {
         true
@@ -52,7 +63,19 @@ impl DebugBackend for RecordingBackend {
         self.state.lock().unwrap().scope_stops += 1;
     }
     fn read_bytes(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, BackendError> {
+        let delay = self.state.lock().unwrap().read_delay;
+        if let Some(d) = delay {
+            std::thread::sleep(d);
+        }
         let mut state = self.state.lock().unwrap();
+        if state.disconnected {
+            return Err(BackendError::NotConnected);
+        }
+        if state.drop_connection_at == Some(addr) {
+            state.drop_connection_at = None;
+            state.disconnected = true;
+            return Err(BackendError::ConnectionLost("fake drop during read".into()));
+        }
         state.reads.push((addr, len));
         let n = if state.short_read_at == Some(addr) {
             len.saturating_sub(1)
@@ -76,7 +99,14 @@ impl DebugBackend for RecordingBackend {
         _read_limit: usize,
         ack: Option<u32>,
     ) -> Result<Option<RttReadSnapshot>, BackendError> {
+        let delay = self.state.lock().unwrap().read_delay;
+        if let Some(d) = delay {
+            std::thread::sleep(d);
+        }
         let mut state = self.state.lock().unwrap();
+        if state.disconnected {
+            return Err(BackendError::NotConnected);
+        }
         if !state.rtt_ack_pipeline {
             return Ok(state.rtt_snapshot.take());
         }
@@ -2543,4 +2573,161 @@ fn disconnect_marks_user_disconnected_for_uart_session() {
     assert!(e.user_disconnected);
     assert!(e.uart_source.is_none());
     assert!(e.params.is_none());
+}
+
+#[test]
+fn rtt_lost_reply_on_pipelined_wrap_ack_recovers_without_false_restart() {
+    // 1. Inconclusive down-session evidence (no EDT_CTRL or control_last_wr == Some(0))
+    //    must not misclassify our own lost-reply wrap ACK (next_rd == 0) as a target reset.
+    let bytes = edt_frame(edt_source::TYPE_SCOPE_BATCH, 7, &[0; 12]);
+    let rd = 1024 - bytes.len() as u32;
+    let (mut backend, state) = rtt_fixture(rd, &bytes);
+    let mut poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+    assert!(poller.control.is_none());
+    {
+        let mut s = state.lock().unwrap();
+        s.rtt_ack_pipeline = true;
+        s.lose_rtt_ack_reply = Some(true); // Target writes RdOff=0, reply is lost.
+    }
+    assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+    assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+    assert!(poller.scope.read_error.is_some());
+
+    let (frames, _) = poller.poll(&mut backend).unwrap();
+    assert!(!poller.restart);
+    assert_eq!(poller.scope.rd_off, 0);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].seq, 7);
+
+    // 2. Genuine reset during lost-reply wrap ACK (EDT_CTRL WrOff cleared from 28 to 0)
+    //    must still be detected via SessionEvidence::Reset.
+    let (mut backend2, state2) = rtt_fixture(rd, &bytes);
+    {
+        let mut s = state2.lock().unwrap();
+        let ctrl_desc = 0x20000000 + 24 + 3 * 24; // first down descriptor (max_up=3)
+        put_bytes(&mut s, 0x20000200, b"EDT_CTRL\0");
+        s.words.insert(ctrl_desc, 0x20000200);
+        s.words.insert(ctrl_desc + 4, 0x20002000);
+        s.words.insert(ctrl_desc + 8, 256);
+        s.words.insert(ctrl_desc + 12, 28); // WrOff = 28 (active session)
+        s.words.insert(ctrl_desc + 16, 28);
+    }
+    let mut poller2 = edt_source::RttPoller::attach(&mut backend2, 0x20000000).unwrap();
+    assert_eq!(poller2.control_last_wr, Some(28));
+    {
+        let mut s = state2.lock().unwrap();
+        s.rtt_ack_pipeline = true;
+        s.lose_rtt_ack_reply = Some(true);
+    }
+    assert!(poller2.poll(&mut backend2).unwrap().0.is_empty());
+    assert!(poller2.poll(&mut backend2).unwrap().0.is_empty());
+    // Target resets: EDT_CTRL WrOff drops to 0.
+    state2.lock().unwrap().words.insert(0x20000000 + 24 + 3 * 24 + 12, 0);
+    let err = poller2.poll(&mut backend2).unwrap_err();
+    assert!(poller2.restart);
+    assert!(err.contains("重启"));
+}
+
+#[test]
+fn rtt_not_connected_error_does_not_burn_pending_ack_attempt() {
+    let bytes = edt_frame(edt_source::TYPE_SCOPE_BATCH, 3, &[0; 12]);
+    let next_rd = bytes.len() as u32;
+    let (mut backend, state) = rtt_fixture(0, &bytes);
+    let mut poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+    state.lock().unwrap().rtt_ack_pipeline = true;
+
+    assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+    // Socket dropped locally before Poll 2: read_rtt_snapshot must not consume attempted=true.
+    state.lock().unwrap().disconnected = true;
+    assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+    assert!(poller.scope.read_error.is_some());
+
+    // After socket reopen, the very next poll sends ack=Some(next_rd) immediately.
+    state.lock().unwrap().disconnected = false;
+    let (frames, _) = poller.poll(&mut backend).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].seq, 3);
+    assert_eq!(poller.scope.rd_off, next_rd);
+    assert_eq!(state.lock().unwrap().rtt_ack_requests, [None, Some(next_rd)]);
+}
+
+#[test]
+fn rtt_poll_error_with_dropped_shared_socket_reopens_without_destroying_poller() {
+    let bytes = edt_frame(edt_source::TYPE_SCOPE_BATCH, 9, &[0; 12]);
+    let (mut backend, state) = rtt_fixture(64, &bytes);
+    let ctrl_desc = 0x20000000 + 24 + 3 * 24;
+    {
+        let mut s = state.lock().unwrap();
+        put_bytes(&mut s, 0x20000200, b"EDT_CTRL\0");
+        s.words.insert(ctrl_desc, 0x20000200);
+        s.words.insert(ctrl_desc + 4, 0x20002000);
+        s.words.insert(ctrl_desc + 8, 256);
+        s.words.insert(ctrl_desc + 12, 28);
+        s.words.insert(ctrl_desc + 16, 28);
+    }
+    let poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+    {
+        let mut s = state.lock().unwrap();
+        // Force scope RdOff=0 so poll() queries down_session_evidence(), and drop
+        // the Tcl socket on that exact control-offset read so poll() returns Err.
+        s.words.insert(0x20000028, 0);
+        s.drop_connection_at = Some(ctrl_desc + 12);
+        s.can_reopen_rtt = true;
+    }
+    backend.shared = true;
+    let (mut e, _, events) = engine(true);
+    e.backend = Some(Box::new(backend));
+    e.scope_source_kind = 1;
+    e.scope_targets = vec![ScopeTarget { addr: 0x2000_0000, size: 4 }];
+    e.rtt_poller = Some(poller);
+
+    e.sample_scope_edt_inner();
+    assert!(e.rtt_poller.is_some(), "shared Tcl reopen must keep rtt_poller intact");
+    assert_eq!(state.lock().unwrap().reopens, 1);
+    assert_eq!(state.lock().unwrap().disconnects, 0);
+    assert!(!events.try_iter().any(|ev| matches!(ev, Event::Disconnected { .. })));
+}
+
+#[test]
+fn rtt_empty_poll_keeps_two_ms_sleep_even_after_slow_round_trip() {
+    let (mut backend, state) = rtt_fixture(0, &[]);
+    let poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+    backend.shared = true;
+    state.lock().unwrap().read_delay = Some(Duration::from_millis(4));
+
+    let (mut e, _, _) = engine(true);
+    e.backend = Some(Box::new(backend));
+    e.scope_source_kind = 1;
+    e.scope_targets = vec![ScopeTarget { addr: 0x2000_0000, size: 4 }];
+    e.rtt_poller = Some(poller);
+
+    e.sample_scope_edt_inner();
+    let now = Instant::now();
+    assert!(
+        e.next_scope > now + Duration::from_millis(1),
+        "empty RTT poll after >2ms round trip must still sleep ~2ms instead of spinning"
+    );
+}
+
+#[test]
+fn rtt_foreign_consumer_advancing_past_pending_ack_preserves_already_read_frame() {
+    let frame1 = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
+    let frame2 = edt_frame(edt_source::TYPE_SCOPE_BATCH, 2, &[0; 12]);
+    assert_eq!(frame1.len(), 20);
+    let (mut backend, state) = rtt_fixture(0, &frame1);
+    let mut poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+    state.lock().unwrap().rtt_ack_pipeline = true;
+
+    // Poll 1 reads frame1 [0..20) and defers ACK to next_rd=20.
+    assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+    // Target appends frame2 [20..40), while a foreign consumer advances RdOff to 24 (past 20).
+    {
+        let mut s = state.lock().unwrap();
+        put_bytes(&mut s, 0x20001000 + 20, &frame2);
+        s.words.insert(0x20000024, 40);
+        s.words.insert(0x20000028, 24);
+    }
+    let (frames, _) = poller.poll(&mut backend).unwrap();
+    assert_eq!(frames.len(), 1, "already-read frame1 in pending_ack must be preserved");
+    assert_eq!(frames[0].seq, 1);
 }

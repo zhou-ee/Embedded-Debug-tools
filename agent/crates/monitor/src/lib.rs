@@ -1468,13 +1468,18 @@ impl Engine {
             && Instant::now() >= self.next_edt_drops_poll
         {
             self.next_edt_drops_poll = Instant::now() + Duration::from_secs(1);
-            if let (Some(addr), Some(b)) = (self.edt_target_drops_addr, self.backend.as_mut()) {
-                if let Ok(bytes) = b.read_bytes(u64::from(addr), 4) {
-                    if bytes.len() == 4 {
-                        self.edt_target_drops =
-                            Some(u32::from_le_bytes(bytes.try_into().unwrap()));
-                    }
+            let read_res = match (self.edt_target_drops_addr, self.backend.as_mut()) {
+                (Some(addr), Some(b)) => Some(b.read_bytes(u64::from(addr), 4)),
+                _ => None,
+            };
+            match read_res {
+                Some(Ok(bytes)) if bytes.len() == 4 => {
+                    self.edt_target_drops = Some(u32::from_le_bytes(bytes.try_into().unwrap()));
                 }
+                Some(Err(err)) if err.is_fatal() => {
+                    self.on_backend_error(err);
+                }
+                _ => {}
             }
         }
     }
@@ -2266,7 +2271,9 @@ impl Engine {
             if let Some(backend) = self.backend.as_mut() {
                 if let Err(error) = backend.configure_buffered_scope(true) {
                     self.on_backend_error(error);
-                    self.next_scope = Instant::now() + Duration::from_millis(50);
+                    if !self.backend.as_ref().is_some_and(|b| b.is_connected()) {
+                        self.next_scope = Instant::now() + Duration::from_millis(50);
+                    }
                     return;
                 }
             }
@@ -2433,6 +2440,16 @@ impl Engine {
                     Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
                 return;
             }
+            // 先于清空 rtt_poller 检查后端断连：共享 OpenOCD Tcl 断连（如
+            // down_session_evidence 读超时）时，on_backend_error 需要 rtt_poller
+            // 仍在位才能原地重开 socket 并保留游标/半帧；若未能恢复，
+            // on_backend_error 自身会完整清理 rtt_poller 与会话状态。
+            if self.scope_source_kind == 1
+                && self.backend.as_ref().is_some_and(|b| !b.is_connected())
+            {
+                self.on_backend_error(BackendError::ConnectionLost(e));
+                return;
+            }
             self.rtt_poller = None;
             // 死掉的串口句柄必须丢弃才能重新 open（RTT 路径此字段本为 None）
             self.uart_source = None;
@@ -2457,21 +2474,18 @@ impl Engine {
                     + Duration::from_millis((2u64 << self.uart_fail_streak.min(10)).min(2000));
                 return;
             }
-            if self.backend.as_ref().is_some_and(|b| !b.is_connected()) {
-                    self.on_backend_error(BackendError::ConnectionLost(e));
-                    return;
-                }
-                if self.rtt_scan_fail_streak == 0 {
-                    self.emit(Event::Log {
-                        message: format!("EDT Scope Stream 轮询失败，将重建：{e}"),
-                    });
-                }
-                self.rtt_scan_fail_streak = self.rtt_scan_fail_streak.saturating_add(1);
-                self.next_scope =
-                    Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
-                return;
+            if self.rtt_scan_fail_streak == 0 {
+                self.emit(Event::Log {
+                    message: format!("EDT Scope Stream 轮询失败，将重建：{e}"),
+                });
             }
+            self.rtt_scan_fail_streak = self.rtt_scan_fail_streak.saturating_add(1);
+            self.next_scope =
+                Instant::now() + Self::fail_backoff(self.rtt_scan_fail_streak.min(6));
+            return;
+        }
         };
+        let had_frames = !frames.is_empty() || !lines.is_empty();
         for line in lines {
             if !line.is_empty() {
                 self.emit(Event::Log {
@@ -2513,7 +2527,26 @@ impl Engine {
         }
         let interval = Duration::from_millis(2);
         self.next_scope = if self.scope_source_kind == 1 {
-            poll_started + interval
+            let now = Instant::now();
+            // 仅在本轮确有数据或积压时按 poll_started 紧跟；空环/低频空闲态按
+            // now + 2ms 留出喘息间隙，避免单次 Tcl >= 2ms 时 0ms 休眠满载
+            // 抢占共享 OpenOCD 单线程事件循环。
+            let rtt_busy = had_frames
+                || self
+                    .rtt_poller
+                    .as_ref()
+                    .is_some_and(|p| p.scope.backlog_bytes > 0);
+            if rtt_busy {
+                let shared = self.backend.as_ref().is_some_and(|b| b.is_shared());
+                let floor = if shared {
+                    now + Duration::from_micros(500)
+                } else {
+                    now
+                };
+                (poll_started + interval).max(floor)
+            } else {
+                now + interval
+            }
         } else {
             Instant::now() + interval
         };
@@ -2820,12 +2853,22 @@ impl Engine {
                     .and_then(|p| p.control.clone())
                     .or_else(|| self.edt_stop_ctrl.clone());
                 if let Some(mut ctrl) = ctrl {
-                    if let Some(b) = self.backend.as_mut() {
-                        if let Ok(Some(published)) = ctrl.send_down(b.as_mut(), &frame) {
+                    let res = self
+                        .backend
+                        .as_mut()
+                        .map(|b| ctrl.send_down(b.as_mut(), &frame));
+                    match res {
+                        Some(Ok(Some(published))) => {
                             if let Some(p) = self.rtt_poller.as_mut() {
                                 p.control_last_wr = Some(published);
                             }
                         }
+                        Some(Err(error))
+                            if self.backend.as_ref().is_some_and(|b| !b.is_connected()) =>
+                        {
+                            self.on_backend_error(BackendError::ConnectionLost(error));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2911,21 +2954,28 @@ impl Engine {
             &self.edt_requested_targets(),
         );
         self.rtt_control_sent_at = Some(Instant::now());
-        if let (Some(p), Some(b)) = (&mut self.rtt_poller, &mut self.backend) {
-            match p.send_selection(b.as_mut(), &frame) {
-                Ok(true) => {
-                    if self.scope_targets.is_empty() {
-                        self.rtt_selection_dirty = false;
-                    }
-                    // 已送达的选择（无论空/非空）取代旧的停止意图——下行环
-                    // 后写的帧生效。否则切回 RTT、新配置确认后，残留重试仍
-                    // 会再发一次空选择把恢复的采样停掉。
-                    self.clear_edt_stop_state();
+        let send_res = match (&mut self.rtt_poller, &mut self.backend) {
+            (Some(p), Some(b)) => Some(p.send_selection(b.as_mut(), &frame)),
+            _ => None,
+        };
+        match send_res {
+            Some(Ok(true)) => {
+                if self.scope_targets.is_empty() {
+                    self.rtt_selection_dirty = false;
                 }
-                Ok(false) => {}
-                Err(error) => self.emit(Event::Log {
+                // 已送达的选择（无论空/非空）取代旧的停止意图——下行环
+                // 后写的帧生效。否则切回 RTT、新配置确认后，残留重试仍
+                // 会再发一次空选择把恢复的采样停掉。
+                self.clear_edt_stop_state();
+            }
+            Some(Ok(false)) | None => {}
+            Some(Err(error)) => {
+                self.emit(Event::Log {
                     message: format!("EDT Scope Stream：下行配置写入失败，将重试：{error}"),
-                }),
+                });
+                if self.backend.as_ref().is_some_and(|b| !b.is_connected()) {
+                    self.on_backend_error(BackendError::ConnectionLost(error));
+                }
             }
         }
     }

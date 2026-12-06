@@ -97,11 +97,14 @@ pub trait DebugBackend: Send {
     }
 
     /// Read a non-empty contiguous prefix of RTT ring data. Each hardware
-    /// read stays within read_limit. The caller publishes RdOff after delivery.
+    /// read stays within read_limit. `backlog` is the total unread bytes in
+    /// the ring (including across wrap) so burst grouping activates near the
+    /// end of the buffer too. The caller publishes RdOff after delivery.
     fn read_rtt_block(
         &mut self,
         addr: u64,
         available: usize,
+        _backlog: usize,
         read_limit: usize,
     ) -> Result<Vec<u8>, BackendError> {
         let len = available.min(read_limit);

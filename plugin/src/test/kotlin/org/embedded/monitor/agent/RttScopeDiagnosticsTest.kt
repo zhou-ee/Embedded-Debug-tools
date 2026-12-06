@@ -13,7 +13,8 @@ class RttScopeDiagnosticsTest {
         val payload = JsonParser.parseString("""{
             "scopeSourceKind":1,"scopeBindingGeneration":12,"edtRequestedRateHz":500,"edtConfirmedRateHz":200,
             "edtBadFrames":90,"edtScopeBadFrames":3,"edtScopeSlowDrains":2,"edtSamplesLost":8,"edtFramesLost":5,
-            "edtScopeTargetDrops":4
+            "edtScopeTargetDrops":4,
+            "edtScopeRttRing":{"backlogBytes":128,"peakBacklogBytes":1024,"capacityBytes":8192,"maxDrainUs":4200}
         }""").asJsonObject
         val report = checkNotNull(RttScopeDiagnostics.from(payload, 500.0, 12))
         assertEquals(200.0, report.confirmedRateHz)
@@ -23,6 +24,7 @@ class RttScopeDiagnosticsTest {
         assertEquals(5, report.frameGaps)
         assertEquals(4L, report.targetDrops)
         assertTrue(report.scopeOnlyCounters)
+        assertEquals(RttRingDiagnostics(128, 1024, 8192, 4200), report.ring)
         assertNull(RttScopeDiagnostics.from(payload, 200.0, 12)?.confirmedRateHz)
         assertNull(RttScopeDiagnostics.from(payload, 500.0, 13))
         payload.addProperty("scopeSourceKind", 2)
@@ -39,5 +41,6 @@ class RttScopeDiagnosticsTest {
         assertEquals(500.0, report.confirmedRateHz)
         assertEquals(4, report.invalidFrames)
         assertFalse(report.scopeOnlyCounters)
+        assertNull(report.ring)
     }
 }
