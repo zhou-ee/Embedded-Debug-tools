@@ -1,13 +1,20 @@
 package org.embedded.monitor.settings
 
 import com.intellij.execution.RunManager
+import com.intellij.icons.AllIcons
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
+import com.intellij.util.ui.JBUI
 import org.embedded.monitor.agent.AgentService
 import org.embedded.monitor.agent.ConnectionDiagnostics
+import org.embedded.monitor.ui.MonitorUiTokens
 import java.awt.BorderLayout
+import java.awt.FlowLayout
+import java.awt.Font
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
 import java.util.Locale
 import javax.swing.JButton
 import javax.swing.JPanel
@@ -15,13 +22,20 @@ import javax.swing.SwingUtilities
 
 internal class ConnectionDiagnosticsDialog(private val project: Project) : DialogWrapper(project) {
     private val service = AgentService.getInstance(project)
-    private val report = JBTextArea(16, 66).apply {
+    private val report = JBTextArea(16, 68).apply {
         isEditable = false
         lineWrap = true
         wrapStyleWord = true
+        font = MonitorUiTokens.monoFont(Font.PLAIN, 11.5f)
+        border = JBUI.Borders.empty(6)
         getAccessibleContext().accessibleName = "嵌入式连接和固件详情"
     }
-    private val refresh = JButton("刷新状态与探针")
+    private val refresh = JButton("刷新状态与探针", AllIcons.Actions.Refresh)
+    private val copy = JButton("复制报告", AllIcons.Actions.Copy).apply {
+        addActionListener {
+            Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(report.text), null)
+        }
+    }
 
     init {
         title = "嵌入式连接诊断"
@@ -33,9 +47,12 @@ internal class ConnectionDiagnosticsDialog(private val project: Project) : Dialo
 
     override fun createActions() = arrayOf(okAction)
 
-    override fun createCenterPanel() = JPanel(BorderLayout()).apply {
+    override fun createCenterPanel() = JPanel(BorderLayout(0, JBUI.scale(6))).apply {
         add(JBScrollPane(report), BorderLayout.CENTER)
-        add(refresh, BorderLayout.SOUTH)
+        add(JPanel(FlowLayout(FlowLayout.LEADING, JBUI.scale(6), 0)).apply {
+            add(refresh)
+            add(copy)
+        }, BorderLayout.SOUTH)
     }
 
     private fun refresh() {

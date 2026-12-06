@@ -8,10 +8,13 @@ import java.awt.Color
 import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.Font
+import java.awt.FontMetrics
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.Rectangle
 import java.awt.RenderingHints
+import java.awt.event.ActionEvent
+import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.event.MouseWheelEvent
@@ -19,10 +22,12 @@ import java.awt.geom.Path2D
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Locale
+import javax.swing.AbstractAction
 import javax.swing.BorderFactory
 import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
+import javax.swing.KeyStroke
 import javax.swing.Timer
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -33,6 +38,7 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.round
 import org.embedded.monitor.mcp.ScopeMcpBounds
+import org.embedded.monitor.ui.MonitorUiTokens
 
 /** 悬停游标读数：时间戳、相对时间差、各可见变量在光标处的值，以及游标测距信息。 */
 data class HoverState(
@@ -89,6 +95,9 @@ class ScopeWaveformPanel : JPanel() {
 
     // 交互拖拽状态
     private var isDragging: Boolean = false
+    private var dragStartX: Int = 0
+    private var dragStartY: Int = 0
+    private var verticalPanUnlocked: Boolean = false
     private var lastMouseX: Int = 0
     private var lastMouseY: Int = 0
     private var hoverX: Int = -1
@@ -210,6 +219,9 @@ class ScopeWaveformPanel : JPanel() {
     var onRequestSetValuePerDiv: (() -> Unit)? = null
     var onRequestClearData: (() -> Unit)? = null
     var onRequestExportCsv: (() -> Unit)? = null
+    var onTogglePauseRequest: (() -> Unit)? = null
+    var onGridChange: ((Boolean) -> Unit)? = null
+    var onClearTimeSelectionRequest: (() -> Unit)? = null
 
     /** 是否在画布内部左上角绘制图例（底部已有高交互通道栏时默认关闭以节省空间）。 */
     var showInCanvasLegend: Boolean = false
@@ -245,24 +257,30 @@ class ScopeWaveformPanel : JPanel() {
         super.removeNotify()
     }
 
-    private val marginLeft = 68
-    private val marginTop = 20
-    private val marginRight = 18
-    private val marginBottom = 30
+    private val marginLeft get() = JBUI.scale(68)
+    private val marginTop get() = JBUI.scale(20)
+    private val marginRight get() = JBUI.scale(18)
+    private val marginBottom get() = JBUI.scale(30)
 
-    /** 网格分格数（Y 方向 8 格，X 方向 10 格，示波器标准分格）。 */
+    /** 网格分格数（Y 方向标准 8 格，X 方向 10 格，示波器标准分格）。 */
     val H_DIVS = 8
     val V_DIVS = 10
 
     init {
         background = JBColor.background()
         border = BorderFactory.createLineBorder(JBColor.border())
-        preferredSize = Dimension(640, 360)
+        preferredSize = Dimension(JBUI.scale(640), JBUI.scale(360))
         isFocusable = true
+        installKeyboardShortcuts()
         val mouse = object : MouseAdapter() {
             override fun mousePressed(e: MouseEvent) {
                 onPlotActivated?.invoke()
+                if (e.isPopupTrigger) {
+                    buildContextMenu(e.x, e.y).show(this@ScopeWaveformPanel, e.x, e.y)
+                    return
+                }
                 if (e.button == MouseEvent.BUTTON1) {
+                    requestFocusInWindow()
                     if (e.isShiftDown && variableXAxis == null && onTimeSelection != null && plotW() > 0 &&
                         e.x in marginLeft..(marginLeft + plotW()) && e.y in marginTop..(marginTop + plotH())) {
                         setFollowLatest(false)
@@ -275,11 +293,12 @@ class ScopeWaveformPanel : JPanel() {
                         return
                     }
                     isDragging = true
+                    dragStartX = e.x
+                    dragStartY = e.y
+                    verticalPanUnlocked = !autoRange
                     lastMouseX = e.x
                     lastMouseY = e.y
                     cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
-                } else if (e.button == MouseEvent.BUTTON3) {
-                    buildContextMenu(e.x, e.y).show(this@ScopeWaveformPanel, e.x, e.y)
                 }
             }
 
@@ -313,16 +332,23 @@ class ScopeWaveformPanel : JPanel() {
                     onHorizontalChange?.invoke()
                 }
 
-                // Y 轴拖拽：平移数值视窗，自动关闭 autoRange
+                // Y 轴拖拽：在 autoRange 模式下增加垂直死区与主轴角判定，避免横向回看时手抖误关自动量程
                 if (abs(dy) > 0 && plotH > 0) {
-                    if (autoRange) {
-                        autoRange = false
-                        onAutoRangeChange?.invoke(false)
+                    val totalDx = abs(e.x - dragStartX)
+                    val totalDy = abs(e.y - dragStartY)
+                    if (!verticalPanUnlocked && totalDy >= JBUI.scale(8) && totalDy > totalDx * 0.65) {
+                        verticalPanUnlocked = true
                     }
-                    val rangeY = yMax - yMin
-                    val dv = (dy.toDouble() / plotH) * rangeY
-                    yMin += dv
-                    yMax += dv
+                    if (verticalPanUnlocked) {
+                        if (autoRange) {
+                            autoRange = false
+                            onAutoRangeChange?.invoke(false)
+                        }
+                        val rangeY = yMax - yMin
+                        val dv = (dy.toDouble() / plotH) * rangeY
+                        yMin += dv
+                        yMax += dv
+                    }
                 }
 
                 lastMouseX = e.x
@@ -335,6 +361,10 @@ class ScopeWaveformPanel : JPanel() {
             }
 
             override fun mouseReleased(e: MouseEvent) {
+                if (e.isPopupTrigger) {
+                    buildContextMenu(e.x, e.y).show(this@ScopeWaveformPanel, e.x, e.y)
+                    return
+                }
                 if (e.button == MouseEvent.BUTTON1) {
                     val selected = rangeDraft
                     if (dragAnchorNs != null) {
@@ -676,10 +706,85 @@ class ScopeWaveformPanel : JPanel() {
         return menu
     }
 
-    private fun isDark(): Boolean {
-        val bg = JBColor.background()
-        return (0.299 * bg.red + 0.587 * bg.green + 0.114 * bg.blue) < 128.0
+    private fun installKeyboardShortcuts() {
+        fun bind(keyStroke: KeyStroke, id: String, action: () -> Unit) {
+            getInputMap(WHEN_FOCUSED).put(keyStroke, id)
+            actionMap.put(id, object : AbstractAction() {
+                override fun actionPerformed(e: ActionEvent?) = action()
+            })
+        }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, 0), "scope.togglePause") {
+            onTogglePauseRequest?.invoke() ?: setPaused(!isPaused)
+        }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "scope.clearOverlay") {
+            clearCursorsOrSelection()
+        }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_R, 0), "scope.resetView") { resetView() }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_HOME, 0), "scope.returnLive") { resetView() }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_G, 0), "scope.toggleGrid") {
+            showGrid = !showGrid
+            onGridChange?.invoke(showGrid)
+        }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_EQUALS, 0), "scope.zoomInEq") { zoomHorizontal(0.8) }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_ADD, 0), "scope.zoomInAdd") { zoomHorizontal(0.8) }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_MINUS, 0), "scope.zoomOutMin") { zoomHorizontal(1.25) }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_SUBTRACT, 0), "scope.zoomOutSub") { zoomHorizontal(1.25) }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_LEFT, 0), "scope.panLeft") { panHorizontal(-0.15) }
+        bind(KeyStroke.getKeyStroke(KeyEvent.VK_RIGHT, 0), "scope.panRight") { panHorizontal(0.15) }
     }
+
+    internal fun clearCursorsOrSelection() {
+        var changed = false
+        if (pinnedCursorTimeSec != null) {
+            pinnedCursorTimeSec = null
+            onHorizontalChange?.invoke()
+            onHoverPositionChange?.invoke()
+            changed = true
+        }
+        if (timeSelection != null || rangeDraft != null) {
+            cancelTimeSelectionDrag()
+            timeSelection = null
+            onClearTimeSelectionRequest?.invoke()
+            changed = true
+        }
+        if (changed) needsRepaint = true
+    }
+
+    internal fun zoomHorizontal(factor: Double) {
+        val (t0, t1) = timeRange()
+        val pivotT = (t0 + t1) * 0.5
+        val newSpan = setHorizontalSpan(horizontalSpan() * factor)
+        if (!followLatest) {
+            viewEndSec = pivotT + 0.5 * newSpan
+            val minEnd = earliestTimeSec() + newSpan * 0.05
+            val maxEnd = latestTimeSec()
+            viewEndSec = viewEndSec.coerceIn(minEnd, max(minEnd, maxEnd))
+        }
+        onHorizontalChange?.invoke()
+        if (hoverX >= 0) onCursorChange?.invoke(buildHoverState(hoverX, hoverY))
+        onHoverPositionChange?.invoke()
+        needsRepaint = true
+    }
+
+    internal fun panHorizontal(fraction: Double) {
+        val span = horizontalSpan()
+        if (followLatest) {
+            viewEndSec = timeRange().second
+            if (variableXAxis != null) variableSpan = span
+            followLatest = false
+            onFollowChange?.invoke(false)
+        }
+        viewEndSec += span * fraction
+        val minEnd = earliestTimeSec() + span * 0.05
+        val maxEnd = latestTimeSec()
+        viewEndSec = viewEndSec.coerceIn(minEnd, max(minEnd, maxEnd))
+        onHorizontalChange?.invoke()
+        if (hoverX >= 0) onCursorChange?.invoke(buildHoverState(hoverX, hoverY))
+        onHoverPositionChange?.invoke()
+        needsRepaint = true
+    }
+
+    private fun isDark(): Boolean = MonitorUiTokens.isDarkTheme()
 
     /** 查找具有最多有效样本的参考通道。 */
     fun referenceSeries(): List<ScopeSample>? =
@@ -732,10 +837,10 @@ class ScopeWaveformPanel : JPanel() {
     }
 
     private fun labelFont(style: Int, sizePt: Float): Font =
-        JBFont.label().deriveFont(style, JBUI.scale(sizePt.toInt()).toFloat())
+        MonitorUiTokens.labelFont(style, sizePt)
 
     private fun monoFont(style: Int, sizePt: Float): Font =
-        Font("Consolas", style, JBUI.scale(sizePt.toInt()))
+        MonitorUiTokens.monoFont(style, sizePt)
 
     /**
      * 当前可见时间区间 [t0, t1]（秒）。
@@ -1038,8 +1143,30 @@ class ScopeWaveformPanel : JPanel() {
                     if (to >= from) {
                         val start = xOf(from).toInt()
                         val end = xOf(to).toInt()
-                        g2.color = JBColor(Color(38, 112, 188, 48), Color(103, 180, 246, 54))
-                        g2.fillRect(start, marginTop, (end - start).coerceAtLeast(1), plotH)
+                        val selW = (end - start).coerceAtLeast(1)
+                        g2.color = MonitorUiTokens.selectionFill(dark)
+                        g2.fillRect(start, marginTop, selW, plotH)
+                        g2.color = MonitorUiTokens.selectionBorder(dark)
+                        g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1f))
+                        g2.drawLine(start, marginTop, start, marginTop + plotH)
+                        if (end > start) g2.drawLine(end, marginTop, end, marginTop + plotH)
+                        val durSec = (selection.toNs - selection.fromNs) / 1e9
+                        val selLabel = String.format(Locale.ROOT, "%.3fs - %.3fs (%.3fs)", selection.fromNs / 1e9, selection.toNs / 1e9, durSec)
+                        g2.font = labelFont(Font.BOLD, 9.5f)
+                        val sfm = g2.fontMetrics
+                        val padH = JBUI.scale(8)
+                        val pillW = sfm.stringWidth(selLabel) + padH
+                        val pillH = sfm.height + JBUI.scale(4)
+                        if (plotW >= pillW + JBUI.scale(8)) {
+                            val pillX = ((start + end) / 2 - pillW / 2).coerceIn(marginLeft + JBUI.scale(2), max(marginLeft + JBUI.scale(2), marginLeft + plotW - pillW - JBUI.scale(2)))
+                            val pillY = marginTop + JBUI.scale(3)
+                            g2.color = MonitorUiTokens.pillBackground(dark)
+                            g2.fillRoundRect(pillX, pillY, pillW, pillH, JBUI.scale(4), JBUI.scale(4))
+                            g2.color = MonitorUiTokens.selectionBorder(dark)
+                            g2.drawRoundRect(pillX, pillY, pillW, pillH, JBUI.scale(4), JBUI.scale(4))
+                            g2.color = MonitorUiTokens.hudPrimaryText(dark)
+                            g2.drawString(selLabel, pillX + padH / 2, pillY + sfm.ascent + JBUI.scale(2))
+                        }
                     }
                 }
                 for (event in timelineEvents) {
@@ -1049,28 +1176,30 @@ class ScopeWaveformPanel : JPanel() {
                     val x = xOf(time).toInt()
                     val selected = anchor == focusedTimelineNs
                     g2.color = if (event.kind == ScopeEventKind.FAULT) JBColor(0xBC3131, 0xFF7770) else JBColor(0x125B93, 0x70B8F0)
-                    g2.stroke = BasicStroke(if (selected) 2f else 1f)
+                    g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(if (selected) 2f else 1f))
                     g2.drawLine(x, marginTop, x, if (selected) height - marginBottom else marginTop + JBUI.scale(9))
                 }
             }
 
-            // --- Y 网格与刻度数值 ---
+            // --- Y 网格与刻度数值（按高度自适应分格密度，避免矮分屏下标签重叠）---
+            val yDivs = max(2, min(H_DIVS, plotH / JBUI.scale(28).coerceAtLeast(1)))
+            val tickLen = JBUI.scale(3)
             g2.font = monoFont(Font.PLAIN, 9f)
-            for (i in 0..H_DIVS) {
-                val yPos = marginTop + (i * plotH / H_DIVS.toDouble())
-                val value = yMax - (i * rangeY / H_DIVS)
+            for (i in 0..yDivs) {
+                val yPos = marginTop + (i * plotH / yDivs.toDouble())
+                val value = yMax - (i * rangeY / yDivs)
                 if (showGrid) {
-                    g2.color = if (i == 0 || i == H_DIVS) gridColor else minorGrid
+                    g2.color = if (i == 0 || i == yDivs) gridColor else minorGrid
                     g2.stroke = BasicStroke(1f)
                     g2.drawLine(marginLeft, yPos.toInt(), width - marginRight, yPos.toInt())
                 } else {
-                    // 网格关闭时，绘制左侧 3px 刻度短线
+                    // 网格关闭时，绘制左侧刻度短线
                     g2.color = axisColor
                     g2.stroke = BasicStroke(1f)
-                    g2.drawLine(marginLeft - 3, yPos.toInt(), marginLeft, yPos.toInt())
+                    g2.drawLine(marginLeft - tickLen, yPos.toInt(), marginLeft, yPos.toInt())
                 }
                 g2.color = textColor
-                drawRightAligned(g2, formatNum(value), marginLeft - 8, yPos.toInt())
+                drawRightAligned(g2, formatNum(value), marginLeft - JBUI.scale(8), yPos.toInt())
             }
 
             // --- X 网格与自适应时间小数位数 ---
@@ -1079,6 +1208,7 @@ class ScopeWaveformPanel : JPanel() {
 
             g2.font = monoFont(Font.PLAIN, 9f)
             var labelEnd = Double.NEGATIVE_INFINITY
+            val minLabelGap = JBUI.scale(8).toDouble()
             for (i in 0..V_DIVS) {
                 val xPos = marginLeft + (i * plotW / V_DIVS.toDouble())
                 if (showGrid) {
@@ -1086,17 +1216,17 @@ class ScopeWaveformPanel : JPanel() {
                     g2.stroke = BasicStroke(1f)
                     g2.drawLine(xPos.toInt(), marginTop, xPos.toInt(), height - marginBottom)
                 } else {
-                    // 网格关闭时，绘制底部 3px 刻度短线
+                    // 网格关闭时，绘制底部刻度短线
                     g2.color = axisColor
                     g2.stroke = BasicStroke(1f)
-                    g2.drawLine(xPos.toInt(), height - marginBottom, xPos.toInt(), height - marginBottom + 3)
+                    g2.drawLine(xPos.toInt(), height - marginBottom, xPos.toInt(), height - marginBottom + tickLen)
                 }
                 val tVal = t0 + i * stepSec
                 g2.color = textColor
                 val text = formatPosition(tVal, decimals)
                 val halfWidth = g2.fontMetrics.stringWidth(text) / 2.0
-                if (variableXAxis == null || xPos - halfWidth >= labelEnd + 8.0) {
-                    drawCentered(g2, text, xPos.toInt(), height - marginBottom + 14)
+                if (xPos - halfWidth >= labelEnd + minLabelGap) {
+                    drawCentered(g2, text, xPos.toInt(), height - marginBottom + g2.fontMetrics.ascent + JBUI.scale(4))
                     labelEnd = xPos + halfWidth
                 }
             }
@@ -1133,33 +1263,39 @@ class ScopeWaveformPanel : JPanel() {
             // --- 游标 A（测距标记线）---
             drawPinnedCursorA(g2, t0, t1, plotW, plotH, dark, ::xOf)
 
-            // --- 悬停十字线与游标浮层 ---
-            drawHoverOverlay(g2, t0, t1, plotW, plotH, dark, visibleVars, ::yOf)
-            linkedCursor?.takeIf { it in t0..t1 }?.let { x ->
-                val pixel = xOf(x).toInt()
-                g2.color = if (dark) Color(255, 200, 60, 150) else Color(180, 120, 20, 160)
-                g2.stroke = BasicStroke(1f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_BEVEL, 0f, floatArrayOf(4f, 4f), 0f)
-                g2.drawLine(pixel, marginTop, pixel, marginTop + plotH)
-                val readings = readingsAt(x)
-                for (variable in visibleVars) {
-                    val value = readings[variable.channelId]?.atHover ?: continue
-                    val y = yOf(value.toDouble()).toInt()
-                    if (y !in marginTop..(marginTop + plotH)) continue
-                    g2.color = ScopePalette.colorForVar(variable)
-                    g2.fillOval(pixel - 3, y - 3, 6, 6)
-                }
-            }
-
-            // --- 通道图例（大窗体开启时自绘；默认由底部紧凑通道芯片栏承载）---
-            if (showInCanvasLegend && plotW > 450 && plotH > 240) {
-                drawLegend(g2, visibleVars, dark)
-            }
-
-            // --- 状态胶囊 & “返回实时” 交互按钮 ---
+            // --- 状态胶囊 & “返回实时” 交互按钮（先计算 returnToLiveBounds，方便 HUD 自动避让）---
             if (showPlotStatus) {
                 drawStatusPill(g2, dark, textColor, plotW)
                 drawReturnToLiveButton(g2, dark, plotW)
             } else returnToLiveBounds = null
+
+            // --- 悬停十字线与游标浮层 ---
+            drawHoverOverlay(g2, t0, t1, plotW, plotH, dark, visibleVars, ::yOf)
+            linkedCursor?.takeIf { it in t0..t1 }?.let { x ->
+                val pixel = xOf(x).toInt()
+                val dash = MonitorUiTokens.scaleFloat(4f)
+                g2.color = MonitorUiTokens.crosshairColor(dark)
+                g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1f), BasicStroke.CAP_BUTT, BasicStroke.JOIN_BEVEL, 0f, floatArrayOf(dash, dash), 0f)
+                g2.drawLine(pixel, marginTop, pixel, marginTop + plotH)
+                val readings = readingsAt(x)
+                val dotR = JBUI.scale(3)
+                val dotD = dotR * 2
+                for (variable in visibleVars) {
+                    val value = readings[variable.channelId]?.atHover ?: continue
+                    val y = yOf(value.toDouble()).toInt()
+                    if (y !in marginTop..(marginTop + plotH)) continue
+                    g2.color = MonitorUiTokens.channelColor(variable, dark)
+                    g2.fillOval(pixel - dotR, y - dotR, dotD, dotD)
+                    g2.color = MonitorUiTokens.cursorDotHalo(dark)
+                    g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1f))
+                    g2.drawOval(pixel - dotR, y - dotR, dotD, dotD)
+                }
+            }
+
+            // --- 通道图例（大窗体开启时自绘；默认由底部紧凑通道芯片栏承载）---
+            if (showInCanvasLegend && plotW > JBUI.scale(450) && plotH > JBUI.scale(240)) {
+                drawLegend(g2, visibleVars, dark)
+            }
 
         } finally {
             g2.dispose()
@@ -1175,8 +1311,7 @@ class ScopeWaveformPanel : JPanel() {
             DisplayMode.SMOOTH -> 2
             else -> 1
         }
-        val color = ScopePalette.colorForVar(variable)
-        g.color = if (dark) color else color.darker()
+        g.color = MonitorUiTokens.channelColor(variable, dark)
         g.stroke = BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
         val path = Path2D.Double()
         var previousX = Double.NaN
@@ -1240,8 +1375,7 @@ class ScopeWaveformPanel : JPanel() {
         if (n <= 0) return
 
         val step = max(1, n / (plotW * 2))
-        var baseColor = ScopePalette.colorForVar(variable)
-        if (!dark) baseColor = baseColor.darker()
+        val baseColor = MonitorUiTokens.channelColor(variable, dark)
 
         if (displayMode == DisplayMode.SCATTER) {
             // 散点仅绘制真实有限采样点，绝不用 forEachHeld 在缺样/空档区伪造点
@@ -1335,11 +1469,11 @@ class ScopeWaveformPanel : JPanel() {
 
         if (dark && step <= 2 && displayMode != DisplayMode.SCATTER) {
             g2.color = Color(baseColor.red, baseColor.green, baseColor.blue, 38)
-            g2.stroke = BasicStroke(3.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+            g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(3.2f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
             g2.draw(path)
         }
         g2.color = baseColor
-        g2.stroke = BasicStroke(1.3f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+        g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1.3f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
         g2.draw(path)
     }
 
@@ -1355,22 +1489,26 @@ class ScopeWaveformPanel : JPanel() {
         val tA = pinnedCursorTimeSec ?: return
         if (tA < t0 || tA > t1) return
         val xA = xOf(tA)
-        g2.color = if (dark) Color(0x00, 0xE5, 0xFF, 200) else Color(0x00, 0x88, 0xAA, 220)
-        g2.stroke = BasicStroke(1.2f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_BEVEL, 0f, floatArrayOf(5f, 3f), 0f)
+        val dashA = MonitorUiTokens.scaleFloat(5f)
+        val dashB = MonitorUiTokens.scaleFloat(3f)
+        g2.color = MonitorUiTokens.cursorLineColor(dark)
+        g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1.2f), BasicStroke.CAP_BUTT, BasicStroke.JOIN_BEVEL, 0f, floatArrayOf(dashA, dashB), 0f)
         g2.drawLine(xA.toInt(), marginTop, xA.toInt(), marginTop + plotH)
 
         // 标签 A
         g2.font = labelFont(Font.BOLD, 10f)
         val pillText = "Cursor A: ${formatPosition(tA)}"
         val fm = g2.fontMetrics
-        val pw = fm.stringWidth(pillText) + 8
+        val padH = JBUI.scale(8)
+        val pw = fm.stringWidth(pillText) + padH
+        val ph = fm.height + JBUI.scale(4)
         val minX = marginLeft
         val maxX = max(marginLeft, marginLeft + plotW - pw)
         val px = (xA - pw / 2).toInt().coerceIn(minX, maxX)
-        g2.color = if (dark) Color(0, 0, 0, 180) else Color(255, 255, 255, 210)
-        g2.fillRoundRect(px, marginTop + 2, pw, 16, 4, 4)
-        g2.color = if (dark) Color(0x00, 0xE5, 0xFF) else Color(0x00, 0x88, 0xAA)
-        g2.drawString(pillText, px + 4, marginTop + 14)
+        g2.color = MonitorUiTokens.pillBackground(dark)
+        g2.fillRoundRect(px, marginTop + JBUI.scale(2), pw, ph, JBUI.scale(4), JBUI.scale(4))
+        g2.color = MonitorUiTokens.hudCursorAText(dark)
+        g2.drawString(pillText, px + padH / 2, marginTop + JBUI.scale(2) + fm.ascent + JBUI.scale(2))
     }
 
     private fun drawHoverOverlay(
@@ -1388,26 +1526,44 @@ class ScopeWaveformPanel : JPanel() {
         val readings = readingsAt(tHover)
 
         // 十字线
-        val crossColor = if (dark) Color(255, 200, 60, 150) else Color(180, 120, 20, 160)
+        val crossColor = MonitorUiTokens.crosshairColor(dark)
+        val dash = MonitorUiTokens.scaleFloat(4f)
         g2.color = crossColor
-        g2.stroke = BasicStroke(1f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_BEVEL, 0f, floatArrayOf(4f, 4f), 0f)
+        g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1f), BasicStroke.CAP_BUTT, BasicStroke.JOIN_BEVEL, 0f, floatArrayOf(dash, dash), 0f)
         g2.drawLine(hoverX, marginTop, hoverX, marginTop + plotH)
         g2.drawLine(marginLeft, hoverY, marginLeft + plotW, hoverY)
 
         // 各通道取样点高亮圆点
+        val dotR = JBUI.scale(3)
+        val dotD = dotR * 2
+        g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1f))
         for (variable in visibleVars) {
             val valF = readings[variable.channelId]?.atHover ?: continue
             val sy = yOf(valF.toDouble())
             if (sy >= marginTop && sy <= marginTop + plotH) {
-                g2.color = ScopePalette.colorForVar(variable)
-                g2.fillOval(hoverX - 3, sy.toInt() - 3, 6, 6)
-                g2.color = Color.WHITE
-                g2.drawOval(hoverX - 3, sy.toInt() - 3, 6, 6)
+                g2.color = MonitorUiTokens.channelColor(variable, dark)
+                g2.fillOval(hoverX - dotR, sy.toInt() - dotR, dotD, dotD)
+                g2.color = MonitorUiTokens.cursorDotHalo(dark)
+                g2.drawOval(hoverX - dotR, sy.toInt() - dotR, dotD, dotD)
             }
         }
 
         // 浮动数值 HUD 卡片（支持测距 dt、频率与各通道 dV）
         drawHoverTipCard(g2, tHover, plotW, plotH, dark, visibleVars, readings)
+    }
+
+    private fun truncateToWidth(text: String, fm: FontMetrics, maxW: Int): String {
+        if (maxW <= 0 || fm.stringWidth(text) <= maxW) return text
+        val ellipsis = "..."
+        val ellipsisW = fm.stringWidth(ellipsis)
+        if (ellipsisW >= maxW) return ""
+        var lo = 0
+        var hi = text.length
+        while (lo < hi) {
+            val mid = (lo + hi + 1) ushr 1
+            if (fm.stringWidth(text.substring(0, mid)) + ellipsisW <= maxW) lo = mid else hi = mid - 1
+        }
+        return text.substring(0, lo) + ellipsis
     }
 
     private fun drawHoverTipCard(
@@ -1425,24 +1581,24 @@ class ScopeWaveformPanel : JPanel() {
         if (tA != null) {
             val dt = tHover - tA
             val freq = if (abs(dt) > 1e-9) 1.0 / abs(dt) else 0.0
-            lines.add(TipLine("Cursor A: ${formatPosition(tA)}", Color(0x00, 0xE5, 0xFF)))
-            lines.add(TipLine("Cursor B: ${formatPosition(tHover)}", Color(0xFF, 0xCB, 0x6B)))
-            val distance = if (variableXAxis != null) "ΔX = ${formatDelta(dt)}"
+            lines.add(TipLine("Cursor A: ${formatPosition(tA)}", MonitorUiTokens.hudCursorAText(dark)))
+            lines.add(TipLine("Cursor B: ${formatPosition(tHover)}", MonitorUiTokens.hudCursorBText(dark)))
+            val distance = if (variableXAxis != null) "dX = ${formatDelta(dt)}"
                 else String.format(Locale.ROOT, "dt = %+.4fs  (f = %.1f Hz)", dt, freq)
-            lines.add(TipLine(distance, Color(0xFF, 0xFF, 0x80)))
+            lines.add(TipLine(distance, MonitorUiTokens.hudDeltaText(dark)))
             for (v in visibleVars) {
                 val (valB, valA) = readings[v.channelId] ?: continue
-                val color = ScopePalette.colorForVar(v)
+                val color = MonitorUiTokens.channelColor(v, dark)
                 val valStr = if (valB != null) formatValue(valB) else "-"
                 val deltaStr = if (valA != null && valB != null) String.format(Locale.ROOT, " [d%+.4f]", valB - valA) else ""
                 lines.add(TipLine("${v.name}: $valStr$deltaStr", color))
             }
         } else {
             val name = variableXAxis?.channel?.name ?: "t"
-            lines.add(TipLine("$name = ${formatPosition(tHover)}", if (dark) Color(0xD0, 0xD7, 0xDE) else Color(0x33, 0x3D, 0x47)))
+            lines.add(TipLine("$name = ${formatPosition(tHover)}", MonitorUiTokens.hudPrimaryText(dark)))
             for (v in visibleVars) {
                 val valB = (readings[v.channelId] ?: continue).atHover
-                val color = ScopePalette.colorForVar(v)
+                val color = MonitorUiTokens.channelColor(v, dark)
                 val valStr = if (valB != null) formatValue(valB) else "-"
                 lines.add(TipLine("${v.name}: $valStr", color))
             }
@@ -1450,31 +1606,53 @@ class ScopeWaveformPanel : JPanel() {
 
         g2.font = labelFont(Font.PLAIN, 11f)
         val fm = g2.fontMetrics
-        val boxW = min(lines.maxOfOrNull { fm.stringWidth(it.text) }?.plus(24) ?: 130, 360)
-        val lineH = fm.height + 3
-        val boxH = 14 + lines.size * lineH
+        val padX = JBUI.scale(10)
+        val padY = JBUI.scale(6)
+        val maxAllowedW = max(JBUI.scale(120), min(JBUI.scale(380), plotW - JBUI.scale(12)))
+        val rawMaxLineW = lines.maxOfOrNull { fm.stringWidth(it.text) } ?: JBUI.scale(100)
+        val boxW = min(rawMaxLineW + padX * 2, maxAllowedW)
+        val maxTextW = max(1, boxW - padX * 2)
+        val lineH = fm.height + JBUI.scale(3)
+        val boxH = padY * 2 + lines.size * lineH
 
-        var tipX = hoverX + 16
-        var tipY = hoverY + 16
-        if (tipX + boxW > marginLeft + plotW) tipX = hoverX - boxW - 16
-        if (tipY + boxH > marginTop + plotH) tipY = hoverY - boxH - 16
-        val minTipX = marginLeft + 6
-        val maxTipX = max(minTipX, marginLeft + plotW - boxW - 6)
-        val minTipY = marginTop + 6
-        val maxTipY = max(minTipY, marginTop + plotH - boxH - 6)
+        val offset = JBUI.scale(16)
+        var tipX = hoverX + offset
+        var tipY = hoverY + offset
+        if (tipX + boxW > marginLeft + plotW) tipX = hoverX - boxW - offset
+        if (tipY + boxH > marginTop + plotH) tipY = hoverY - boxH - offset
+        val edgePad = JBUI.scale(6)
+        val minTipX = marginLeft + edgePad
+        val maxTipX = max(minTipX, marginLeft + plotW - boxW - edgePad)
+        val minTipY = marginTop + edgePad
+        val maxTipY = max(minTipY, marginTop + plotH - boxH - edgePad)
         tipX = tipX.coerceIn(minTipX, maxTipX)
         tipY = tipY.coerceIn(minTipY, maxTipY)
 
-        g2.color = if (dark) Color(22, 26, 34, 235) else Color(255, 255, 255, 240)
-        g2.fillRoundRect(tipX, tipY, boxW, boxH, 8, 8)
-        g2.color = if (dark) Color(255, 255, 255, 38) else Color(0xC0, 0xCA, 0xD8)
-        g2.stroke = BasicStroke(1f)
-        g2.drawRoundRect(tipX, tipY, boxW, boxH, 8, 8)
+        // 自动避让“返回实时”交互按钮，避免遮挡可点击按钮
+        returnToLiveBounds?.let { liveRect ->
+            val tipRect = Rectangle(tipX, tipY, boxW, boxH)
+            if (tipRect.intersects(liveRect)) {
+                val belowY = liveRect.y + liveRect.height + JBUI.scale(6)
+                if (belowY + boxH <= marginTop + plotH - edgePad) {
+                    tipY = belowY
+                } else {
+                    val leftX = liveRect.x - boxW - JBUI.scale(8)
+                    if (leftX >= minTipX) tipX = leftX
+                }
+            }
+        }
 
-        var y = tipY + fm.ascent + 6
+        val arc = JBUI.scale(8)
+        g2.color = MonitorUiTokens.hudBackground(dark)
+        g2.fillRoundRect(tipX, tipY, boxW, boxH, arc, arc)
+        g2.color = MonitorUiTokens.hudBorder(dark)
+        g2.stroke = BasicStroke(1f)
+        g2.drawRoundRect(tipX, tipY, boxW, boxH, arc, arc)
+
+        var y = tipY + padY + fm.ascent
         for (l in lines) {
             g2.color = l.color
-            g2.drawString(l.text, tipX + 10, y)
+            g2.drawString(truncateToWidth(l.text, fm, maxTextW), tipX + padX, y)
             y += lineH
         }
     }
@@ -1485,44 +1663,54 @@ class ScopeWaveformPanel : JPanel() {
         var idx = 0
         g2.font = labelFont(Font.BOLD, 10f)
         val fm = g2.fontMetrics
+        val chipH = fm.height + JBUI.scale(5)
+        val stepY = chipH + JBUI.scale(3)
+        val dotSize = JBUI.scale(8)
         for (variable in visibleVars) {
             val series = data[variable.channelId] ?: continue
             val lastValid = series.asReversed().firstOrNull { it.value.isFinite() }?.value
-            var color = ScopePalette.colorForVar(variable)
-            if (!dark) color = color.darker()
+            val color = MonitorUiTokens.channelColor(variable, dark)
             val text = "${variable.name}: " + (if (lastValid != null) formatValue(lastValid) else "-")
-            val chipW = max(90, fm.stringWidth(text) + 24)
-            val rectX = marginLeft + 12
-            val rectY = marginTop + 10 + idx * 20
-            g2.color = if (dark) Color(0, 0, 0, 140) else Color(255, 255, 255, 170)
-            g2.fillRoundRect(rectX, rectY, chipW, 17, 4, 4)
+            val chipW = max(JBUI.scale(90), fm.stringWidth(text) + JBUI.scale(24))
+            val rectX = marginLeft + JBUI.scale(12)
+            val rectY = marginTop + JBUI.scale(10) + idx * stepY
+            g2.color = MonitorUiTokens.pillBackground(dark)
+            g2.fillRoundRect(rectX, rectY, chipW, chipH, JBUI.scale(4), JBUI.scale(4))
             g2.color = color
-            g2.fillOval(rectX + 6, rectY + 4, 8, 8)
-            g2.drawString(text, rectX + 18, rectY + 13)
+            g2.fillOval(rectX + JBUI.scale(6), rectY + (chipH - dotSize) / 2, dotSize, dotSize)
+            g2.drawString(text, rectX + JBUI.scale(18), rectY + (chipH - fm.height) / 2 + fm.ascent)
             idx++
         }
     }
 
     private fun drawStatusPill(g2: Graphics2D, dark: Boolean, textColor: Color, plotW: Int) {
-        if (plotW < 130) return
-        val compact = plotW < 290
+        if (plotW < JBUI.scale(130)) return
+        val compact = plotW < JBUI.scale(300)
         val status = buildList {
+            if (isPaused) add(if (compact) "PAUSED" else "PAUSED (已暂停)")
             add(if (followLatest) (if (compact) "Follow" else "Follow Latest") else (if (compact) "History" else "Manual Pan (History)"))
             add(if (autoRange) (if (compact) "Auto" else "Auto Range") else (if (compact) "Zoom(Y)" else "Manual Zoom (Y)"))
             if (currentRateHz > 0) add(String.format(Locale.ROOT, if (compact) "%.0fHz" else "%.1f Hz", currentRateHz))
         }.joinToString(" | ")
 
-        g2.font = labelFont(Font.PLAIN, 10f)
+        g2.font = labelFont(if (isPaused) Font.BOLD else Font.PLAIN, 10f)
         val fm = g2.fontMetrics
-        val pillW = fm.stringWidth(status) + 16
+        val padH = JBUI.scale(16)
+        val pillW = fm.stringWidth(status) + padH
+        val pillH = fm.height + JBUI.scale(6)
         val pillX = max(marginLeft, marginLeft + plotW - pillW)
-        g2.color = if (dark) Color(0, 0, 0, 120) else Color(255, 255, 255, 215)
-        g2.fillRoundRect(pillX, marginTop - 2, pillW, 20, 6, 6)
-        g2.color = if (dark) Color(255, 255, 255, 30) else Color(0xC9, 0xD2, 0xE3)
+        val pillY = marginTop - JBUI.scale(2)
+        g2.color = MonitorUiTokens.pillBackground(dark)
+        g2.fillRoundRect(pillX, pillY, pillW, pillH, JBUI.scale(6), JBUI.scale(6))
+        g2.color = if (isPaused) MonitorUiTokens.pillPausedText(dark) else MonitorUiTokens.pillBorder(dark)
         g2.stroke = BasicStroke(1f)
-        g2.drawRoundRect(pillX, marginTop - 2, pillW, 20, 6, 6)
-        g2.color = if (!followLatest || !autoRange) Color(0xFF, 0xCB, 0x6B) else textColor
-        g2.drawString(status, pillX + 8, marginTop + 12)
+        g2.drawRoundRect(pillX, pillY, pillW, pillH, JBUI.scale(6), JBUI.scale(6))
+        g2.color = when {
+            isPaused -> MonitorUiTokens.pillPausedText(dark)
+            !followLatest || !autoRange -> MonitorUiTokens.pillWarningText(dark)
+            else -> textColor
+        }
+        g2.drawString(status, pillX + padH / 2, pillY + (pillH - fm.height) / 2 + fm.ascent)
     }
 
     /** 绘制醒目的“返回实时”快捷操作按钮（仅在历史查看模式下出现）。 */
@@ -1531,29 +1719,38 @@ class ScopeWaveformPanel : JPanel() {
             returnToLiveBounds = null
             return
         }
-        val btnW = 120
-        val btnH = 22
+        g2.font = labelFont(Font.BOLD, 10f)
+        val fm = g2.fontMetrics
+        val text = "Live (返回实时)"
+        val arrowW = JBUI.scale(10)
+        val gap = JBUI.scale(5)
+        val padH = JBUI.scale(16)
+        val btnW = max(JBUI.scale(116), arrowW + gap + fm.stringWidth(text) + padH)
+        val btnH = fm.height + JBUI.scale(8)
         val btnX = max(marginLeft, marginLeft + plotW - btnW)
-        val btnY = marginTop + 24
+        val btnY = marginTop + fm.height + JBUI.scale(10)
         val rect = Rectangle(btnX, btnY, btnW, btnH)
         returnToLiveBounds = rect
 
         val hovered = hoverX in btnX..(btnX + btnW) && hoverY in btnY..(btnY + btnH)
-        g2.color = if (hovered) {
-            if (dark) Color(0x38, 0x8E, 0x3C) else Color(0x4C, 0xAF, 0x50)
-        } else {
-            if (dark) Color(0x2E, 0x7D, 0x32, 220) else Color(0xE8, 0xF5, 0xE9, 230)
-        }
-        g2.fillRoundRect(btnX, btnY, btnW, btnH, 6, 6)
-        g2.color = if (dark) Color(0x81, 0xC7, 0x84) else Color(0x2E, 0x7D, 0x32)
-        g2.stroke = BasicStroke(1.2f)
-        g2.drawRoundRect(btnX, btnY, btnW, btnH, 6, 6)
+        val arc = JBUI.scale(6)
+        g2.color = MonitorUiTokens.liveButtonFill(dark, hovered)
+        g2.fillRoundRect(btnX, btnY, btnW, btnH, arc, arc)
+        g2.color = MonitorUiTokens.liveButtonBorder(dark)
+        g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1.2f))
+        g2.drawRoundRect(btnX, btnY, btnW, btnH, arc, arc)
 
-        g2.font = labelFont(Font.BOLD, 10f)
-        g2.color = if (hovered || dark) Color.WHITE else Color(0x1B, 0x5E, 0x20)
-        val text = "<- Live (返回实时)"
-        val tw = g2.fontMetrics.stringWidth(text)
-        g2.drawString(text, btnX + (btnW - tw) / 2, btnY + 15)
+        val fg = MonitorUiTokens.liveButtonText(dark, hovered)
+        g2.color = fg
+        val contentW = arrowW + gap + fm.stringWidth(text)
+        val startX = btnX + (btnW - contentW) / 2
+        val midY = btnY + btnH / 2
+        val head = JBUI.scale(3)
+        g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1.4f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+        g2.drawLine(startX + arrowW, midY, startX + JBUI.scale(1), midY)
+        g2.drawLine(startX + JBUI.scale(1) + head, midY - head, startX + JBUI.scale(1), midY)
+        g2.drawLine(startX + JBUI.scale(1) + head, midY + head, startX + JBUI.scale(1), midY)
+        g2.drawString(text, startX + arrowW + gap, btnY + (btnH - fm.height) / 2 + fm.ascent)
     }
 
     private fun drawEmptyState(g2: Graphics2D, dark: Boolean, textColor: Color, plotW: Int, plotH: Int) {
@@ -1562,11 +1759,25 @@ class ScopeWaveformPanel : JPanel() {
         val title = "暂无采样数据 / No Scope Data"
         g2.color = textColor
         g2.font = labelFont(Font.BOLD, 14f)
-        g2.drawString(title, cx - g2.fontMetrics.stringWidth(title) / 2, cy - 8)
+        val titleFm = g2.fontMetrics
+        g2.drawString(title, cx - titleFm.stringWidth(title) / 2, cy - titleFm.descent - JBUI.scale(4))
         g2.font = labelFont(Font.PLAIN, 11f)
-        val hint = "请在右侧表格添加通道，或编辑器右键变量 -> 添加到示波器，然后点击 [开始]"
-        g2.color = if (dark) Color(150, 158, 170) else Color(130, 138, 150)
-        g2.drawString(hint, cx - g2.fontMetrics.stringWidth(hint) / 2, cy + 14)
+        val hintFm = g2.fontMetrics
+        val hintLines = if (plotW < JBUI.scale(460)) {
+            listOf(
+                "点击顶部 + 添加通道，或编辑器右键变量 → 添加到示波器",
+                "然后点击工具栏「开始」按钮开始采样（底部栏管理已添通道）",
+            )
+        } else {
+            listOf("点击顶部 + 添加通道（或编辑器右键变量 → 添加到示波器），然后点击工具栏「开始」按钮")
+        }
+        g2.color = MonitorUiTokens.emptyHintText(dark)
+        val lineGap = hintFm.height + JBUI.scale(3)
+        var y = cy + hintFm.ascent + JBUI.scale(4)
+        for (line in hintLines) {
+            g2.drawString(line, cx - hintFm.stringWidth(line) / 2, y)
+            y += lineGap
+        }
     }
 
     private fun buildHoverState(x: Int, y: Int): HoverState? {
@@ -1615,8 +1826,9 @@ class ScopeWaveformPanel : JPanel() {
     private fun plotH(): Int = height - marginTop - marginBottom
 
     private fun drawRightAligned(g2: Graphics2D, text: String, rightX: Int, baselineY: Int) {
-        val w = g2.fontMetrics.stringWidth(text)
-        g2.drawString(text, rightX - w, baselineY + 4)
+        val fm = g2.fontMetrics
+        val w = fm.stringWidth(text)
+        g2.drawString(text, rightX - w, baselineY + fm.ascent / 2 - JBUI.scale(1))
     }
 
     private fun drawCentered(g2: Graphics2D, text: String, centerX: Int, baselineY: Int) {

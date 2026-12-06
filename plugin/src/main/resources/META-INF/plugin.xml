@@ -28,11 +28,11 @@
         <toolWindow id="EmbeddedLiveWatch" anchor="right" factoryClass="org.embedded.monitor.watch.LiveWatchToolWindowFactory"
                     icon="AllIcons.Debugger.Watch"/>
         <toolWindow id="EmbeddedRegisters" anchor="right" factoryClass="org.embedded.monitor.registers.RegisterToolWindowFactory"
-                    icon="AllIcons.Debugger.VariablesTab"/>
+                    icon="AllIcons.Debugger.Db_primitive"/>
         <toolWindow id="EmbeddedScope" anchor="bottom" factoryClass="org.embedded.monitor.scope.ScopeToolWindowFactory"
                     icon="AllIcons.Toolwindows.ToolWindowPalette"/>
         <toolWindow id="EmbeddedLog" anchor="bottom" factoryClass="org.embedded.monitor.log.LogToolWindowFactory"
-                    icon="AllIcons.Toolwindows.ToolWindowConsole"/>
+                    icon="AllIcons.Debugger.Console"/>
         <projectService serviceImplementation="org.embedded.monitor.agent.AgentService"/>
         <projectConfigurable parentId="tools" instance="org.embedded.monitor.settings.EmbeddedMonitorConfigurable"
                              id="org.embedded.monitor.settings" displayName="Embedded Monitor"
@@ -48,14 +48,17 @@
                 text="打开 Embedded Monitor 示波器" icon="AllIcons.Toolwindows.ToolWindowPalette">
             <add-to-group group-id="XDebugger.Settings" anchor="last"/>
         </action>
-        <group id="EmbeddedMonitor.AddGroup" text="Embedded Monitor" description="添加到实时变量监视/示波器" popup="true">
-            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+        <group id="EmbeddedMonitor.AddGroup" text="Embedded Monitor" description="添加到实时变量监视/示波器"
+               icon="AllIcons.Debugger.Watch" popup="true">
+            <add-to-group group-id="EditorPopupMenu" anchor="after" relative-to-action="EditorPopupMenu2"/>
             <action id="EmbeddedMonitor.AddToWatch"
                     class="org.embedded.monitor.actions.AddToLiveWatchAction"
+                    icon="AllIcons.Debugger.Watch"
                     text="添加到实时变量监视"
                     description="将光标处的全局/静态变量或成员链加入实时变量监视"/>
             <action id="EmbeddedMonitor.AddToScope"
                     class="org.embedded.monitor.actions.AddToScopeAction"
+                    icon="AllIcons.Toolwindows.ToolWindowPalette"
                     text="添加到示波器"
                     description="将光标处的全局/静态变量加入示波器采样"/>
         </group>

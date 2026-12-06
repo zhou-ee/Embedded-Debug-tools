@@ -1,5 +1,6 @@
 package org.embedded.monitor.settings
 
+import com.intellij.icons.AllIcons
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.options.SearchableConfigurable
 import com.intellij.openapi.options.ShowSettingsUtil
@@ -8,14 +9,19 @@ import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
+import com.intellij.util.ui.JBUI
 import org.embedded.monitor.agent.AgentService
 import org.embedded.monitor.agent.NativeDebugView
 import org.embedded.monitor.mcp.EmbeddedMonitorMcpAccess
 import org.embedded.monitor.mcp.McpDebugPermission
 import org.embedded.monitor.mcp.McpDebugPermissions
 import org.embedded.monitor.mcp.NativeMcpServerStatus
+import org.embedded.monitor.ui.MonitorUiTokens
 import java.awt.BorderLayout
 import java.awt.FlowLayout
+import java.awt.Font
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
 import javax.swing.JButton
 import javax.swing.JPanel
 
@@ -25,9 +31,11 @@ internal class McpSelfCheckDialog(private val project: Project) : DialogWrapper(
         isEditable = false
         lineWrap = true
         wrapStyleWord = true
+        font = MonitorUiTokens.monoFont(Font.PLAIN, 11.5f)
+        border = JBUI.Borders.empty(6)
         getAccessibleContext().accessibleName = "MCP 自检结果"
     }
-    private val debug = JButton("打开 CLion 调试视图").apply {
+    private val debug = JButton("打开 CLion 调试视图", AllIcons.Toolwindows.ToolWindowDebugger).apply {
         addActionListener {
             val session = NativeDebugView.current(project) ?: run {
                 refresh()
@@ -51,11 +59,16 @@ internal class McpSelfCheckDialog(private val project: Project) : DialogWrapper(
 
     override fun createActions() = arrayOf(okAction)
 
-    override fun createCenterPanel() = JPanel(BorderLayout()).apply {
+    override fun createCenterPanel() = JPanel(BorderLayout(0, JBUI.scale(6))).apply {
         add(JBScrollPane(report), BorderLayout.CENTER)
-        add(JPanel(FlowLayout(FlowLayout.LEADING)).apply {
-            add(JButton("刷新").apply { addActionListener { refresh() } })
-            add(JButton("CLion MCP 设置…").apply {
+        add(JPanel(FlowLayout(FlowLayout.LEADING, JBUI.scale(6), 0)).apply {
+            add(JButton("刷新", AllIcons.Actions.Refresh).apply { addActionListener { refresh() } })
+            add(JButton("复制报告", AllIcons.Actions.Copy).apply {
+                addActionListener {
+                    Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(report.text), null)
+                }
+            })
+            add(JButton("CLion MCP 设置…", AllIcons.General.Settings).apply {
                 isEnabled = serverStatus != null
                 addActionListener {
                     ShowSettingsUtil.getInstance().showSettingsDialog(project, { configurable ->

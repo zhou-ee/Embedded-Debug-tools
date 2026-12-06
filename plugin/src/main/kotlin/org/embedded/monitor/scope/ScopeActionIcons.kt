@@ -2,6 +2,7 @@ package org.embedded.monitor.scope
 
 import com.intellij.ui.JBColor
 import com.intellij.util.ui.JBUI
+import com.intellij.util.ui.UIUtil
 import java.awt.BasicStroke
 import java.awt.Component
 import java.awt.Dimension
@@ -16,7 +17,7 @@ internal fun <T : AbstractButton> T.withScopeIcon(icon: Icon, name: String, tool
     this.icon = icon
     toolTipText = tooltip
     getAccessibleContext().accessibleName = name
-    preferredSize = Dimension(JBUI.scale(24), JBUI.scale(22))
+    preferredSize = Dimension(JBUI.scale(26), JBUI.scale(26))
     margin = JBUI.insets(0)
 }
 
@@ -31,7 +32,7 @@ internal object ScopeSpectrumIcon : Icon {
             val scale = iconWidth / 16.0
             g.scale(scale, scale)
             g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            g.color = JBColor.foreground()
+            g.color = if (component?.isEnabled == false) UIUtil.getLabelDisabledForeground() else JBColor.foreground()
             g.stroke = BasicStroke(1.25f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
             g.draw(Path2D.Double().apply {
                 moveTo(1.5, 3.0)

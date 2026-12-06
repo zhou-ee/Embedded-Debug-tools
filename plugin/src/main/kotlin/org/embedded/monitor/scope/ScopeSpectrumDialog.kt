@@ -38,6 +38,7 @@ internal class ScopeSpectrumDialog(project: Project, private val channels: List<
     }
     private val peakTable = JBTable(peakModel).apply {
         setSelectionMode(ListSelectionModel.SINGLE_SELECTION)
+        emptyText.text = "尚无可见交流峰值"
         accessibleContext.accessibleName = "FFT 峰值频率和幅值"
     }
     private val zoomIn = JButton().withScopeIcon(AllIcons.Graph.ZoomIn, "放大频谱", "围绕选中的频率放大")
@@ -55,6 +56,18 @@ internal class ScopeSpectrumDialog(project: Project, private val channels: List<
         windowSelector.addActionListener { update() }
         removeDc.addActionListener { update() }
         peakTable.selectionModel.addListSelectionListener { if (!it.valueIsAdjusting) chart.highlight(peaks.getOrNull(peakTable.selectedRow)) }
+        chart.onSelectBin = { bin ->
+            if (bin == null) {
+                peakTable.clearSelection()
+            } else {
+                val nearestIdx = peaks.withIndex().minByOrNull { (_, p) -> kotlin.math.abs(p - bin) }
+                    ?.takeIf { (_, p) -> kotlin.math.abs(p - bin) <= 2 }?.index
+                if (nearestIdx != null && peakTable.selectedRow != nearestIdx) {
+                    peakTable.setRowSelectionInterval(nearestIdx, nearestIdx)
+                    peakTable.scrollRectToVisible(peakTable.getCellRect(nearestIdx, 0, true))
+                }
+            }
+        }
         zoomIn.addActionListener { chart.zoom(true) }
         zoomOut.addActionListener { chart.zoom(false) }
         reset.addActionListener { chart.resetView() }

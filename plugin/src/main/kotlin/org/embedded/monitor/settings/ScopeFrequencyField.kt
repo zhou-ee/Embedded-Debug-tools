@@ -2,6 +2,9 @@ package org.embedded.monitor.settings
 
 import com.intellij.openapi.ui.ComboBox
 import java.awt.CardLayout
+import java.awt.Component
+import javax.swing.DefaultListCellRenderer
+import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.JSpinner
 import javax.swing.SpinnerNumberModel
@@ -14,6 +17,14 @@ internal class ScopeFrequencyField : JPanel(CardLayout()) {
     }
     private val presets = ComboBox(EmbeddedMonitorSettings.RTT_SCOPE_RATES_HZ.asReversed().toTypedArray()).apply {
         selectedItem = 100
+        renderer = object : DefaultListCellRenderer() {
+            override fun getListCellRendererComponent(
+                list: JList<*>?, value: Any?, index: Int, isSelected: Boolean, cellHasFocus: Boolean,
+            ): Component {
+                val text = if (value != null) "$value Hz" else ""
+                return super.getListCellRendererComponent(list, text, index, isSelected, cellHasFocus)
+            }
+        }
         toolTipText = "RTT 固件采样率（Hz）"
         accessibleContext.accessibleName = "RTT 示波采样率（Hz）"
     }

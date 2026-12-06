@@ -9,11 +9,14 @@ import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBList
 import com.intellij.ui.components.JBScrollPane
+import com.intellij.util.ui.JBFont
 import com.intellij.util.ui.JBUI
+import org.embedded.monitor.core.ScopeEventKind
 import org.embedded.monitor.core.ScopeTimelineEvent
 import org.embedded.monitor.agent.AgentService
 import org.embedded.monitor.agent.NativeDebugView
 import org.embedded.monitor.mcp.ScopeMcpIncident
+import org.embedded.monitor.ui.MonitorUiTokens
 import com.google.gson.GsonBuilder
 import java.awt.BorderLayout
 import java.awt.Dimension
@@ -38,20 +41,28 @@ internal class ScopeTimelinePanel(
 ) : JPanel(BorderLayout(0, JBUI.scale(3))) {
     private val events = JBList<ScopeTimelineEvent>().apply {
         selectionMode = ListSelectionModel.SINGLE_SELECTION
+        emptyText.text = "暂无时间线事件（暂停、断点与硬件异常将记录于此）"
         getAccessibleContext().accessibleName = "示波器事件时间线"
         cellRenderer = object : DefaultListCellRenderer() {
             override fun getListCellRendererComponent(list: JList<*>?, value: Any?, index: Int, selected: Boolean, focus: Boolean): java.awt.Component {
                 val event = value as? ScopeTimelineEvent ?: return super.getListCellRendererComponent(list, value, index, selected, focus)
                 val anchor = event.anchorNs?.let { String.format(Locale.ROOT, "%.6f s", it / 1e9) } ?: "无采样锚点"
                 val text = "$anchor  ${event.kind.label} · ${event.detail}"
-                return super.getListCellRendererComponent(list, text, index, selected, focus)
+                val comp = super.getListCellRendererComponent(list, text, index, selected, focus)
+                if (!selected && event.kind == ScopeEventKind.FAULT) {
+                    comp.foreground = MonitorUiTokens.errorForeground
+                }
+                return comp
             }
         }
     }
-    private val status = JBLabel("暂无事件")
+    private val status = JBLabel("暂无事件").apply {
+        font = JBFont.small()
+        foreground = MonitorUiTokens.secondaryText
+    }
     private val details = JButton().withScopeIcon(AllIcons.Actions.Preview, "查看所选事件现场")
     private val source = JButton().withScopeIcon(AllIcons.Actions.EditSource, "转到异常栈 PC 对应源码")
-    private val debug = JButton().withScopeIcon(AllIcons.Actions.Preview, "打开此暂停对应的 CLion 调试会话")
+    private val debug = JButton().withScopeIcon(AllIcons.Toolwindows.ToolWindowDebugger, "打开此暂停对应的 CLion 调试会话")
     private val save = JButton().withScopeIcon(AllIcons.ToolbarDecorator.Export, "保存故障前波形与现场")
     private var replacing = false
 

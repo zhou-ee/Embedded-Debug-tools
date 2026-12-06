@@ -33,6 +33,7 @@ import org.embedded.monitor.cmake.ElfAutoResolver
 import org.embedded.monitor.cmake.ElfMemoryDialog
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
 import org.embedded.monitor.settings.PersistedTuningItem
+import org.embedded.monitor.ui.MonitorUiTokens
 import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.Dimension
@@ -386,6 +387,11 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
 
         // 2. 节点图标与彩色文本
         colored.clear()
+        val regularAttr = MonitorUiTokens.selectionAwareAttributes(selected, hasFocus, SimpleTextAttributes.REGULAR_ATTRIBUTES)
+        val grayAttr = MonitorUiTokens.selectionAwareAttributes(selected, hasFocus, SimpleTextAttributes.GRAY_ATTRIBUTES)
+        val grayedAttr = MonitorUiTokens.selectionAwareAttributes(selected, hasFocus, SimpleTextAttributes.GRAYED_ATTRIBUTES)
+        val errorAttr = MonitorUiTokens.selectionAwareAttributes(selected, hasFocus, SimpleTextAttributes.ERROR_ATTRIBUTES)
+
         // CLion 求值型监视子树：无内存地址，展示 IDE 调试器求值结果。
         // 顶层显示表达式与求值文本；懒展开的子节点显示成员名与各自呈现文本
         // 平台求值子节点 = 懒展开产物（携带平台 XValue）；混合升级的 ELF 成员
@@ -393,25 +399,25 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
         val isPlatformEvalChild = data.entry.evalOnly && !data.isTop && treeNode.evalXValue != null
         if ((data.isTop || isPlatformEvalChild) && data.entry.evalOnly) {
             colored.icon = AllIcons.Debugger.EvaluateExpression
-            colored.append(treeNode.name, if (data.isTop) SimpleTextAttributes.REGULAR_ATTRIBUTES else SimpleTextAttributes.REGULAR_ATTRIBUTES)
+            colored.append(treeNode.name, regularAttr)
             if (data.isTop) {
-                colored.append("  ⟦CLion 求值⟧", SimpleTextAttributes.GRAY_ATTRIBUTES)
+                colored.append("  [CLion 求值]", grayAttr)
             }
             val v = if (suspended) null else if (data.isTop) data.entry.evalValue else treeNode.evalValueText
             if (!data.isTop) {
                 treeNode.evalTypeText?.let {
-                    colored.append(" {$it}", SimpleTextAttributes.GRAY_ATTRIBUTES)
+                    colored.append(" {$it}", grayAttr)
                 }
             }
-            colored.append(" = ", SimpleTextAttributes.REGULAR_ATTRIBUTES)
+            colored.append(" = ", regularAttr)
             when {
-                suspended -> colored.append("…", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                suspended -> colored.append("…", grayedAttr)
                 v == null -> colored.append(
                     if (service?.engineState == "halted") "…" else "待断点求值",
-                    SimpleTextAttributes.GRAYED_ATTRIBUTES,
+                    grayedAttr,
                 )
-                v.startsWith("<") -> colored.append(v, SimpleTextAttributes.ERROR_ATTRIBUTES)
-                else -> colored.append(v, SimpleTextAttributes.REGULAR_ATTRIBUTES)
+                v.startsWith("<") -> colored.append(v, errorAttr)
+                else -> colored.append(v, regularAttr)
             }
             // 混合升级：指针结果已固定地址实时监视（运行时按地址持续读取）
             if (!suspended && data.isTop && data.entry.address >= 0x1000L) {
@@ -420,12 +426,12 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
                 if (!isComposite && liveBytes != null && liveBytes.isNotEmpty()) {
                     val live = WatchValueFormatter.formatNativeValue(data.node, liveBytes)
                     if (live.isNotEmpty()) {
-                        colored.append("  [实时 $live]", SimpleTextAttributes.REGULAR_ATTRIBUTES)
+                        colored.append("  [实时 $live]", regularAttr)
                     }
                 }
                 colored.append(
-                    "  ⏱ 实时@0x%08X".format(java.util.Locale.ROOT, data.entry.address),
-                    SimpleTextAttributes.GRAYED_ATTRIBUTES,
+                    "  [实时 @ 0x%08X]".format(java.util.Locale.ROOT, data.entry.address),
+                    grayedAttr,
                 )
             }
             panel.toolTipText = if (suspended) {
@@ -455,20 +461,20 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
             else -> AllIcons.Debugger.Db_primitive
         }
 
-        colored.append(treeNode.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
-        colored.append(" = ", SimpleTextAttributes.REGULAR_ATTRIBUTES)
+        colored.append(treeNode.name, regularAttr)
+        colored.append(" = ", regularAttr)
 
         val fmtOverride = service?.watchFormatOverride(data.fullPath)
         val typeDisplay = WatchValueFormatter.overrideDisplayType(treeNode.typeName, fmtOverride)
-        colored.append("{$typeDisplay}", SimpleTextAttributes.GRAY_ATTRIBUTES)
+        colored.append("{$typeDisplay}", grayAttr)
 
         // 指针节点显示当前指向:g_chassis_ptr._ctx.* 与 g_chassis_ctx_ptr.* 这类同名成员子树一眼可辨
         if (!suspended && treeNode.isPointer && (treeNode.pointerAddress ?: 0L) >= 0x1000L) {
-            colored.append("  → 0x%08X".format(Locale.ROOT, treeNode.pointerAddress), SimpleTextAttributes.GRAYED_ATTRIBUTES)
+            colored.append("  → 0x%08X".format(Locale.ROOT, treeNode.pointerAddress), grayedAttr)
         }
 
         if (!suspended && treeNode.isNullPtr) {
-            colored.append(" <nullptr>", SimpleTextAttributes.GRAY_ATTRIBUTES)
+            colored.append(" <nullptr>", grayAttr)
         } else if (!treeNode.isComposite || treeNode.isPointer || treeNode.childCount == 0) {
             val bytes = treeNode.cachedBytes.takeUnless { suspended }
             val valText = if (bytes != null && bytes.isNotEmpty()) {
@@ -480,7 +486,7 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
                 }
             }
             if (valText.isNotEmpty()) {
-                colored.append(" $valText", SimpleTextAttributes.REGULAR_ATTRIBUTES)
+                colored.append(" $valText", regularAttr)
             }
         }
 
@@ -529,8 +535,8 @@ class LiveWatchPanel(
      *  操作——监视值仅来自 SWD（调试态）/RTT 插帧，UART 源下监视列表
      *  不刷新，此处只做**状态可见**（解释"为何监视不刷新"），不提供交互。 */
     private val sourceIndicator = JBLabel("数据源: SWD").apply {
-        font = JBFont.label().deriveFont(10.5f)
-        foreground = JBColor.GRAY
+        font = MonitorUiTokens.labelFont(java.awt.Font.PLAIN, 10.5f)
+        foreground = MonitorUiTokens.secondaryText
         toolTipText = "当前监视数据来源（在示波器面板切换）：SWD 轮询（含 RTT 源下的" +
                 "帧流插帧推送——同属调试通路）。UART 源仅承载示波/日志，监视列表" +
                 "不刷新——需要监视请切换到 SWD 源并启动调试。"
@@ -553,31 +559,23 @@ class LiveWatchPanel(
     // Kotlin 属性按源码顺序初始化，放后面会在构造时 NPE（V1.2.49 实测整窗空白）
     private val dwtCountLabel = JBLabel("观察点 0").apply {
         font = JBFont.small()
-        foreground = JBColor.GRAY
-        toolTipText = "当前武装的 DWT 数据观察点数量（右键变量可添加，最多 8 个（以芯片 DWT 比较器数量为准））；点击 = 全部清除并恢复运行"
-        cursor = java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR)
-        addMouseListener(object : java.awt.event.MouseAdapter() {
-            override fun mouseClicked(e: java.awt.event.MouseEvent) {
-                if (service.dwtWatchpoints.isEmpty()) return
-                service.clearAllDwtWatchpointsAsync().whenComplete { ok, _ ->
-                    if (ok == true) {
-                        service.resumeTargetAsync()
-                        service.notify("已清除全部 DWT 数据观察点，目标机恢复运行", com.intellij.notification.NotificationType.INFORMATION)
-                    }
-                    UIUtil.invokeLaterIfNeeded {
-                        if (!project.isDisposed && !Disposer.isDisposed(this@LiveWatchPanel)) {
-                            updateDwtControls()
-                        }
-                    }
-                }
-            }
-        })
+        foreground = MonitorUiTokens.secondaryText
+        toolTipText = "当前武装的 DWT 数据观察点数量（右键变量可添加，最多 8 个，以芯片 DWT 比较器数量为准）"
     }
     private val dwtClearButton = JButton("清除观察点").apply {
         font = JBFont.small()
         toolTipText = "清除全部 DWT 数据观察点（恢复自由运行）"
         isVisible = false
         addActionListener {
+            val count = service.dwtWatchpoints.size
+            if (count == 0) return@addActionListener
+            if (Messages.showYesNoDialog(
+                    project,
+                    "确认清除全部 $count 个 DWT 数据观察点并恢复目标运行？",
+                    "清除 DWT 数据观察点",
+                    Messages.getQuestionIcon(),
+                ) != Messages.YES
+            ) return@addActionListener
             service.clearAllDwtWatchpointsAsync().whenComplete { ok, _ ->
                 if (ok == true) {
                     service.resumeTargetAsync()
@@ -689,13 +687,35 @@ class LiveWatchPanel(
      * 顶部内联求值输入栏：支持「对表达式求值(Enter)或添加监视(Ctrl+Shift+Enter)」。
      */
     private fun buildEvaluateBar(): JComponent {
-        val bar = JPanel(BorderLayout()).apply {
+        // 窄右侧栏防挤压：第一行放数据源与刷新率元信息，第二行给求值输入框全宽空间
+        val container = JPanel().apply {
+            layout = javax.swing.BoxLayout(this, javax.swing.BoxLayout.Y_AXIS)
             border = JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0)
             background = UIUtil.getTreeBackground()
         }
 
+        val metaRow = JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
+            isOpaque = false
+            border = JBUI.Borders.empty(3, 6, 2, 6)
+            add(sourceIndicator, BorderLayout.WEST)
+            val freqBox = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(4), 0)).apply {
+                isOpaque = false
+                add(JBLabel("刷新").apply {
+                    font = MonitorUiTokens.labelFont(java.awt.Font.PLAIN, 10.5f)
+                    foreground = MonitorUiTokens.secondaryText
+                })
+                add(freqCombo)
+            }
+            add(freqBox, BorderLayout.EAST)
+        }
+
+        val inputRow = JPanel(BorderLayout()).apply {
+            isOpaque = false
+            border = JBUI.Borders.customLine(JBColor.border(), 1, 0, 0, 0)
+        }
+
         evaluateField.apply {
-            emptyText.text = "对表达式求值(Enter)或添加监视(Ctrl+Shift+Enter)"
+            emptyText.text = "输入变量/表达式并按 Enter 添加监视 (Esc 清空)"
             font = JBFont.regular()
             border = JBUI.Borders.empty(4, 8)
             background = UIUtil.getTreeBackground()
@@ -719,22 +739,13 @@ class LiveWatchPanel(
                 }
             })
         }
-        // 数据来源指示放 WEST 区（BorderLayout 多组件不带约束会互相覆盖，
-        // V1.2.77 实测）；非交互标签维持灰阶层级，与示波器面板的源切换
-        // 控件形成"哪里操作/哪里可见"的清晰分工
-        val sourcePanel = JPanel(java.awt.FlowLayout(java.awt.FlowLayout.LEFT, JBUI.scale(4), 0)).apply {
-            isOpaque = false
-            add(sourceIndicator)
-        }
-        bar.add(sourcePanel, BorderLayout.WEST)
-        bar.add(evaluateField, BorderLayout.CENTER)
 
         val evalActionBtn = JButton(AllIcons.Debugger.EvaluateExpression).apply {
-            toolTipText = "对表达式求值或添加监视 (Enter / Ctrl+Shift+Enter)"
+            toolTipText = "添加表达式到监视列表 (Enter)"
             isBorderPainted = false
             isContentAreaFilled = false
             isFocusPainted = false
-            preferredSize = Dimension(28, 24)
+            preferredSize = Dimension(JBUI.scale(28), JBUI.scale(26))
             addActionListener {
                 val text = evaluateField.text.trim()
                 if (text.isNotEmpty()) {
@@ -745,14 +756,12 @@ class LiveWatchPanel(
                 }
             }
         }
-        val rightPanel = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(4), 0)).apply {
-            isOpaque = false
-            add(freqCombo)
-            add(evalActionBtn)
-        }
-        bar.add(rightPanel, BorderLayout.EAST)
+        inputRow.add(evaluateField, BorderLayout.CENTER)
+        inputRow.add(evalActionBtn, BorderLayout.EAST)
 
-        return bar
+        container.add(metaRow)
+        container.add(inputRow)
+        return container
     }
 
     /**
@@ -871,7 +880,11 @@ class LiveWatchPanel(
                 override fun actionPerformed(e: AnActionEvent) = showElfManagementPopup(e.inputEvent?.component ?: this@LiveWatchPanel)
             })
             .addExtraAction(object : DumbAwareAction("全部清空", null, AllIcons.Actions.Cancel) {
-                override fun actionPerformed(e: AnActionEvent) = service.clearWatches()
+                override fun actionPerformed(e: AnActionEvent) = confirmAndClearWatches()
+                override fun getActionUpdateThread() = ActionUpdateThread.BGT
+                override fun update(e: AnActionEvent) {
+                    e.presentation.isEnabled = service.visibleWatchItems().isNotEmpty()
+                }
             })
 
         val treeDecoratedPanel = decorator.createPanel()
@@ -903,14 +916,38 @@ class LiveWatchPanel(
     private fun updateDwtControls() {
         val n = service.dwtWatchpoints.size
         dwtCountLabel.text = "观察点 $n"
-        dwtCountLabel.foreground = if (n > 0) JBColor.ORANGE else JBColor.GRAY
+        dwtCountLabel.foreground = if (n > 0) MonitorUiTokens.warningForeground else MonitorUiTokens.secondaryText
         dwtClearButton.isVisible = n > 0
+        dwtClearButton.isEnabled = n > 0
         dwtResumeButton.isVisible = n > 0 && service.engineState == "halted"
+    }
+
+    private fun confirmAndClearWatches() {
+        val count = service.visibleWatchItems().size
+        if (count == 0) return
+        if (count > 1 && Messages.showYesNoDialog(
+                project,
+                "确认清空当前全部 $count 项实时监视变量？",
+                "清空实时监视列表",
+                Messages.getQuestionIcon(),
+            ) != Messages.YES
+        ) return
+        service.clearWatches()
     }
 
     private fun setupTreeInteraction() {
         tree.addMouseListener(object : MouseAdapter() {
+            private fun maybeShowContextMenu(e: MouseEvent): Boolean {
+                if (!e.isPopupTrigger) return false
+                val path = tree.getPathForLocation(e.x, e.y) ?: return true
+                val node = path.lastPathComponent as? LiveWatchTreeNode ?: return true
+                tree.selectionPath = path
+                buildContextMenu(node).show(tree, e.x, e.y)
+                return true
+            }
+
             override fun mousePressed(e: MouseEvent) {
+                if (maybeShowContextMenu(e)) return
                 val path = tree.getPathForLocation(e.x, e.y) ?: return
                 val bounds = tree.getPathBounds(path) ?: return
                 val node = path.lastPathComponent as? LiveWatchTreeNode ?: return
@@ -929,10 +966,11 @@ class LiveWatchPanel(
                             return
                         }
                     }
-                } else if (e.button == MouseEvent.BUTTON3) {
-                    tree.selectionPath = path
-                    buildContextMenu(node).show(tree, e.x, e.y)
                 }
+            }
+
+            override fun mouseReleased(e: MouseEvent) {
+                maybeShowContextMenu(e)
             }
 
             override fun mouseClicked(e: MouseEvent) {
@@ -1025,19 +1063,30 @@ class LiveWatchPanel(
         val actualRateText = if (service.actualWatchRateHz > 0.0 && state == "running") {
             " (实测 ${"%.1f".format(Locale.ROOT, service.actualWatchRateHz)}Hz)"
         } else ""
-        statusLabel.text = when (state) {
-            "running" -> "● 监视中 · ${service.engineDescription} @ ${watchRefreshFreq}Hz$actualRateText · $elfInfo" +
+        val statusText = when (state) {
+            "running" -> "监视中 · ${service.engineDescription} @ ${watchRefreshFreq}Hz$actualRateText · $elfInfo" +
                 (service.lastEngineError?.let { " · 错误: ${it.take(80)}" } ?: "")
-            "halted" -> "⏸ 目标已暂停（单步/断点请用 CLion 原生调试器） · $elfInfo"
-            "connecting" -> "⏳ 连接中… · $elfInfo"
-            else -> "○ 未连接 · $elfInfo" +
+            "halted" -> "目标已暂停（单步/断点请用 CLion 原生调试器） · $elfInfo"
+            "connecting" -> "连接中… · $elfInfo"
+            else -> "未连接 · $elfInfo" +
                 (service.lastEngineError?.let { " · 错误: ${it.take(80)}" } ?: "")
         }
+        statusLabel.text = statusText
+        statusLabel.toolTipText = buildString {
+            append(statusText)
+            service.lastEngineError?.let { append(" | 完整错误: ").append(it) }
+        }
+        statusLabel.icon = when (state) {
+            "running" -> AllIcons.RunConfigurations.TestPassed
+            "halted" -> AllIcons.Actions.Pause
+            "connecting" -> AllIcons.Process.Step_1
+            else -> AllIcons.RunConfigurations.TestSkipped
+        }
         statusLabel.foreground = when (state) {
-            "running" -> JBColor(java.awt.Color(0x2E, 0x7D, 0x32), java.awt.Color(0x6A, 0xC4, 0x6E))
-            "halted" -> JBColor(java.awt.Color(0xE6, 0x51, 0x00), java.awt.Color(0xFF, 0xB7, 0x4D))
-            "connecting" -> JBColor(java.awt.Color(0x15, 0x65, 0xC0), java.awt.Color(0x64, 0xB5, 0xF6))
-            else -> JBColor.GRAY
+            "running" -> MonitorUiTokens.successForeground
+            "halted" -> MonitorUiTokens.warningForeground
+            "connecting" -> MonitorUiTokens.infoForeground
+            else -> MonitorUiTokens.secondaryText
         }
     }
 
@@ -1231,15 +1280,15 @@ class LiveWatchPanel(
         ApplicationManager.getApplication().executeOnPooledThread {
             val candidates = runCatching { service.listElfCandidates() }.getOrElse { emptyList() }
             // 预计算标签与选中态（canonicalPath 也是磁盘 IO）
-            val entries: List<Pair<String, ElfAutoResolver.Candidate>> = candidates.map { cand ->
+            val entries: List<Triple<String, Boolean, ElfAutoResolver.Candidate>> = candidates.map { cand ->
                 val isSelected = runCatching { cand.file.canonicalPath == currentElf }.getOrDefault(false)
-                (if (isSelected) "✓ " else "  ") + cand.file.name + " (" + cand.file.parentFile.name + ")" to cand
+                Triple("${cand.file.name} (${cand.file.parentFile.name})", isSelected, cand)
             }
             com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
                 if (!isShowing()) return@invokeLaterIfNeeded
                 if (entries.isNotEmpty()) {
-                    for ((label, cand) in entries) {
-                        popup.add(JMenuItem(label).apply {
+                    for ((label, isSelected, cand) in entries) {
+                        popup.add(javax.swing.JRadioButtonMenuItem(label, isSelected).apply {
                             icon = AllIcons.FileTypes.Archive
                             addActionListener {
                                 service.loadElf(cand.file, "手动切换")
@@ -1454,7 +1503,7 @@ class LiveWatchPanel(
         val physicalAddr = if (treeNode.physicalAddress >= 0x1000L) treeNode.physicalAddress else treeNode.address
         if (!treeNode.isComposite && !treeNode.isPointer) {
             menu.add(JMenuItem("添加到示波器").apply {
-                icon = AllIcons.General.Filter
+                icon = AllIcons.Toolwindows.ToolWindowPalette
                 if (physicalAddr < 0x1000L) {
                     isEnabled = false
                     toolTipText = "指针尚未有效解引用或地址无效（0x%08X），无法添加到示波器".format(Locale.ROOT, physicalAddr)
@@ -1563,10 +1612,9 @@ class LiveWatchPanel(
             val fullPath = treeNode.data.fullPath
             val currentOverride = service.watchFormatOverride(fullPath)
             val formatMenu = javax.swing.JMenu("显示格式").apply {
-                icon = AllIcons.General.Modified
+                icon = AllIcons.Actions.Edit
             }
-            val autoMark = if (currentOverride == null) "✓ " else "   "
-            formatMenu.add(JMenuItem("${autoMark}自动 (${treeNode.typeName})").apply {
+            formatMenu.add(javax.swing.JRadioButtonMenuItem("自动 (${treeNode.typeName})", currentOverride == null).apply {
                 addActionListener {
                     service.setWatchFormatOverride(fullPath, null)
                     tree.repaint()
@@ -1574,8 +1622,7 @@ class LiveWatchPanel(
             })
             formatMenu.addSeparator()
             for ((fmtKey, fmtLabel) in WatchValueFormatter.supportedFormatOverrides(treeNode.size)) {
-                val mark = if (currentOverride.equals(fmtKey, ignoreCase = true)) "✓ " else "   "
-                formatMenu.add(JMenuItem("$mark$fmtLabel").apply {
+                formatMenu.add(javax.swing.JRadioButtonMenuItem(fmtLabel, currentOverride.equals(fmtKey, ignoreCase = true)).apply {
                     addActionListener {
                         service.setWatchFormatOverride(fullPath, fmtKey)
                         tree.repaint()
@@ -1650,7 +1697,7 @@ class LiveWatchPanel(
         })
         menu.add(JMenuItem("全部清空").apply {
             icon = AllIcons.Actions.Cancel
-            addActionListener { service.clearWatches() }
+            addActionListener { confirmAndClearWatches() }
         })
 
         return menu

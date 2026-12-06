@@ -4,12 +4,15 @@ import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileChooser.FileChooser
-import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
+import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Disposer
+import com.intellij.ui.DocumentAdapter
 import com.intellij.ui.JBColor
 import com.intellij.ui.JBSplitter
+import com.intellij.ui.SearchTextField
 import com.intellij.ui.SimpleColoredComponent
 import com.intellij.ui.SimpleTextAttributes
 import com.intellij.ui.components.JBCheckBox
@@ -27,6 +30,8 @@ import org.embedded.monitor.agent.TargetWriteVerification
 import org.embedded.monitor.agent.VerificationState
 import org.embedded.monitor.agent.registerWord
 import org.embedded.monitor.settings.EmbeddedMonitorSettings
+import org.embedded.monitor.ui.MonitorUiTokens
+import org.embedded.monitor.ui.WrapLayout
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Component
@@ -106,8 +111,8 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
     private val treeModel = DefaultTreeModel(treeRoot)
     private val tree = Tree(treeModel)
 
-    // 搜索过滤文本
-    private val filterField = JBTextField()
+    // 搜索过滤文本（带清空按钮与 Ctrl+F 聚焦）
+    private val filterField = SearchTextField(false)
     private var currentFilter: String = ""
 
     // 当前选中的寄存器
@@ -119,15 +124,15 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
 
     // 右侧寄存器头部信息组件
     private val regNameLabel = JBLabel("未选择寄存器").apply {
-        font = JBFont.h3().asBold()
+        font = JBFont.h4().asBold()
     }
     private val metaLabel = JBLabel("").apply {
         font = JBFont.small()
-        foreground = JBColor.GRAY
+        foreground = MonitorUiTokens.secondaryText
     }
     private val descLabel = JBLabel("").apply {
         font = JBFont.small()
-        foreground = JBColor.GRAY
+        foreground = MonitorUiTokens.secondaryText
     }
 
     // 位域详情表模型与表格
@@ -141,14 +146,14 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
     // 工具栏组件
     private val deviceLabel = JBLabel("未加载 SVD").apply {
         font = JBFont.small()
-        foreground = JBColor.GRAY
+        foreground = MonitorUiTokens.secondaryText
     }
     /** 读内存失败/空返回计数（成功后清零），反馈到状态栏避免"数值停在旧值"不可见 */
     private val readFailCount = java.util.concurrent.atomic.AtomicInteger(0)
 
-    private val statusLabel = JBLabel("就绪").apply {
+    private val statusLabel = JBLabel("未连接").apply {
         font = JBFont.small()
-        foreground = JBColor.GRAY
+        foreground = MonitorUiTokens.secondaryText
     }
     private val autoRefreshBtn = JToggleButton("动态刷新", AllIcons.Actions.SyncPanels)
     private val freqCombo = JComboBox(arrayOf("1 Hz", "2 Hz", "5 Hz", "10 Hz"))
@@ -187,15 +192,19 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
     }
 
     private fun buildUi() {
-        // 1. 顶部控制栏
-        val topPanel = JPanel(BorderLayout()).apply {
+        // 1. 顶部控制栏（使用 WrapLayout 适配窄侧栏，自动折行不裁切）
+        val topPanel = JPanel().apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
             border = BorderFactory.createCompoundBorder(
-                BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.border()),
-                JBUI.Borders.empty(4, 6, 4, 6)
+                JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0),
+                JBUI.Borders.empty(4, 6, 4, 6),
             )
         }
 
-        val toolbarLeft = JPanel(FlowLayout(FlowLayout.LEFT, 4, 0))
+        val toolbarLeft = JPanel(WrapLayout(FlowLayout.LEFT, JBUI.scale(4), JBUI.scale(2))).apply {
+            isOpaque = false
+            alignmentX = Component.LEFT_ALIGNMENT
+        }
         val loadBtn = JButton("加载 SVD", AllIcons.Actions.MenuOpen).apply {
             toolTipText = "选择 CMSIS-SVD 外设描述文件 (.svd / .xml)"
             addActionListener { openSvdFileChooser() }
@@ -240,14 +249,26 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         toolbarLeft.add(autoRefreshBtn)
         toolbarLeft.add(freqCombo)
 
-        val toolbarRight = JPanel(FlowLayout(FlowLayout.RIGHT, 8, 0)).apply {
+        val toolbarStatus = JPanel(WrapLayout(FlowLayout.LEFT, JBUI.scale(8), JBUI.scale(1))).apply {
+            isOpaque = false
+            alignmentX = Component.LEFT_ALIGNMENT
             add(statusLabel)
             add(deviceLabel)
         }
 
-        topPanel.add(toolbarLeft, BorderLayout.WEST)
-        topPanel.add(toolbarRight, BorderLayout.EAST)
+        topPanel.add(toolbarLeft)
+        topPanel.add(toolbarStatus)
         add(topPanel, BorderLayout.NORTH)
+
+        // Ctrl+F 快速聚焦搜索框
+        val ctrlF = javax.swing.KeyStroke.getKeyStroke(KeyEvent.VK_F, MonitorUiTokens.menuShortcutKeyMask())
+        getInputMap(javax.swing.JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).put(ctrlF, "registers.focusSearch")
+        actionMap.put("registers.focusSearch", object : javax.swing.AbstractAction() {
+            override fun actionPerformed(e: java.awt.event.ActionEvent?) {
+                filterField.requestFocusInWindow()
+                filterField.textEditor.selectAll()
+            }
+        })
 
         // 2. 主体左右分割面板（Horizontal Splitter, vertical = false）
         val splitter = JBSplitter(false, 0.42f, 0.15f, 0.85f).apply {
@@ -258,12 +279,10 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         val leftPanel = JPanel(BorderLayout())
 
         val searchPanel = JPanel(BorderLayout()).apply {
-            border = JBUI.Borders.empty(4, 4, 4, 4)
-            filterField.emptyText.text = "过滤外设 / 寄存器…"
-            filterField.document.addDocumentListener(object : DocumentListener {
-                override fun insertUpdate(e: DocumentEvent?) = applyFilter(filterField.text.trim())
-                override fun removeUpdate(e: DocumentEvent?) = applyFilter(filterField.text.trim())
-                override fun changedUpdate(e: DocumentEvent?) = applyFilter(filterField.text.trim())
+            border = JBUI.Borders.empty(4)
+            filterField.textEditor.emptyText.text = "过滤外设 / 寄存器… (Ctrl+F)"
+            filterField.addDocumentListener(object : DocumentAdapter() {
+                override fun textChanged(e: DocumentEvent) = applyFilter(filterField.text.trim())
             })
             add(filterField, BorderLayout.CENTER)
         }
@@ -274,19 +293,22 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         tree.rowHeight = JBUI.scale(22)
         tree.selectionModel.selectionMode = TreeSelectionModel.SINGLE_TREE_SELECTION
         tree.cellRenderer = RegisterTreeCellRenderer()
+        tree.emptyText.text = "未加载 SVD 或无匹配外设"
+        tree.emptyText.appendSecondaryText("点击上方「加载 SVD」选择芯片描述文件 (.svd / .xml)", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES, null)
 
         val treeScroll = JBScrollPane(tree).apply {
-            border = BorderFactory.createMatteBorder(1, 0, 0, 1, JBColor.border())
+            border = JBUI.Borders.customLine(JBColor.border(), 1, 0, 0, 1)
         }
         leftPanel.add(treeScroll, BorderLayout.CENTER)
         splitter.firstComponent = leftPanel
 
         // --- 右侧：寄存器位域（Bitfields）详情面板 ---
         val emptyPanel = JPanel(BorderLayout()).apply {
-            border = JBUI.Borders.empty(40)
-            val hint = JBLabel("👈 请在左侧选择寄存器以查看位域详情 (Bitfields)", SwingConstants.CENTER).apply {
+            border = JBUI.Borders.empty(32)
+            val hint = JBLabel("请在左侧选择寄存器以查看位域详情 (Bitfields)", AllIcons.General.ArrowLeft, SwingConstants.CENTER).apply {
                 font = JBFont.medium()
-                foreground = JBColor.GRAY
+                foreground = MonitorUiTokens.secondaryText
+                iconTextGap = JBUI.scale(6)
             }
             add(hint, BorderLayout.CENTER)
         }
@@ -297,17 +319,17 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         // 详情面板头部 Card
         val headerCard = JPanel(BorderLayout(0, JBUI.scale(4))).apply {
             border = BorderFactory.createCompoundBorder(
-                BorderFactory.createMatteBorder(0, 0, 1, 0, JBColor.border()),
-                JBUI.Borders.empty(8, 12, 8, 12)
+                JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0),
+                JBUI.Borders.empty(8, 12, 8, 12),
             )
             background = UIUtil.getPanelBackground()
         }
 
-        val headerTop = JPanel(BorderLayout()).apply {
+        val headerTop = JPanel(BorderLayout(JBUI.scale(6), 0)).apply {
             isOpaque = false
-            add(regNameLabel, BorderLayout.WEST)
+            add(regNameLabel, BorderLayout.CENTER)
 
-            val actionsBar = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 0)).apply {
+            val actionsBar = JPanel(WrapLayout(FlowLayout.RIGHT, JBUI.scale(4), JBUI.scale(2))).apply {
                 isOpaque = false
                 editRegButton = JButton("修改数值", AllIcons.Actions.Edit).apply {
                     addActionListener { selectedRegister?.let(::promptEditRegisterValue) }
@@ -334,11 +356,11 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
 
         val headerMeta = JPanel(BorderLayout()).apply {
             isOpaque = false
-            add(metaLabel, BorderLayout.WEST)
+            add(metaLabel, BorderLayout.CENTER)
         }
         val headerDesc = JPanel(BorderLayout()).apply {
             isOpaque = false
-            add(descLabel, BorderLayout.WEST)
+            add(descLabel, BorderLayout.CENTER)
         }
 
         val headerContent = JPanel().apply {
@@ -352,9 +374,12 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         headerCard.add(headerContent, BorderLayout.CENTER)
         detailsPanel.add(headerCard, BorderLayout.NORTH)
 
-        // 位域表格
+        // 位域表格（动态行高适配 HiDPI，补齐空态提示）
         bitfieldTable.setSelectionMode(javax.swing.ListSelectionModel.SINGLE_SELECTION)
-        bitfieldTable.rowHeight = JBUI.scale(23)
+        bitfieldTable.emptyText.text = "该寄存器未定义位域（可直接点击上方「修改数值」按整字读写）"
+        val fieldFont = MonitorUiTokens.monoFont(java.awt.Font.BOLD, 11.5f)
+        val fieldFm = bitfieldTable.getFontMetrics(fieldFont)
+        bitfieldTable.rowHeight = maxOf(JBUI.scale(24), fieldFm.height + JBUI.scale(8))
         bitfieldTable.tableHeader.font = JBFont.small().asBold()
 
         bitfieldTable.columnModel.getColumn(0).preferredWidth = JBUI.scale(120)
@@ -368,9 +393,9 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
                 table: JTable?, value: Any?, isSelected: Boolean, hasFocus: Boolean, row: Int, column: Int
             ): Component {
                 val c = super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column)
-                font = JBFont.h4().asBold()
+                font = fieldFont
                 if (!isSelected) {
-                    foreground = JBColor(0x7B1FA2, 0xBA68C8)
+                    foreground = JBColor(0x6A1B9A, 0xCE93D8)
                 }
                 return c
             }
@@ -529,17 +554,38 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
     private fun updateStatusLabel() {
         UIUtil.invokeLaterIfNeeded {
             if (disposed || project.isDisposed) return@invokeLaterIfNeeded
+            val engineState = agentService?.engineState ?: "disconnected"
             val hasAuto = autoRefreshAll || autoRefreshPaths.isNotEmpty()
-            if (hasAuto) {
-                val countText = if (autoRefreshAll) "可自动读取的展开项" else "${autoRefreshPaths.size} 项已勾选"
-                val failN = readFailCount.get()
-                val failText = if (failN > 0) " · 连续读取失败 $failN 次" else ""
-                statusLabel.text = "● 动态刷新中 ($countText @ ${autoRefreshFreq}Hz)$failText"
-                statusLabel.foreground = if (failN > 0) JBColor(0xE65100, 0xFFB74D) else JBColor(0x2E7D32, 0x4EC9B0)
-            } else {
-                statusLabel.text = "就绪 · 运行中"
-                statusLabel.foreground = JBColor.GRAY
+            val failN = readFailCount.get()
+            val failText = if (failN > 0) " · 连续读取失败 $failN 次" else ""
+            when (engineState) {
+                "running" -> if (hasAuto) {
+                    val countText = if (autoRefreshAll) "展开项" else "${autoRefreshPaths.size} 项已勾选"
+                    statusLabel.icon = if (failN > 0) AllIcons.General.Warning else AllIcons.RunConfigurations.TestPassed
+                    statusLabel.text = "动态刷新中 ($countText @ ${autoRefreshFreq}Hz)$failText"
+                    statusLabel.foreground = if (failN > 0) MonitorUiTokens.warningForeground else MonitorUiTokens.successForeground
+                } else {
+                    statusLabel.icon = AllIcons.RunConfigurations.TestPassed
+                    statusLabel.text = "已连接 · 运行中（手动刷新）"
+                    statusLabel.foreground = MonitorUiTokens.secondaryText
+                }
+                "halted" -> {
+                    statusLabel.icon = AllIcons.Actions.Pause
+                    statusLabel.text = "已连接 · 目标已暂停（已拍快照）"
+                    statusLabel.foreground = MonitorUiTokens.warningForeground
+                }
+                "connecting" -> {
+                    statusLabel.icon = AllIcons.Process.Step_1
+                    statusLabel.text = "连接中…"
+                    statusLabel.foreground = MonitorUiTokens.infoForeground
+                }
+                else -> {
+                    statusLabel.icon = AllIcons.RunConfigurations.TestSkipped
+                    statusLabel.text = "未连接（离线浏览 SVD）"
+                    statusLabel.foreground = MonitorUiTokens.secondaryText
+                }
             }
+            statusLabel.toolTipText = statusLabel.text
         }
     }
 
@@ -655,13 +701,14 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         val device = svdDevice
         val epoch = svc.watchBindingEpoch
         val current = registerValues[reg.path]?.toULong()?.takeIf { readPolicy.mayPoll(reg) }
-        val input = promptHex(
+        val input = promptRegisterValue(
             "写入寄存器",
             buildString {
-                append("${reg.name} @ 0x${reg.address.toString(16)}，请输入 ${reg.size * 8} 位总线写入值。")
+                append("${reg.name} @ 0x${reg.address.toString(16).uppercase(Locale.ROOT)}，请输入 ${reg.size * 8} 位总线写入值。")
                 if (write.effects.isNotEmpty()) append("\n${write.effects.joinToString("、")}")
             },
             write.defaultWord(current),
+            maxBits = (reg.size * 8).coerceIn(1, 64),
         ) ?: return
         val word = runCatching { write.validateWord(input) }.getOrElse {
             Messages.showErrorDialog(project, it.message, "寄存器写入值无效")
@@ -698,7 +745,12 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
             action.unconditional -> "确认后，任意写入都会触发「${action.label}」。"
             else -> "${action.label}。掩码中的 1 表示要操作该位。"
         }
-        val input = promptHex("写入位域", "${reg.name}.${field.name} ${field.bitsText}\n$hint", currentField) ?: return
+        val input = promptRegisterValue(
+            "写入位域",
+            "${reg.name}.${field.name} ${field.bitsText}\n$hint",
+            currentField,
+            maxBits = field.bitWidth.coerceIn(1, 64),
+        ) ?: return
         if (!isCurrentAccess(device, svc, epoch)) return
         val mask = write.verificationMask(field, canPoll)
         val operation = svc.writeMmio(reg.address, reg.size, mask, write.needsCurrentForField(field), epoch,
@@ -706,12 +758,66 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         completeRegisterWrite(reg, device, operation)
     }
 
-    private fun promptHex(title: String, message: String, initial: ULong): ULong? {
-        val input = Messages.showInputDialog(project, message, title, AllIcons.Actions.Edit,
-            "0x${initial.toString(16).uppercase(Locale.ROOT)}", null) ?: return null
-        val value = input.trim().removePrefix("0x").removePrefix("0X").toULongOrNull(16)
-        if (value == null) Messages.showErrorDialog(project, "请输入有效的十六进制数。", title)
-        return value
+    private fun promptRegisterValue(title: String, message: String, initial: ULong, maxBits: Int): ULong? {
+        val hexDigits = ((maxBits + 3) / 4).coerceIn(1, 16)
+        val initialText = "0x${initial.toString(16).uppercase(Locale.ROOT)}"
+        var parsedValue: ULong? = initial
+        val dialog = object : DialogWrapper(project, true) {
+            private val inputField = JBTextField(initialText, 24).apply {
+                font = MonitorUiTokens.monoFont(java.awt.Font.PLAIN, 12f)
+                emptyText.text = "支持十进制 (如 10)、0x 十六进制 (如 0x10)、0b 二进制 (如 0b1010)"
+            }
+            private val previewLabel = JBLabel().apply {
+                font = MonitorUiTokens.monoFont(java.awt.Font.PLAIN, 11f)
+            }
+
+            init {
+                this.title = title
+                init()
+                updatePreview()
+                inputField.document.addDocumentListener(object : DocumentAdapter() {
+                    override fun textChanged(e: javax.swing.event.DocumentEvent) = updatePreview()
+                })
+            }
+
+            private fun updatePreview() {
+                val parsed = MonitorUiTokens.parseUnsignedRegisterInput(inputField.text, maxBits)
+                parsedValue = parsed
+                if (parsed == null) {
+                    previewLabel.foreground = MonitorUiTokens.errorForeground
+                    previewLabel.text = "无效数值：请输入 $maxBits 位无符号数（十进制 / 0x 十六进制 / 0b 二进制）"
+                    isOKActionEnabled = false
+                } else {
+                    val hexStr = "0x" + parsed.toString(16).uppercase(Locale.ROOT).padStart(hexDigits, '0')
+                    val binStr = if (maxBits <= 16) "  |  Bin: 0b${parsed.toString(2).padStart(maxBits, '0')}" else ""
+                    previewLabel.foreground = MonitorUiTokens.secondaryText
+                    previewLabel.text = "解析预览 — Hex: $hexStr  |  Dec: $parsed$binStr"
+                    isOKActionEnabled = true
+                }
+            }
+
+            override fun getPreferredFocusedComponent(): javax.swing.JComponent = inputField
+
+            override fun createCenterPanel(): javax.swing.JComponent {
+                val root = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
+                    border = JBUI.Borders.empty(4)
+                }
+                val msgArea = JBLabel("<html>${com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(message).replace("\n", "<br/>")}</html>")
+                val hint = JBLabel("输入规则：默认十进制，0x 前缀表示十六进制，0b 前缀表示二进制（支持 _ 分隔）").apply {
+                    font = JBFont.small()
+                    foreground = MonitorUiTokens.secondaryText
+                }
+                val center = JPanel(BorderLayout(0, JBUI.scale(4))).apply {
+                    add(inputField, BorderLayout.NORTH)
+                    add(previewLabel, BorderLayout.CENTER)
+                    add(hint, BorderLayout.SOUTH)
+                }
+                root.add(msgArea, BorderLayout.NORTH)
+                root.add(center, BorderLayout.CENTER)
+                return root
+            }
+        }
+        return if (dialog.showAndGet()) parsedValue else null
     }
 
     private fun isCurrentAccess(device: SvdDevice?, svc: AgentService, epoch: Long): Boolean =
@@ -753,8 +859,10 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
         val curHex = if (curVal != null) "0x%08X".format(Locale.ROOT, curVal) else "—"
         val resetHex = if (reg.resetValue != null) "0x%08X".format(Locale.ROOT, reg.resetValue) else "?"
 
-        regNameLabel.text = "${reg.path.substringBefore("/")}  ➜  ${reg.name}"
-        metaLabel.text = "物理地址: 0x%08X    大小: ${reg.size * 8} 位    访问: ${reg.access ?: "RW"}    复位值: $resetHex    当前值: $curHex".format(Locale.ROOT, reg.address)
+        regNameLabel.text = "${reg.path.substringBefore("/")} / ${reg.name}"
+        val metaText = "地址: 0x%08X  |  ${reg.size * 8} 位  |  访问: ${reg.access ?: "RW"}  |  复位: $resetHex  |  当前: $curHex".format(Locale.ROOT, reg.address)
+        metaLabel.text = metaText
+        metaLabel.toolTipText = metaText
         val readHint = when {
             !reg.canRead -> "不可读取"
             !mayPoll -> "仅读取一次 · 可能改变硬件状态"
@@ -791,10 +899,13 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
     }
 
     private fun openSvdFileChooser() {
-        val descriptor = FileChooserDescriptorFactory.createSingleFileDescriptor("svd").apply {
-            title = "选择 CMSIS-SVD 外设文件"
-            description = "选择目标芯片的 CMSIS-SVD (.svd / .xml) 描述文件"
-        }
+        val descriptor = FileChooserDescriptor(true, false, false, false, false, false)
+            .withFileFilter { f ->
+                f.extension.equals("svd", ignoreCase = true) || f.extension.equals("xml", ignoreCase = true)
+            }.apply {
+                title = "选择 CMSIS-SVD 外设文件"
+                description = "选择目标芯片的 CMSIS-SVD (.svd / .xml) 描述文件"
+            }
         val chosen = FileChooser.chooseFile(descriptor, project, null) ?: return
         val file = File(chosen.path)
         settings?.update { s -> s.svdPath = file.absolutePath }
@@ -837,6 +948,7 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
                     registerValues.clear()
                     selectedRegister = null
                     rightCardLayout.show(rightCardPanel, "EMPTY")
+                    deviceLabel.foreground = MonitorUiTokens.secondaryText
                     deviceLabel.text = "${dev.name} (${dev.peripherals.size} 外设)"
                     deviceLabel.toolTipText = "${file.absolutePath} - ${dev.description ?: ""}"
                     applyFilter(currentFilter)
@@ -844,6 +956,7 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
             } catch (e: Exception) {
                 UIUtil.invokeLaterIfNeeded {
                     if (disposed || revision != svdLoadRevision) return@invokeLaterIfNeeded
+                    deviceLabel.foreground = MonitorUiTokens.errorForeground
                     deviceLabel.text = "解析 SVD 失败: ${e.message}"
                     deviceLabel.toolTipText = e.message
                 }
@@ -1021,6 +1134,23 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
             tree: JTree, value: Any, selected: Boolean, expanded: Boolean,
             leaf: Boolean, row: Int, hasFocus: Boolean
         ): Component {
+            val regularAttr = MonitorUiTokens.selectionAwareAttributes(selected, hasFocus, SimpleTextAttributes.REGULAR_ATTRIBUTES)
+            val boldAttr = MonitorUiTokens.selectionAwareAttributes(selected, hasFocus, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
+            val grayAttr = MonitorUiTokens.selectionAwareAttributes(selected, hasFocus, SimpleTextAttributes.GRAYED_ATTRIBUTES)
+            val graySmallAttr = MonitorUiTokens.selectionAwareAttributes(selected, hasFocus, SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
+            val grayItalicAttr = MonitorUiTokens.selectionAwareAttributes(selected, hasFocus, SimpleTextAttributes.GRAY_ITALIC_ATTRIBUTES)
+
+            fun applySelectionColors() {
+                if (selected) {
+                    regPanel.isOpaque = true
+                    regPanel.background = UIUtil.getTreeSelectionBackground(hasFocus)
+                    coloredComponent.foreground = UIUtil.getTreeSelectionForeground(hasFocus)
+                } else {
+                    regPanel.isOpaque = false
+                    coloredComponent.foreground = tree.foreground
+                }
+            }
+
             when (value) {
                 is PeripheralTreeNode -> {
                     autoCheckBox.isVisible = false
@@ -1028,18 +1158,13 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
                     // 彻底移除文件夹图标，使用纯净的 IDE 折叠三角 Handles
                     coloredComponent.icon = null
                     val p = value.peripheral
-                    coloredComponent.append(p.name, SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES)
-                    coloredComponent.append("  0x%08X".format(Locale.ROOT, p.baseAddress), SimpleTextAttributes.GRAYED_ATTRIBUTES)
-                    coloredComponent.append(" (${p.registers.size})", SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
+                    coloredComponent.append(p.name, boldAttr)
+                    coloredComponent.append("  0x%08X".format(Locale.ROOT, p.baseAddress), grayAttr)
+                    coloredComponent.append(" (${p.registers.size})", graySmallAttr)
                     if (!p.description.isNullOrBlank()) {
-                        coloredComponent.append(" - ${p.description}", SimpleTextAttributes.GRAY_ITALIC_ATTRIBUTES)
+                        coloredComponent.append(" - ${p.description}", grayItalicAttr)
                     }
-                    if (selected) {
-                        regPanel.isOpaque = true
-                        regPanel.background = UIUtil.getTreeSelectionBackground(hasFocus)
-                    } else {
-                        regPanel.isOpaque = false
-                    }
+                    applySelectionColors()
                     return regPanel
                 }
                 is RegisterTreeNode -> {
@@ -1058,38 +1183,35 @@ class RegisterLiveWatchPanel(private val project: Project) : JBPanel<RegisterLiv
                     coloredComponent.clear()
                     // 移除冗余图标，对标独立软件：复选框 + 寄存器名 + 地址 + 实时值
                     coloredComponent.icon = null
-                    coloredComponent.append(reg.name, SimpleTextAttributes.REGULAR_ATTRIBUTES)
-                    if (!mayPoll) coloredComponent.append(if (reg.canRead) " [手动读]" else " [不可读]",
-                        SimpleTextAttributes.GRAYED_SMALL_ATTRIBUTES)
-                    coloredComponent.append("  0x%08X".format(Locale.ROOT, reg.address), SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                    coloredComponent.append(reg.name, regularAttr)
+                    if (!mayPoll) coloredComponent.append(if (reg.canRead) " [手动读]" else " [不可读]", graySmallAttr)
+                    coloredComponent.append("  0x%08X".format(Locale.ROOT, reg.address), grayAttr)
 
                     val curVal = registerValues[reg.path]
                     if (curVal != null) {
-                        val valColor = JBColor(0x007ACC, 0x4EC9B0)
-                        val valAttr = SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, valColor)
+                        val valAttr = MonitorUiTokens.selectionAwareAttributes(
+                            selected,
+                            hasFocus,
+                            SimpleTextAttributes(SimpleTextAttributes.STYLE_BOLD, MonitorUiTokens.registerValueForeground),
+                        )
                         coloredComponent.append(" = 0x%08X".format(Locale.ROOT, curVal), valAttr)
                     } else {
-                        coloredComponent.append(" = —", SimpleTextAttributes.GRAYED_ATTRIBUTES)
+                        coloredComponent.append(" = —", grayAttr)
                     }
 
                     if (!reg.description.isNullOrBlank()) {
-                        coloredComponent.append("  (${reg.description})", SimpleTextAttributes.GRAY_ITALIC_ATTRIBUTES)
+                        coloredComponent.append("  (${reg.description})", grayItalicAttr)
                     }
 
-                    if (selected) {
-                        regPanel.isOpaque = true
-                        regPanel.background = UIUtil.getTreeSelectionBackground(hasFocus)
-                    } else {
-                        regPanel.isOpaque = false
-                    }
+                    applySelectionColors()
                     return regPanel
                 }
                 else -> {
                     autoCheckBox.isVisible = false
                     coloredComponent.clear()
                     coloredComponent.icon = null
-                    coloredComponent.append(value.toString())
-                    regPanel.isOpaque = selected
+                    coloredComponent.append(value.toString(), regularAttr)
+                    applySelectionColors()
                     return regPanel
                 }
             }

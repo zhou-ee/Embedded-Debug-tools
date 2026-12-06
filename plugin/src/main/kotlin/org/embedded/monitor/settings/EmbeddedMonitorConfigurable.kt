@@ -1,45 +1,82 @@
 package org.embedded.monitor.settings
 
+import com.intellij.icons.AllIcons
+import com.intellij.openapi.fileChooser.FileChooser
+import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.TextFieldWithBrowseButton
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.ui.DocumentAdapter
+import com.intellij.ui.TitledSeparator
 import com.intellij.ui.components.JBCheckBox
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBTextField
 import com.intellij.util.ui.FormBuilder
+import com.intellij.util.ui.JBFont
+import com.intellij.util.ui.JBUI
 import org.embedded.monitor.agent.AgentService
 import org.embedded.monitor.cmake.OpenOcdConfigReader
 import org.embedded.monitor.mcp.EmbeddedMonitorMcpAccess
 import org.embedded.monitor.mcp.McpDebugPermission
 import org.embedded.monitor.mcp.McpDebugPermissions
+import org.embedded.monitor.ui.MonitorUiTokens
+import org.embedded.monitor.ui.WrapLayout
+import java.awt.FlowLayout
+import java.io.File
 import javax.swing.DefaultComboBoxModel
+import javax.swing.JButton
 import javax.swing.JComboBox
 import javax.swing.JComponent
-import javax.swing.JButton
+import javax.swing.JPanel
+import javax.swing.event.DocumentEvent
 
 /** Settings → Tools → Embedded Monitor。 */
 class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
 
     private val settings get() = EmbeddedMonitorSettings.getInstance(project)
 
-    private val agentPathField = JBTextField(32)
-    private val backendCombo = JComboBox(DefaultComboBoxModel(arrayOf("openocd", "probe-rs", "sim")))
-    private val chipTargetField = JBTextField(24)
-    private val openocdPathField = JBTextField(28)
-    private val scriptsDirField = JBTextField(28)
-    private val tclPortSpinner = javax.swing.JSpinner(javax.swing.SpinnerNumberModel(6666, 1, 65535, 1))
+    private val agentPathField = TextFieldWithBrowseButton(JBTextField(32).apply {
+        emptyText.text = "留空则自动探测（环境变量 / 开发目录 / PATH）"
+    })
+    private val backendCombo = JComboBox(DefaultComboBoxModel(arrayOf("openocd", "probe-rs", "sim"))).apply {
+        toolTipText = "选择采样后端：openocd（与 CLion 调试共存）/ probe-rs（直连高速）/ sim（本地仿真）"
+    }
+    private val chipTargetField = JBTextField(24).apply {
+        emptyText.text = "留空自动识别，如 STM32H723VGTx"
+        toolTipText = "仅 probe-rs 后端需要；留空则自动根据工程配置与 ELF 识别"
+    }
+    private val openocdPathField = TextFieldWithBrowseButton(JBTextField(28).apply {
+        emptyText.text = "留空自动探测 openocd 可执行文件"
+    })
+    private val scriptsDirField = TextFieldWithBrowseButton(JBTextField(28).apply {
+        emptyText.text = "留空自动探测 OpenOCD scripts 目录"
+    })
+    private val tclPortSpinner = javax.swing.JSpinner(javax.swing.SpinnerNumberModel(6666, 1, 65535, 1)).apply {
+        toolTipText = "OpenOCD Tcl RPC 端口（默认 6666；须在板级 .cfg 末尾配置 tcl_port 6666）"
+    }
     private val probeSelector = ProbeSelector(project)
     private val attachOnlyCheck = JBCheckBox("attach-only：仅连接已运行的 OpenOCD（与 CLion 调试共存）", true)
     private val autoStartCheck = JBCheckBox("调试会话启动时自动开始监视", true)
     private val autoSwitchCheck = JBCheckBox("调试中自动切换为 OpenOCD attach-only（防止 probe-rs 端口冲突断联）", true)
     private val pauseOnBpCheck = JBCheckBox("命中断点暂停时挂起高频轮询（避免干扰 GDB 单步/恢复，仅单次快照刷新）", true)
-    private val speedSpinner = javax.swing.JSpinner(javax.swing.SpinnerNumberModel(4_000_000, 100_000, 50_000_000, 100_000))
+    private val speedSpinner = javax.swing.JSpinner(javax.swing.SpinnerNumberModel(4_000_000, 100_000, 50_000_000, 100_000)).apply {
+        toolTipText = "SWD 通信时钟频率（Hz），仅直连模式生效"
+    }
     private val scopeFrequency = ScopeFrequencyField()
     private val rttReadLimitField = JBTextField(6).apply {
+        emptyText.text = "128"
         toolTipText = "请输入 4–256 字节之间的 4 字节倍数，默认 128 字节。"
     }
+    private val rttValidationLabel = JBLabel(" ").apply {
+        font = JBFont.small()
+        foreground = MonitorUiTokens.secondaryText
+    }
     private var rateSource = "swd"
-    private val watchFreqCombo = com.intellij.openapi.ui.ComboBox(EmbeddedMonitorSettings.VALID_WATCH_FREQS.map { "$it Hz" }.toTypedArray())
+    private val watchFreqCombo = com.intellij.openapi.ui.ComboBox(EmbeddedMonitorSettings.VALID_WATCH_FREQS.map { "$it Hz" }.toTypedArray()).apply {
+        toolTipText = "实时变量监视默认刷新率（2–15 Hz）"
+    }
     private val mcpAccessCheck = JBCheckBox("允许 MCP 客户端只读访问本项目的示波和实时监视数据")
     private val mcpDebugChecks = mapOf(
         McpDebugPermission.START to JBCheckBox("允许启动调试（运行配置可能烧录固件）"),
@@ -47,52 +84,145 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         McpDebugPermission.WRITE to JBCheckBox("允许写入目标变量和求值（表达式可能调用目标函数）"),
     )
     private var loadedDebugPermissions = emptySet<McpDebugPermission>()
-    private val elfOverrideField = JBTextField(32)
+    private val elfOverrideField = TextFieldWithBrowseButton(JBTextField(32).apply {
+        emptyText.text = "留空则按构建目录与 CMake File API 自动探测"
+    })
     private val elfAutoCheck = JBCheckBox("自动从 CLion 构建路径探测 ELF（CMake File API / 构建目录扫描）", true)
-    private val detectedLabel = JBLabel("")
-
+    private val detectedLabel = JBLabel("").apply {
+        font = JBFont.small()
+        foreground = MonitorUiTokens.secondaryText
+    }
+    private var browseWired = false
     private var panel: JComponent? = null
 
     override fun getDisplayName(): String = "Embedded Monitor（实时变量监视与示波器）"
 
+    private fun hintLabel(text: String): JBLabel = JBLabel(text).apply {
+        font = JBFont.small()
+        foreground = MonitorUiTokens.secondaryText
+    }
+
+    private fun wireBrowseButtonsOnce() {
+        if (browseWired) return
+        browseWired = true
+
+        fun bindBrowse(
+            field: TextFieldWithBrowseButton,
+            title: String,
+            description: String,
+            chooseFiles: Boolean,
+            chooseFolders: Boolean,
+            extensions: Set<String>? = null,
+        ) {
+            field.addActionListener {
+                var descriptor = FileChooserDescriptor(chooseFiles, chooseFolders, false, false, false, false).apply {
+                    this.title = title
+                    this.description = description
+                }
+                if (extensions != null) {
+                    descriptor = descriptor.withFileFilter { f ->
+                        val ext = f.extension?.lowercase()
+                        ext == null || ext in extensions
+                    }
+                }
+                val initial = field.text.trim().takeIf { it.isNotEmpty() }?.let(::File)
+                    ?.let { if (it.exists()) it else it.parentFile }
+                    ?: project.basePath?.let(::File)
+                val initialVf = initial?.let { LocalFileSystem.getInstance().findFileByIoFile(it) }
+                val chosen = FileChooser.chooseFile(descriptor, project, initialVf) ?: return@addActionListener
+                field.text = chosen.path
+            }
+        }
+
+        bindBrowse(agentPathField, "选择 Agent 可执行文件", "选择 embedded-clion-agent 可执行文件", chooseFiles = true, chooseFolders = false)
+        bindBrowse(openocdPathField, "选择 OpenOCD 可执行文件", "选择 openocd 可执行文件", chooseFiles = true, chooseFolders = false)
+        bindBrowse(scriptsDirField, "选择 OpenOCD scripts 目录", "选择 OpenOCD 内置 scripts 根目录", chooseFiles = false, chooseFolders = true)
+        bindBrowse(
+            elfOverrideField,
+            "选择固件 ELF 文件",
+            "选择用于符号表解析的固件构建产物 (.elf / .axf / .out)",
+            chooseFiles = true,
+            chooseFolders = false,
+            extensions = setOf("elf", "axf", "out"),
+        )
+    }
+
+    private fun updateRttValidationHint() {
+        val raw = rttReadLimitField.text.trim()
+        val parsed = raw.toIntOrNull()
+        if (parsed != null && EmbeddedMonitorSettings.isValidRttReadLimit(parsed)) {
+            rttValidationLabel.foreground = MonitorUiTokens.secondaryText
+            rttValidationLabel.text = "合法（4–256 字节，4 字节倍数，默认 128）"
+        } else {
+            rttValidationLabel.foreground = MonitorUiTokens.errorForeground
+            rttValidationLabel.text = "须为 4–256 之间的 4 字节倍数（当前值无法保存）"
+        }
+    }
+
     override fun createComponent(): JComponent {
+        wireBrowseButtonsOnce()
+        val diagActions = JPanel(WrapLayout(FlowLayout.LEFT, JBUI.scale(6), JBUI.scale(2))).apply {
+            add(JButton("从当前运行配置识别", AllIcons.Actions.Find).apply {
+                toolTipText = "读取 CLion OpenOCD 运行配置并重新扫描构建目录 ELF"
+                addActionListener { rescanProjectConfigAsync() }
+            })
+            add(JButton("连接诊断…", AllIcons.General.InspectionsEye).apply {
+                toolTipText = "查看当前调试会话、探针枚举与 ELF 绑定诊断报告"
+                addActionListener { ConnectionDiagnosticsDialog(project).show() }
+            })
+        }
+        val globalMcpBanner = JBLabel("以下 3 项为全局应用级授权，对当前 CLion 实例中打开的所有项目生效", AllIcons.General.Warning, JBLabel.LEFT).apply {
+            font = JBFont.small().asBold()
+            foreground = MonitorUiTokens.warningForeground
+            iconTextGap = JBUI.scale(6)
+            border = JBUI.Borders.emptyTop(4)
+        }
+        val rttRow = JPanel(WrapLayout(FlowLayout.LEFT, JBUI.scale(6), 0)).apply {
+            add(rttReadLimitField)
+            add(rttValidationLabel)
+        }
+
         panel = FormBuilder.createFormBuilder()
-            .addLabeledComponent("Agent 可执行文件：", agentPathField)
-            .addComponentToRightColumn(JBLabel("留空则自动探测（环境变量 EMBEDDED_CLION_AGENT / 开发目录 / PATH）"))
+            .addComponent(TitledSeparator("连接与探针"))
             .addLabeledComponent("采样后端：", backendCombo)
+            .addLabeledComponent("调试探针：", probeSelector)
             .addLabeledComponent("probe-rs 芯片名：", chipTargetField)
-            .addComponentToRightColumn(JBLabel("空 = 自动识别（仅 probe-rs 后端需要）"))
+            .addComponentToRightColumn(hintLabel("留空自动识别（仅 probe-rs 后端使用）"))
             .addLabeledComponent("OpenOCD 可执行文件：", openocdPathField)
             .addLabeledComponent("OpenOCD scripts 目录：", scriptsDirField)
             .addLabeledComponent("OpenOCD Tcl RPC 端口：", tclPortSpinner)
-            .addLabeledComponent("调试探针：", probeSelector)
-            .addComponentToRightColumn(JButton("连接诊断…").apply {
-                addActionListener { ConnectionDiagnosticsDialog(project).show() }
-            })
+            .addLabeledComponent("Agent 可执行文件：", agentPathField)
             .addComponentToRightColumn(attachOnlyCheck)
             .addComponentToRightColumn(autoStartCheck)
             .addComponentToRightColumn(autoSwitchCheck)
             .addComponentToRightColumn(pauseOnBpCheck)
+            .addComponentToRightColumn(diagActions)
+            .addComponent(TitledSeparator("示波器与采样参数"))
             .addLabeledComponent("SWD 时钟 (Hz)：", speedSpinner)
             .addLabeledComponent("示波采样率 (Hz)：", scopeFrequency)
-            .addLabeledComponent("RTT 单次读取上限 (字节)：", rttReadLimitField)
+            .addLabeledComponent("RTT 单次读取上限 (字节)：", rttRow)
             .addLabeledComponent("实时变量刷新率：", watchFreqCombo)
-            .addSeparator()
-            .addComponentToRightColumn(mcpAccessCheck)
-            .addComponentToRightColumn(JButton("MCP 自检…").apply {
-                addActionListener { McpSelfCheckDialog(project).show() }
-            })
-            .addComponentToRightColumn(JBLabel("MCP 调试授权 · 适用于此 CLion 实例中的所有项目"))
-            .apply { mcpDebugChecks.values.forEach { addComponentToRightColumn(it) } }
-            .addSeparator()
+            .addComponent(TitledSeparator("固件与符号表 (ELF)"))
             .addLabeledComponent("ELF 路径覆盖：", elfOverrideField)
             .addComponentToRightColumn(elfAutoCheck)
-            .addComponent(detectedLabel)
-            .addComponent(JBLabel("提示：attach-only + OpenOCD 后端时，先在 CLion 启动「OpenOCD 下载并运行」，"))
-            .addComponent(JBLabel("本插件经 OpenOCD 的 Tcl RPC(6666) 读内存，不抢占调试器。断点/寄存器用 CLion 原生调试。"))
-            .addComponent(JBLabel("（注意：CLion 默认禁用了 Tcl 端口，请务必在板级 .cfg 文件末尾添加一行「tcl_port 6666」）。"))
+            .addComponentToRightColumn(detectedLabel)
+            .addComponent(TitledSeparator("AI / MCP 权限"))
+            .addComponentToRightColumn(mcpAccessCheck)
+            .addComponentToRightColumn(JButton("MCP 自检…", AllIcons.General.Settings).apply {
+                addActionListener { McpSelfCheckDialog(project).show() }
+            })
+            .addComponentToRightColumn(globalMcpBanner)
+            .apply { mcpDebugChecks.values.forEach { addComponentToRightColumn(it) } }
+            .addComponent(TitledSeparator("OpenOCD 共存提示"))
+            .addComponent(hintLabel("attach-only + OpenOCD 后端时，先在 CLion 启动「OpenOCD 下载并运行」，本插件经 Tcl RPC(6666) 读内存且不抢占调试器。"))
+            .addComponent(hintLabel("CLion 默认禁用 Tcl 端口，请确保板级 .cfg 末尾包含「tcl_port 6666」。"))
+            .addComponentFillVertically(JPanel(), 0)
             .panel
+
         backendCombo.addActionListener { updateBackendFieldStates() }
+        rttReadLimitField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) = updateRttValidationHint()
+        })
         applyFromSettings()
 
         // 扫描构建目录/CMake File API 是磁盘 IO，不能在 EDT 同步做（设置页卡顿）
@@ -100,11 +230,18 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         return panel ?: JBLabel("设置初始化失败")
     }
 
-    private fun updateBackendFieldStates() {
-        val isOcd = backendCombo.selectedItem == "openocd"
+    internal fun updateBackendFieldStates() {
+        val selected = backendCombo.selectedItem as? String
+        val isOcd = selected == "openocd"
+        val isProbeRs = selected == "probe-rs"
+        val isSim = selected == "sim"
         attachOnlyCheck.isEnabled = isOcd
         tclPortSpinner.isEnabled = isOcd
-        chipTargetField.isEnabled = backendCombo.selectedItem == "probe-rs"
+        openocdPathField.isEnabled = isOcd
+        scriptsDirField.isEnabled = isOcd
+        chipTargetField.isEnabled = isProbeRs
+        probeSelector.isEnabled = !isSim
+        speedSpinner.isEnabled = !isSim
     }
 
     private fun detectCandidatesText(): String {
@@ -118,6 +255,18 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
             val text = runCatching { detectCandidatesText() }.getOrElse { "ELF 探测失败: ${it.message}" }
             com.intellij.util.ui.UIUtil.invokeLaterIfNeeded { detectedLabel.text = text }
+        }
+    }
+
+    private fun rescanProjectConfigAsync() {
+        detectedLabel.text = "正在读取 CLion 运行配置与构建产物…"
+        com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread {
+            val cfg = runCatching { OpenOcdConfigReader.readAll(project).firstOrNull() }.getOrNull()
+            val elfSummary = runCatching { detectCandidatesText() }.getOrElse { "ELF 探测失败: ${it.message}" }
+            com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
+                val cfgPart = cfg?.let { "运行配置「${it.name}」(board=${it.boardConfig ?: "未设"}, gdb=${it.gdbPort ?: 3333}) · " } ?: ""
+                detectedLabel.text = "$cfgPart$elfSummary"
+            }
         }
     }
 
@@ -138,6 +287,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         rateSource = s.scopeSource
         scopeFrequency.showRate(rateSource, settings.scopeFrequency(rateSource))
         rttReadLimitField.text = settings.rttReadLimitBytes.toString()
+        updateRttValidationHint()
         watchFreqCombo.selectedItem = "${EmbeddedMonitorSettings.snapWatchFreq(s.watchRefreshFreq)} Hz"
         mcpAccessCheck.isSelected = EmbeddedMonitorMcpAccess.getInstance(project).isEnabled()
         loadDebugPermissions()
@@ -149,11 +299,11 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
     override fun isModified(): Boolean {
         val s = settings.state
         val currentSelectedWatchFreq = watchFreqCombo.selectedItem?.toString()?.substringBefore(" ")?.toIntOrNull() ?: 5
-        return agentPathField.text != s.agentPath ||
+        return agentPathField.text.trim() != s.agentPath.trim() ||
             backendCombo.selectedItem != s.backend ||
-            chipTargetField.text != s.chipTarget ||
-            openocdPathField.text != s.openocdPath ||
-            scriptsDirField.text != s.scriptsDir ||
+            chipTargetField.text.trim() != s.chipTarget.trim() ||
+            openocdPathField.text.trim() != s.openocdPath.trim() ||
+            scriptsDirField.text.trim() != s.scriptsDir.trim() ||
             (tclPortSpinner.value as Int) != s.tclPort ||
             probeSelector.serial != s.probeSerial ||
             attachOnlyCheck.isSelected != s.attachOnly ||
@@ -167,7 +317,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
             currentSelectedWatchFreq != EmbeddedMonitorSettings.snapWatchFreq(s.watchRefreshFreq) ||
             mcpAccessCheck.isSelected != EmbeddedMonitorMcpAccess.getInstance(project).isEnabled() ||
             selectedDebugPermissions() != loadedDebugPermissions ||
-            elfOverrideField.text != s.elfOverride ||
+            elfOverrideField.text.trim() != s.elfOverride.trim() ||
             elfAutoCheck.isSelected != s.elfAuto
     }
 
@@ -219,7 +369,7 @@ class EmbeddedMonitorConfigurable(private val project: Project) : Configurable {
         if (oldPausePolling != pauseOnBpCheck.isSelected) svc?.pushScopeTargets()
         if (svc != null && (newElfOverride != oldElfOverride || newElfAuto != oldElfAuto)) {
             if (newElfOverride.isNotBlank()) {
-                val f = java.io.File(newElfOverride)
+                val f = File(newElfOverride)
                 if (f.isFile) svc.loadElf(f, "手动指定")
             } else if (newElfAuto) {
                 svc.autoDetectElf()

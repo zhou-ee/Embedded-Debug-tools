@@ -38,6 +38,8 @@ import org.embedded.monitor.settings.EmbeddedMonitorSettings
 import org.embedded.monitor.settings.ConnectionDiagnosticsDialog
 import org.embedded.monitor.settings.McpSelfCheckDialog
 import org.embedded.monitor.settings.ScopeFrequencyField
+import org.embedded.monitor.ui.MonitorUiTokens
+import org.embedded.monitor.ui.WrapLayout
 import java.awt.BasicStroke
 import java.awt.BorderLayout
 import java.awt.Color
@@ -96,20 +98,20 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private val service = AgentService.getInstance(project)
     private val settings get() = EmbeddedMonitorSettings.getInstance(project)
 
-    // 顶部控制条（极简紧凑图标化，适配 1/4 屏幕空间）
+    // 顶部控制条（极简紧凑图标化，适配 1/4 屏幕空间；次级工具收拢到「更多」菜单防拥挤）
     private val scopeFrequency = ScopeFrequencyField()
-    private val followButton = JToggleButton("", true).withScopeIcon(AllIcons.General.ArrowRight, "X 轴跟随最新数据")
-    private val autoRangeButton = JToggleButton("", true).withScopeIcon(AllIcons.Actions.MoveTo2, "当前分区的 Y 轴自动量程")
-    private val gridButton = JToggleButton("", true).withScopeIcon(GridIcon(JBUI.scale(14)), "显示或隐藏网格")
-    private val pauseButton = JToggleButton().withScopeIcon(AllIcons.Actions.Pause, "暂停采样更新")
+    private val followButton = JToggleButton("", true).withScopeIcon(AllIcons.General.ArrowRight, "X 轴跟随最新数据", "X 轴跟随最新数据 (R / Home 复位)")
+    private val autoRangeButton = JToggleButton("", true).withScopeIcon(AllIcons.General.FitContent, "当前分区的 Y 轴自动量程")
+    private val gridButton = JToggleButton("", true).withScopeIcon(GridIcon(14), "显示或隐藏网格", "显示或隐藏网格 (G)")
+    private val pauseButton = JToggleButton().withScopeIcon(AllIcons.Actions.Pause, "暂停采样更新", "暂停采样更新 (Space)")
     private val startButton = JButton().withScopeIcon(AllIcons.Actions.Execute, "开始采样")
     private val stopButton = JButton().withScopeIcon(AllIcons.Actions.Suspend, "停止采样")
     private val clearButton = JButton().withScopeIcon(AllIcons.Actions.GC, "清空波形数据")
-    private val exportButton = JButton().withScopeIcon(AllIcons.ToolbarDecorator.Export, "导出 CSV")
     private val spectrumButton = JButton().withScopeIcon(ScopeSpectrumIcon, "FFT 频谱分析", "FFT 频谱分析 · 当前可见波形")
-    private val diagnosticsButton = JButton().withScopeIcon(AllIcons.Actions.ListFiles, "示波诊断记录", "保存、打开或对比诊断记录")
+    private val rangeButton = JButton().withScopeIcon(AllIcons.Actions.Selectall, "示波时间选区", "设置时间选区 · Shift 拖选 (Esc 清除)")
     private val timelineButton = JToggleButton().withScopeIcon(AllIcons.General.History, "示波事件时间线")
-    private val rangeButton = JButton().withScopeIcon(AllIcons.Actions.Selectall, "示波时间选区", "设置时间选区 · Shift 拖选")
+    private val moreButton = JButton().withScopeIcon(AllIcons.Actions.More, "导出与诊断工具", "导出 CSV、诊断记录、连接诊断与 MCP 自检")
+    private var exportInFlight = false
     private val actualRateLabel = JBLabel("0 Hz")
     private val droppedLabel = JBLabel("")
 
@@ -134,14 +136,34 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         border = null
         isOpaque = false
         viewport.isOpaque = false
-        preferredSize = Dimension(100, JBUI.scale(32))
-        minimumSize = Dimension(50, JBUI.scale(28))
+        preferredSize = Dimension(JBUI.scale(100), JBUI.scale(30))
+        minimumSize = Dimension(JBUI.scale(50), JBUI.scale(28))
+        horizontalScrollBar.addComponentListener(object : java.awt.event.ComponentAdapter() {
+            override fun componentShown(e: java.awt.event.ComponentEvent?) = updateChipsScrollHeight()
+            override fun componentHidden(e: java.awt.event.ComponentEvent?) = updateChipsScrollHeight()
+        })
     }
 
-    // 状态栏
+    private fun updateChipsScrollHeight() {
+        val barH = if (chipsScrollPane.horizontalScrollBar.isVisible) {
+            chipsScrollPane.horizontalScrollBar.preferredSize.height
+        } else 0
+        val desiredH = JBUI.scale(30) + barH
+        if (chipsScrollPane.preferredSize.height != desiredH) {
+            chipsScrollPane.preferredSize = Dimension(JBUI.scale(100), desiredH)
+            chipsScrollPane.revalidate()
+        }
+    }
+
+    // 状态栏（左侧状态摘要 + 右侧独立错误提示，避免长文本挤掉错误信息）
     private val statusLabel = JBLabel("就绪").apply {
-        font = JBFont.label().deriveFont(10.5f)
-        foreground = JBColor.GRAY
+        font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f)
+        foreground = MonitorUiTokens.secondaryText
+    }
+    private val errorLabel = JBLabel("").apply {
+        font = MonitorUiTokens.labelFont(Font.BOLD, 10.5f)
+        foreground = MonitorUiTokens.errorForeground
+        isVisible = false
     }
 
     // 表格模型（保留用于底层数据同步及单元测试兼容性）
@@ -154,8 +176,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     /** 曲线显示策略：连线/散点/阶梯/平滑（独立前端选择，仅影响渲染） */
     /** 示波数据源：SWD 轮询 / RTT 推送 / UART（COM 口，同时供 Watch/日志） */
     private val scopeSourceCombo = JComboBox(arrayOf("SWD 轮询", "RTT 推送", "UART (COM 口)")).apply {
-        preferredSize = Dimension(JBUI.scale(96), JBUI.scale(22))
-        font = JBFont.label().deriveFont(10.5f)
+        prototypeDisplayValue = "UART (COM 口)"
+        font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f)
         toolTipText = "示波数据来源：SWD 轮询（默认）/ RTT（目标机经调试通道推送）/ UART（COM 口独立通路，" +
                 "承载示波与日志链路；实时变量监视不走 UART，仍需 SWD 调试态）"
         addActionListener {
@@ -184,8 +206,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     /** UART 串口号：下拉列出系统串口，亦可手输（agent 经注册表枚举） */
     private val uartPortCombo = JComboBox<String>().apply {
         isEditable = true
-        preferredSize = Dimension(JBUI.scale(88), JBUI.scale(22))
-        font = JBFont.label().deriveFont(10.5f)
+        prototypeDisplayValue = "COM128"
+        font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f)
         toolTipText = "UART 串口号（可手输；下拉枚举系统串口）"
         isVisible = false
         addItemListener {
@@ -193,13 +215,13 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
     }
     private val uartPortLabel = JBLabel("串口").apply {
-        font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY
+        font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f); foreground = MonitorUiTokens.secondaryText
         isVisible = false
     }
     private val uartBaudCombo = JComboBox(arrayOf("921600", "460800", "230400", "115200")).apply {
         isEditable = true
-        preferredSize = Dimension(JBUI.scale(80), JBUI.scale(22))
-        font = JBFont.label().deriveFont(10.5f)
+        prototypeDisplayValue = "921600"
+        font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f)
         toolTipText = "UART 波特率（下位机固件匹配）"
         isVisible = false
         addItemListener {
@@ -228,17 +250,19 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     }
 
     private val displayModeCombo = JComboBox(arrayOf("连线", "散点", "阶梯", "平滑")).apply {
-        preferredSize = Dimension(JBUI.scale(72), JBUI.scale(22))
-        font = JBFont.label().deriveFont(10.5f)
+        prototypeDisplayValue = "阶梯"
+        font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f)
         toolTipText = "曲线显示策略：连线（缺样维持）/ 散点 / 阶梯 / 平滑"
     }
     private val plotLayoutCombo = JComboBox(arrayOf("叠加", "分区")).apply {
+        prototypeDisplayValue = "分区"
+        font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f)
         toolTipText = "分区共用横轴和游标，每区独立设置 Y 轴。在通道菜单中分配分区。"
         accessibleContext.accessibleName = "示波器布局"
     }
     private val timeAxisCombo = JComboBox(arrayOf("主机时间")).apply {
-        preferredSize = Dimension(JBUI.scale(110), JBUI.scale(22))
-        font = JBFont.label().deriveFont(10.5f)
+        prototypeDisplayValue = "主机时间 (样本通道)"
+        font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f)
         toolTipText = "选择横轴来源：主机时间或变量原值。无符号整数按位宽展开回绕。"
         accessibleContext.accessibleName = "横轴来源"
     }
@@ -251,7 +275,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     private val tableTimer = Timer(250) { refreshTable() }
 
     init {
-        border = BorderFactory.createEmptyBorder(2, 2, 2, 2)
+        border = JBUI.Borders.empty(2)
         scopeSourceCombo.selectedIndex = when (settings.scopeSource) {
             "rtt" -> 1; "uart" -> 2; else -> 0
         }
@@ -320,6 +344,14 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         waveform.onTimeSelection = { bounds ->
             displayedStreamId?.let { applyTimeSelection(it, bounds, clamp = true) }
         }
+        waveform.onTogglePauseRequest = { pauseButton.doClick() }
+        waveform.onGridChange = { gridVisible -> gridButton.isSelected = gridVisible }
+        waveform.onClearTimeSelectionRequest = {
+            if (service.scopeSelection != null) {
+                service.clearScopeSelection()
+                refreshSelection()
+            }
+        }
 
         // 支持水平鼠标滚轮平滑滚动通道栏
         chipsScrollPane.addMouseWheelListener { e: MouseWheelEvent ->
@@ -352,10 +384,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         followButton.addActionListener { waveform.setFollowLatest(followButton.isSelected) }
         autoRangeButton.addActionListener { waveform.setAutoRange(autoRangeButton.isSelected) }
         gridButton.addActionListener { waveform.setGrid(gridButton.isSelected) }
-        exportButton.addActionListener { showExportActions() }
         spectrumButton.addActionListener { showSpectrum() }
-        diagnosticsButton.addActionListener { showDiagnosticActions() }
         rangeButton.addActionListener { showRangeActions() }
+        moreButton.addActionListener { showMoreActions() }
         timelineButton.addActionListener {
             timeline.isVisible = timelineButton.isSelected
             if (timeline.isVisible) {
@@ -402,20 +433,24 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     }
 
     private fun buildControls(): JBPanel<JBPanel<*>> {
-        // 两行布局：第一行主操作/状态，第二行显示策略与时间轴（一行摆不下）
-        val root = JBPanel<JBPanel<*>>(java.awt.BorderLayout())
-        val bar = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), JBUI.scale(2)))
-        bar.border = BorderFactory.createEmptyBorder(1, 2, 0, 2)
-        val bar2 = JBPanel<JBPanel<*>>(FlowLayout(FlowLayout.LEFT, JBUI.scale(4), JBUI.scale(0)))
-        bar2.border = BorderFactory.createEmptyBorder(0, 2, 2, 2)
-        root.add(bar, java.awt.BorderLayout.NORTH)
-        root.add(bar2, java.awt.BorderLayout.CENTER)
+        // 使用 BoxLayout(Y_AXIS) + WrapLayout：窄窗口折行时正确回报首选高度，绝不裁剪控件
+        val root = JBPanel<JBPanel<*>>().apply {
+            layout = javax.swing.BoxLayout(this, javax.swing.BoxLayout.Y_AXIS)
+            border = JBUI.Borders.customLine(JBColor.border(), 0, 0, 1, 0)
+        }
+        val bar = JBPanel<JBPanel<*>>(WrapLayout(FlowLayout.LEFT, JBUI.scale(4), JBUI.scale(2))).apply {
+            border = JBUI.Borders.empty(2, 2, 0, 2)
+            alignmentX = Component.LEFT_ALIGNMENT
+        }
+        val bar2 = JBPanel<JBPanel<*>>(WrapLayout(FlowLayout.LEFT, JBUI.scale(4), JBUI.scale(2))).apply {
+            border = JBUI.Borders.empty(0, 2, 2, 2)
+            alignmentX = Component.LEFT_ALIGNMENT
+        }
+        root.add(bar)
+        root.add(bar2)
 
-        scopeFrequency.preferredSize = Dimension(JBUI.scale(85), JBUI.scale(22))
-        scopeFrequency.minimumSize = Dimension(JBUI.scale(75), JBUI.scale(22))
-
-        actualRateLabel.font = JBFont.label().deriveFont(10.5f)
-        droppedLabel.font = JBFont.label().deriveFont(10.5f)
+        actualRateLabel.font = MonitorUiTokens.monoFont(Font.PLAIN, 10.5f)
+        droppedLabel.font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f)
 
         bar.add(startButton)
         bar.add(stopButton)
@@ -426,27 +461,26 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar.add(autoRangeButton)
         bar.add(gridButton)
         bar.add(separator())
-        bar.add(exportButton)
         bar.add(spectrumButton)
         bar.add(rangeButton)
-        bar.add(diagnosticsButton)
         bar.add(timelineButton)
+        bar.add(moreButton)
         bar.add(separator())
         bar.add(scopeFrequency)
-        bar.add(JBLabel("Hz").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+        bar.add(JBLabel("Hz").apply { font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f); foreground = MonitorUiTokens.secondaryText })
         bar.add(separator())
         bar.add(actualRateLabel)
         bar.add(droppedLabel)
 
-        bar2.add(JBLabel("数据源").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+        bar2.add(JBLabel("数据源").apply { font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f); foreground = MonitorUiTokens.secondaryText })
         bar2.add(scopeSourceCombo)
         bar2.add(uartPortLabel)
         bar2.add(uartPortCombo)
         bar2.add(uartBaudCombo)
-        bar2.add(JBLabel("显示").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+        bar2.add(JBLabel("显示").apply { font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f); foreground = MonitorUiTokens.secondaryText })
         bar2.add(displayModeCombo)
         bar2.add(plotLayoutCombo)
-        bar2.add(JBLabel("横轴").apply { font = JBFont.label().deriveFont(10.5f); foreground = JBColor.GRAY })
+        bar2.add(JBLabel("横轴").apply { font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f); foreground = MonitorUiTokens.secondaryText })
         bar2.add(timeAxisCombo)
 
         return root
@@ -459,15 +493,21 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
 
     private fun buildBottomBar(): JComponent {
+        val statusRow = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
+            isOpaque = false
+            border = JBUI.Borders.emptyTop(1)
+            add(statusLabel, BorderLayout.CENTER)
+            add(errorLabel, BorderLayout.EAST)
+        }
         val bar = JPanel(BorderLayout()).apply {
             border = BorderFactory.createCompoundBorder(
-                BorderFactory.createMatteBorder(1, 0, 0, 0, JBColor.border()),
-                BorderFactory.createEmptyBorder(1, 4, 2, 4),
+                JBUI.Borders.customLine(JBColor.border(), 1, 0, 0, 0),
+                JBUI.Borders.empty(2, 4, 2, 4),
             )
             background = JBColor.PanelBackground
         }
         bar.add(chipsScrollPane, BorderLayout.CENTER)
-        bar.add(statusLabel, BorderLayout.SOUTH)
+        bar.add(statusRow, BorderLayout.SOUTH)
         return bar
     }
 
@@ -481,8 +521,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         if (vars.isEmpty()) {
             val empty = chipsContainer.components.filterIsInstance<JBLabel>().firstOrNull()
                 ?: JBLabel("暂无通道 · 点击 [+] 添加").apply {
-                    foreground = JBColor.GRAY
-                    font = JBFont.label().deriveFont(11f)
+                    foreground = MonitorUiTokens.secondaryText
+                    font = MonitorUiTokens.labelFont(Font.PLAIN, 11f)
                     cursor = Cursor.getPredefinedCursor(Cursor.HAND_CURSOR)
                     addMouseListener(object : MouseAdapter() {
                         override fun mousePressed(e: MouseEvent) {
@@ -492,15 +532,16 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 }
             desired.add(empty)
         }
-        var sizeChanged = false
+        var metaSizeChanged = false
         for (channel in vars) {
             val last = lastValues[channel.channelId]
             val chip = existing[channel.channelId] ?: ChannelChipPanel(channel, last)
+            val prevKey = chip.layoutKey()
             chip.variable = channel
             chip.lastValue = last
             chip.updateTooltip()
-            if (chip.width > 0 && chip.width != chip.preferredSize.width) {
-                sizeChanged = true
+            if (prevKey != chip.layoutKey()) {
+                metaSizeChanged = true
             }
             chip.repaint()
             desired.add(chip)
@@ -514,9 +555,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 else if (chipsContainer.getComponentZOrder(component) != index) chipsContainer.setComponentZOrder(component, index)
             }
         }
-        if (structureChanged || sizeChanged) {
+        if (structureChanged || metaSizeChanged) {
             chipsContainer.revalidate()
             chipsContainer.repaint()
+            updateChipsScrollHeight()
         }
     }
 
@@ -565,7 +607,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 }
 
                 private fun handleMouse(e: MouseEvent) {
-                    if (e.isPopupTrigger || e.button == MouseEvent.BUTTON3) {
+                    if (e.isPopupTrigger) {
                         showChannelContextMenu(variable, e)
                         return
                     }
@@ -620,20 +662,44 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 "• 点击右侧 ×：移除该通道</html>"
         }
 
-        override fun getPreferredSize(): Dimension {
-            val fm = getFontMetrics(JBFont.label().deriveFont(11f))
-            val text = buildText()
-            val textW = fm.stringWidth(text).coerceAtMost(JBUI.scale(160))
-            val w = JBUI.scale(7 + 8 + 6 + 18) + textW
-            val h = JBUI.scale(22)
-            return Dimension(w, h)
+        fun layoutKey(): String {
+            val isX = variable.channelId == service.scopeXAxisChannelId
+            val lane = if (settings.state.scopeSplitDisplay) variable.displayLane else 0
+            return "$isX:$lane:${variable.name}"
         }
 
-        private fun buildText(): String {
+        private fun namePrefixText(): String {
             if (variable.channelId == service.scopeXAxisChannelId) return "X · ${variable.name}"
-            val valStr = lastValue?.let { ": " + formatValue(it) } ?: ""
             val lane = if (settings.state.scopeSplitDisplay) "${variable.displayLane} · " else ""
-            return "$lane${variable.name}$valStr"
+            return "$lane${variable.name}"
+        }
+
+        private fun truncateText(text: String, fm: java.awt.FontMetrics, maxW: Int): String {
+            if (maxW <= 0 || fm.stringWidth(text) <= maxW) return text
+            val ellipsis = "..."
+            val ellipsisW = fm.stringWidth(ellipsis)
+            if (ellipsisW >= maxW) return ""
+            var lo = 0
+            var hi = text.length
+            while (lo < hi) {
+                val mid = (lo + hi + 1) ushr 1
+                if (fm.stringWidth(text.substring(0, mid)) + ellipsisW <= maxW) lo = mid else hi = mid - 1
+            }
+            return text.substring(0, lo) + ellipsis
+        }
+
+        override fun getPreferredSize(): Dimension {
+            val nameFont = MonitorUiTokens.labelFont(Font.PLAIN, 11f)
+            val valFont = MonitorUiTokens.monoFont(Font.PLAIN, 10.5f)
+            val nameFm = getFontMetrics(nameFont)
+            val valFm = getFontMetrics(valFont)
+            val isX = variable.channelId == service.scopeXAxisChannelId
+            val nameW = nameFm.stringWidth(namePrefixText()).coerceAtMost(JBUI.scale(128))
+            // 数值区采用固定等宽列宽，250ms 数值刷新只 repaint() 不触发 revalidate()，杜绝胶囊左右抖动
+            val valueColW = if (isX) 0 else valFm.stringWidth(": -1234.56") + JBUI.scale(2)
+            val w = JBUI.scale(7 + 8 + 6 + 18 + 4) + nameW + valueColW
+            val h = maxOf(JBUI.scale(22), nameFm.height + JBUI.scale(6))
+            return Dimension(w, h)
         }
 
         override fun paintComponent(g: Graphics) {
@@ -645,8 +711,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 val w = width
                 val h = height
                 val arc = JBUI.scale(12)
-                val isDark = !JBColor.isBright()
-                val color = ScopePalette.colorForVar(variable)
+                val isDark = MonitorUiTokens.isDarkTheme()
+                val color = MonitorUiTokens.channelColor(variable, isDark)
 
                 // 背景
                 val bg = when {
@@ -665,10 +731,11 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 }
                 g2.color = borderColor
                 if (!variable.visible) {
-                    val dashed = BasicStroke(1f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 10f, floatArrayOf(3f, 2f), 0f)
-                    g2.stroke = dashed
+                    val d1 = MonitorUiTokens.scaleFloat(3f)
+                    val d2 = MonitorUiTokens.scaleFloat(2f)
+                    g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1f), BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 10f, floatArrayOf(d1, d2), 0f)
                 } else {
-                    g2.stroke = BasicStroke(1.2f)
+                    g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1.2f))
                 }
                 g2.drawRoundRect(0, 0, w - 1, h - 1, arc, arc)
 
@@ -680,44 +747,63 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                     g2.color = color
                     g2.fillOval(dotX, dotY, dotSize, dotSize)
                 } else {
-                    g2.stroke = BasicStroke(1.2f)
-                    g2.color = JBColor.GRAY
+                    g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1.2f))
+                    g2.color = MonitorUiTokens.secondaryText
                     g2.drawOval(dotX, dotY, dotSize, dotSize)
                 }
 
-                // 2. 文本 (Name + Value) 带防溢出裁切
+                // 2. 文本：左侧变量名（超长省略号） + 右侧等宽数值列（右对齐防抖动）
                 val closeBoxX = w - JBUI.scale(16)
                 val textX = dotX + dotSize + JBUI.scale(6)
-                val maxTextW = closeBoxX - textX - JBUI.scale(4)
+                val availW = closeBoxX - textX - JBUI.scale(4)
+                val isX = variable.channelId == service.scopeXAxisChannelId
 
-                g2.font = JBFont.label().deriveFont(11f)
-                val fm = g2.fontMetrics
-                val textY = (h - fm.height) / 2 + fm.ascent
-                g2.color = if (variable.visible) {
+                val nameFont = MonitorUiTokens.labelFont(Font.PLAIN, 11f)
+                val valFont = MonitorUiTokens.monoFont(Font.PLAIN, 10.5f)
+                val nameFm = g2.getFontMetrics(nameFont)
+                val valFm = g2.getFontMetrics(valFont)
+                val fgColor = if (variable.visible) {
                     if (isHovered) JBColor.foreground() else JBColor(Color(0x24, 0x29, 0x2f), Color(0xdf, 0xe2, 0xe7))
                 } else {
-                    JBColor.GRAY
+                    MonitorUiTokens.secondaryText
                 }
-                if (maxTextW > 0) {
-                    val oldClip = g2.clip
-                    g2.clipRect(textX, 0, maxTextW, h)
-                    g2.drawString(buildText(), textX, textY)
-                    g2.clip = oldClip
+                if (availW > 0) {
+                    if (isX) {
+                        g2.font = nameFont
+                        g2.color = fgColor
+                        val textY = (h - nameFm.height) / 2 + nameFm.ascent
+                        g2.drawString(truncateText(namePrefixText(), nameFm, availW), textX, textY)
+                    } else {
+                        val valText = lastValue?.let { formatValue(it) } ?: "-"
+                        val valueColW = minOf(availW / 2 + JBUI.scale(16), valFm.stringWidth(": -1234.56") + JBUI.scale(2))
+                        val nameMaxW = (availW - valueColW).coerceAtLeast(JBUI.scale(24))
+                        g2.font = nameFont
+                        g2.color = fgColor
+                        val nameY = (h - nameFm.height) / 2 + nameFm.ascent
+                        g2.drawString(truncateText(namePrefixText(), nameFm, nameMaxW), textX, nameY)
+
+                        g2.font = valFont
+                        g2.color = if (variable.visible) color else MonitorUiTokens.secondaryText
+                        val valY = (h - valFm.height) / 2 + valFm.ascent
+                        val renderedVal = truncateText(valText, valFm, valueColW - JBUI.scale(4))
+                        val valX = (closeBoxX - JBUI.scale(4) - valFm.stringWidth(renderedVal)).coerceAtLeast(textX + nameMaxW + JBUI.scale(2))
+                        g2.drawString(renderedVal, valX, valY)
+                    }
                 }
 
                 // 3. 右侧小 × (Close Button)
-                val closeBoxY = (h - JBUI.scale(10)) / 2
                 val closeSize = JBUI.scale(10)
+                val closeBoxY = (h - closeSize) / 2
 
                 if (isCloseHovered) {
                     g2.color = if (isDark) Color(0x5c, 0x22, 0x22, 180) else Color(0xff, 0xdd, 0xdd)
                     g2.fillOval(closeBoxX - JBUI.scale(2), closeBoxY - JBUI.scale(1), closeSize + JBUI.scale(4), closeSize + JBUI.scale(4))
-                    g2.color = JBColor.RED
+                    g2.color = MonitorUiTokens.errorForeground
                 } else {
-                    g2.color = if (isDark) Color(0x78, 0x82, 0x8f) else Color(0x9a, 0xa4, 0xb2)
+                    g2.color = MonitorUiTokens.secondaryText
                 }
 
-                g2.stroke = BasicStroke(1.4f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+                g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1.4f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
                 val cx = closeBoxX + JBUI.scale(1)
                 val cy = closeBoxY + JBUI.scale(1)
                 val cs = closeSize - JBUI.scale(2)
@@ -751,9 +837,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
 
         override fun getPreferredSize(): Dimension {
-            val fm = getFontMetrics(font)
+            val f = MonitorUiTokens.labelFont(Font.PLAIN, 11f)
+            val fm = getFontMetrics(f)
             val w = fm.stringWidth("+ 添加通道") + JBUI.scale(16)
-            val h = JBUI.scale(22)
+            val h = maxOf(JBUI.scale(22), fm.height + JBUI.scale(6))
             return Dimension(w, h)
         }
 
@@ -765,21 +852,22 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 val w = width
                 val h = height
                 val arc = JBUI.scale(12)
-                val isDark = !JBColor.isBright()
+                val isDark = MonitorUiTokens.isDarkTheme()
 
                 if (isHovered) {
                     g2.color = if (isDark) Color(0x35, 0x3d, 0x48) else Color(0xe5, 0xec, 0xf6)
                     g2.fillRoundRect(0, 0, w, h, arc, arc)
                 }
 
-                val accentColor = JBColor(Color(0x2B, 0x73, 0xEB), Color(0x58, 0x9D, 0xF6))
+                val accentColor = MonitorUiTokens.infoForeground
                 g2.color = if (isHovered) accentColor else if (isDark) Color(0x45, 0x4d, 0x58) else Color(0xc8, 0xd0, 0xdc)
-                val dashed = BasicStroke(1f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 10f, floatArrayOf(3f, 2f), 0f)
-                g2.stroke = dashed
+                val d1 = MonitorUiTokens.scaleFloat(3f)
+                val d2 = MonitorUiTokens.scaleFloat(2f)
+                g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1f), BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 10f, floatArrayOf(d1, d2), 0f)
                 g2.drawRoundRect(0, 0, w - 1, h - 1, arc, arc)
 
-                g2.font = JBFont.label().deriveFont(11f)
-                g2.color = if (isHovered) accentColor else JBColor.GRAY
+                g2.font = MonitorUiTokens.labelFont(Font.PLAIN, 11f)
+                g2.color = if (isHovered) accentColor else MonitorUiTokens.secondaryText
                 val text = "+ 添加通道"
                 val fm = g2.fontMetrics
                 val textX = (w - fm.stringWidth(text)) / 2
@@ -797,8 +885,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
         // 1. 显示 / 隐藏
         val toggleText = if (variable.visible) "隐藏该通道波形" else "显示该通道波形"
-        val toggleIcon = if (variable.visible) AllIcons.Actions.Show else AllIcons.Actions.CheckMulticaret
-        menu.add(JMenuItem(toggleText, toggleIcon).apply {
+        menu.add(JMenuItem(toggleText, AllIcons.Actions.ToggleVisibility).apply {
             isEnabled = variable.channelId != service.scopeXAxisChannelId
             addActionListener {
                 val newVal = !variable.visible
@@ -829,7 +916,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
         // 2. 更改通道颜色 (Preset + Custom Color)
         val colorMenu = JMenu("更改通道颜色").apply {
-            icon = AllIcons.General.Modified
+            icon = AllIcons.Actions.Colors
         }
         val presetNames = listOf(
             "天蓝 (Blue)", "浅绿 (Green)", "珊瑚红 (Red)", "金黄 (Yellow)",
@@ -871,12 +958,12 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         })
         menu.add(colorMenu)
 
-        // 3. 数据解码格式 (Format)
+        // 3. 数据解码格式 (Format) —— 使用原生 JRadioButtonMenuItem 替代手写 "✓"
         val formatMenu = JMenu("数据解码格式 (${variable.format})").apply {
             icon = AllIcons.Actions.Edit
         }
         if (variable.expression != null) {
-            formatMenu.add(JMenuItem(if (variable.formatOverride) "自动（跟随固件类型）" else "自动（跟随固件类型）  ✓").apply {
+            formatMenu.add(javax.swing.JRadioButtonMenuItem("自动（跟随固件类型）", !variable.formatOverride).apply {
                 addActionListener {
                     service.setScopeVariableFormat(variable.channelId, null)
                     refreshWaveform()
@@ -887,9 +974,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
         for (fmt in ValueFormat.entries) {
             val isCurrent = variable.format == fmt && (variable.expression == null || variable.formatOverride)
-            val mark = if (isCurrent) "  ✓" else ""
-            formatMenu.add(JMenuItem("${fmt.name} (${fmt.byteSize}B)$mark").apply {
-                if (isCurrent) font = font.deriveFont(Font.BOLD)
+            formatMenu.add(javax.swing.JRadioButtonMenuItem("${fmt.name} (${fmt.byteSize}B)", isCurrent).apply {
                 isEnabled = variable.expression == null || fmt.byteSize == variable.size
                 addActionListener {
                     service.setScopeVariableFormat(variable.channelId, fmt)
@@ -903,7 +988,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
         // 4. 调节 Y 轴范围 (Y-Axis Range)
         val yMenu = JMenu("调节 Y 轴范围").apply {
-            icon = AllIcons.Actions.MoveTo2
+            icon = AllIcons.General.FitContent
             isEnabled = variable.channelId != service.scopeXAxisChannelId
         }
         yMenu.add(JMenuItem("自适应此通道范围 (Fit Channel Range)").apply {
@@ -1075,17 +1160,36 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         waveform.setValuePerDivision(value, lane)
     }
 
-    private fun showDiagnosticActions() {
+    private fun showMoreActions() {
+        val selected = service.scopeSelection
+        val view = waveform.currentTimeBounds()?.let { bounds ->
+            displayedStreamId?.let { ScopeSelection(it, bounds) }
+        }
         JPopupMenu().apply {
-            add(JMenuItem("打开诊断记录…").apply { addActionListener { openDiagnosticRecords() } })
-            add(JMenuItem("保存最近一次 MCP 抓取…").apply { addActionListener { saveDiagnosticRecord(latestCapture = true) } })
-            add(JMenuItem(if (service.scopeSelection == null) "保存最近 2 秒波形…" else "保存选区波形…").apply {
+            val exportMenu = JMenu("导出 CSV").apply {
+                icon = AllIcons.ToolbarDecorator.Export
+                isEnabled = !exportInFlight
+                add(JMenuItem("导出时间选区…").apply {
+                    isEnabled = selected != null
+                    addActionListener { selected?.let { exportCsv(it) } }
+                })
+                add(JMenuItem("导出当前时间视窗…").apply {
+                    isEnabled = view != null
+                    addActionListener { view?.let { exportCsv(it, clipToRetained = true) } }
+                })
+                add(JMenuItem("导出全部保留采样…").apply { addActionListener { exportCsv(null) } })
+            }
+            add(exportMenu)
+            addSeparator()
+            add(JMenuItem("打开诊断记录…", AllIcons.Actions.ListFiles).apply { addActionListener { openDiagnosticRecords() } })
+            add(JMenuItem("保存最近一次 MCP 抓取…", AllIcons.Actions.MenuSaveall).apply { addActionListener { saveDiagnosticRecord(latestCapture = true) } })
+            add(JMenuItem(if (selected == null) "保存最近 2 秒波形…" else "保存选区波形…", AllIcons.Actions.MenuSaveall).apply {
                 addActionListener { saveDiagnosticRecord(latestCapture = false) }
             })
             addSeparator()
-            add(JMenuItem("连接诊断…").apply { addActionListener { ConnectionDiagnosticsDialog(project).show() } })
-            add(JMenuItem("MCP 自检…").apply { addActionListener { McpSelfCheckDialog(project).show() } })
-            show(diagnosticsButton, 0, diagnosticsButton.height)
+            add(JMenuItem("连接诊断…", AllIcons.General.InspectionsEye).apply { addActionListener { ConnectionDiagnosticsDialog(project).show() } })
+            add(JMenuItem("MCP 自检…", AllIcons.General.Settings).apply { addActionListener { McpSelfCheckDialog(project).show() } })
+            show(moreButton, 0, moreButton.height)
         }
     }
 
@@ -1131,10 +1235,15 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         if (displayedSelection == selection) return
         displayedSelection = selection
         waveform.setTimeSelection(selection?.bounds)
-        rangeButton.toolTipText = selection?.bounds?.let { "时间选区 ${scopeSeconds(it.fromNs)} ～ ${scopeSeconds(it.toNs)} s" }
-            ?: "设置时间选区 · Shift 拖选"
+        rangeButton.toolTipText = selection?.bounds?.let { "时间选区 ${scopeSeconds(it.fromNs)} ～ ${scopeSeconds(it.toNs)} s (按 Esc 清除)" }
+            ?: "设置时间选区 · Shift 拖选 (Esc 清除)"
+        rangeButton.border = if (selection != null) {
+            JBUI.Borders.customLine(JBUI.CurrentTheme.Focus.focusColor(), 1)
+        } else {
+            javax.swing.UIManager.getBorder("Button.border")
+        }
         spectrumButton.toolTipText = if (selection == null) "FFT 频谱分析 · 当前可见波形" else "FFT 频谱分析 · 时间选区"
-        exportButton.toolTipText = if (selection == null) "导出 CSV · 当前视窗或保留采样" else "导出 CSV · 时间选区、当前视窗或保留采样"
+        moreButton.toolTipText = if (selection == null) "导出 CSV（当前视窗/保留采样）、诊断记录与自检" else "导出 CSV（时间选区/视窗）、诊断记录与自检"
     }
 
     private fun visibleScopeIds() = service.scopeVariables.filter { it.visible && it.resolved }
@@ -1213,12 +1322,12 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     private fun <T> runDiagnosticWork(work: () -> T, show: (T) -> Unit) {
         val app = ApplicationManager.getApplication()
-        diagnosticsButton.isEnabled = false
+        moreButton.isEnabled = false
         app.executeOnPooledThread {
             val result = runCatching(work)
             app.invokeLater {
                 if (disposed || project.isDisposed) return@invokeLater
-                diagnosticsButton.isEnabled = true
+                moreButton.isEnabled = true
                 result.fold(show) { Messages.showErrorDialog(project, it.message ?: "无法访问本地诊断记录。", "诊断记录") }
             }
         }
@@ -1251,28 +1360,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         ScopeSpectrumDialog(project, snapshot.channels, if (snapshot.withinTimeWindow) "当前时间窗" else "保留采样").show()
     }
 
-    private fun showExportActions() {
-        val selected = service.scopeSelection
-        val view = waveform.currentTimeBounds()?.let { bounds ->
-            displayedStreamId?.let { ScopeSelection(it, bounds) }
-        }
-        JPopupMenu().apply {
-            add(JMenuItem("导出时间选区…").apply {
-                isEnabled = selected != null
-                addActionListener { selected?.let { exportCsv(it) } }
-            })
-            add(JMenuItem("导出当前时间视窗…").apply {
-                isEnabled = view != null
-                addActionListener { view?.let { exportCsv(it, clipToRetained = true) } }
-            })
-            add(JMenuItem("导出全部保留采样…").apply { addActionListener { exportCsv(null) } })
-            show(exportButton, 0, exportButton.height)
-        }
-    }
-
     private fun exportCsv(selected: ScopeSelection? = service.scopeSelection, clipToRetained: Boolean = false) {
         val visibleIds = if (selected == null) emptySet() else visibleScopeIds()
-        exportButton.isEnabled = false
+        exportInFlight = true
         ApplicationManager.getApplication().executeOnPooledThread {
             val result = runCatching<((Writer) -> Int)> {
                 if (selected != null) {
@@ -1290,23 +1380,26 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             }
             com.intellij.util.ui.UIUtil.invokeLaterIfNeeded {
                 if (disposed || project.isDisposed) return@invokeLaterIfNeeded
-                exportButton.isEnabled = true
+                exportInFlight = false
                 val write = result.getOrElse {
                     Messages.showErrorDialog(project, it.message ?: "无法读取波形。", "导出 CSV")
                     return@invokeLaterIfNeeded
                 }
-                val chooser = javax.swing.JFileChooser()
-                chooser.dialogTitle = "导出 CSV"
-                chooser.selectedFile = java.io.File(when {
+                val defaultName = when {
                     selected == null -> "scope_data.csv"
                     clipToRetained -> "scope_view.csv"
                     else -> "scope_selection.csv"
-                })
-                if (chooser.showSaveDialog(this) != javax.swing.JFileChooser.APPROVE_OPTION) return@invokeLaterIfNeeded
-                val path = chooser.selectedFile.path.let { if (it.endsWith(".csv", true)) it else "$it.csv" }
+                }
+                val saver = com.intellij.openapi.fileChooser.FileChooserFactory.getInstance().createSaveFileDialog(
+                    com.intellij.openapi.fileChooser.FileSaverDescriptor("导出 CSV", "将示波采样数据导出为 CSV 文件", "csv"),
+                    project,
+                )
+                val baseDir = project.basePath?.let { com.intellij.openapi.vfs.LocalFileSystem.getInstance().findFileByPath(it) }
+                val wrapper = saver.save(baseDir, defaultName) ?: return@invokeLaterIfNeeded
+                val chosenFile = wrapper.file
+                val path = chosenFile.path.let { if (it.endsWith(".csv", true)) it else "$it.csv" }
                 val replace = java.io.File(path).exists()
-                if (!replace || Messages.showYesNoDialog(project, "覆盖已有文件？\n$path", "导出 CSV",
-                        Messages.getWarningIcon()) == Messages.YES) writeCsvPooled(path, replace, write)
+                writeCsvPooled(path, replace, write)
             }
         }
     }
@@ -1451,7 +1544,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 slowLabel to rtt?.slowDrains,
                 "IPC 样本缺口" to lost,
             ).filter { (_, n) -> n != null && n > 0 }.joinToString(" · ") { (label, n) -> "$label $n" }
-            droppedLabel.foreground = JBColor.RED
+            droppedLabel.foreground = MonitorUiTokens.errorForeground
             droppedLabel.toolTipText = buildString {
                 append("RTT 慢排空指单次读取超过 25 ms。帧缺口、无效帧和采样序号缺样可能重叠。")
                 if (ringTip != null) append(" ").append(ringTip)
@@ -1460,24 +1553,30 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             val targetPart = targetDrops?.let { " · 目标丢弃 $it" } ?: ""
             droppedLabel.text = String.format(
                 Locale.ROOT, "缺样 %d · 空档 %d · 丢帧 %d%s", dropped, gaps, lost, targetPart)
-            droppedLabel.foreground = JBColor.RED
+            droppedLabel.foreground = MonitorUiTokens.errorForeground
         } else {
             droppedLabel.text = ""
         }
         if (!isRtt) droppedLabel.toolTipText = null
-        statusLabel.toolTipText = if (isRtt) ringTip else null
 
         val bufText = if (bufSpan > 0) String.format(Locale.ROOT, " (缓冲 %.0fHz/%.1fs)", bufHz, bufSpan) else ""
         val rateText = if (isRtt) {
             val confirmed = rtt?.confirmedRateHz?.let { String.format(Locale.ROOT, "%.0f Hz", it) } ?: "待确认"
             String.format(Locale.ROOT, "设定 %.0f Hz | 固件 %s | 接收 %.1f Hz", scopeFrequency.rateHz, confirmed, actualHz)
         } else String.format(Locale.ROOT, "目标 %.0f Hz | 实际 %.1f Hz", scopeFrequency.rateHz, actualHz)
-        statusLabel.text = when {
+        val statusText = when {
             service.watchBindingsSuspended -> if (service.isElfBindingPending) "正在同步固件符号，暂缓采样…"
-                else service.lastAgentError ?: "等待固件符号"
+                else "等待固件符号"
+            state == "running" && service.isScopePaused -> String.format(
+                Locale.ROOT,
+                "已暂停（画面冻结） | %s%s | 样本 %d",
+                rateText,
+                bufText,
+                service.scopeSampleCount(),
+            )
             state == "running" -> String.format(
                 Locale.ROOT,
-                "采样中 | %s%s | 样本 %d | 缺样 %d | 空档 %d | IPC 样本缺口 %d | 错误 %d",
+                "采样中 | %s%s | 样本 %d | 缺样 %d | 空档 %d | IPC 缺口 %d | 错误 %d",
                 rateText,
                 bufText,
                 service.scopeSampleCount(),
@@ -1485,11 +1584,30 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                 gaps,
                 lost,
                 service.scopeErrorCount(),
-            ) + (service.lastEngineError?.let { " | $it" } ?: "")
+            )
             state == "halted" -> "目标已暂停"
-            state == "connecting" -> "连接中..." + (service.lastEngineError?.let { " | $it" } ?: "")
-            else -> "就绪（监视/调试请在实时变量监视窗口或 CLion 调试器操作）" +
-                (service.lastEngineError?.let { " | $it" } ?: service.lastAgentError?.let { " | $it" } ?: "")
+            state == "connecting" -> "连接中…"
+            else -> "就绪（监视/调试请在实时变量监视窗口或 CLion 调试器操作）"
+        }
+        statusLabel.text = statusText
+        statusLabel.foreground = when {
+            state == "running" && service.isScopePaused -> MonitorUiTokens.warningForeground
+            else -> MonitorUiTokens.secondaryText
+        }
+        statusLabel.toolTipText = buildString {
+            append(statusText)
+            if (ringTip != null) append(" · ").append(ringTip)
+        }
+
+        val activeError = service.lastEngineError ?: service.lastAgentError
+        if (!activeError.isNullOrBlank()) {
+            errorLabel.text = "错误: ${activeError.take(64)}" + if (activeError.length > 64) "…" else ""
+            errorLabel.toolTipText = activeError
+            errorLabel.isVisible = true
+        } else {
+            errorLabel.text = ""
+            errorLabel.toolTipText = null
+            errorLabel.isVisible = false
         }
     }
 
@@ -1521,38 +1639,46 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
     }
 }
 
-/** 彩色指示圆点图标。 */
-private class ColorDotIcon(private val color: Color, private val size: Int) : javax.swing.Icon {
-    override fun getIconWidth(): Int = size + 4
-    override fun getIconHeight(): Int = size + 4
+/** 彩色指示圆点图标（HiDPI 自适应 + Light 对比度适配）。 */
+private class ColorDotIcon(private val color: Color, private val baseSize: Int) : javax.swing.Icon {
+    override fun getIconWidth(): Int = JBUI.scale(baseSize + 4)
+    override fun getIconHeight(): Int = JBUI.scale(baseSize + 4)
     override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
         val g2 = g.create() as? Graphics2D ?: return
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
-            g2.color = color
-            g2.fillOval(x + 2, y + 2, size, size)
+            val s = JBUI.scale(baseSize)
+            val pad = JBUI.scale(2)
+            g2.color = MonitorUiTokens.adaptChannelColor(color, MonitorUiTokens.isDarkTheme())
+            g2.fillOval(x + pad, y + pad, s, s)
         } finally {
             g2.dispose()
         }
     }
 }
 
-/** 网格切换图标（2x2 网格线）。 */
-private class GridIcon(private val size: Int = 14) : javax.swing.Icon {
-    override fun getIconWidth(): Int = size + 4
-    override fun getIconHeight(): Int = size + 4
+/** 网格切换图标（2x2 网格线，动态适配 HiDPI 与禁用态）。 */
+private class GridIcon(private val baseSize: Int = 14) : javax.swing.Icon {
+    override fun getIconWidth(): Int = JBUI.scale(baseSize + 4)
+    override fun getIconHeight(): Int = JBUI.scale(baseSize + 4)
     override fun paintIcon(c: Component?, g: Graphics, x: Int, y: Int) {
         val g2 = g.create() as? Graphics2D ?: return
         try {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            val enabled = c?.isEnabled != false
             val isSelected = (c as? JToggleButton)?.isSelected ?: true
-            g2.color = if (isSelected) JBColor.foreground() else JBColor.GRAY
-            g2.stroke = BasicStroke(1.1f)
-            val pad = 2
-            val ox = x + 2 + pad
-            val oy = y + 2 + pad
-            val w = size - pad * 2
-            val h = size - pad * 2
+            g2.color = when {
+                !enabled -> UIUtil.getLabelDisabledForeground()
+                isSelected -> JBColor.foreground()
+                else -> MonitorUiTokens.secondaryText
+            }
+            g2.stroke = BasicStroke(MonitorUiTokens.scaleFloat(1.1f))
+            val s = JBUI.scale(baseSize)
+            val pad = JBUI.scale(2)
+            val ox = x + pad * 2
+            val oy = y + pad * 2
+            val w = s - pad * 2
+            val h = s - pad * 2
             g2.drawRect(ox, oy, w, h)
             g2.drawLine(ox + w / 2, oy, ox + w / 2, oy + h)
             g2.drawLine(ox, oy + h / 2, ox + w, oy + h / 2)

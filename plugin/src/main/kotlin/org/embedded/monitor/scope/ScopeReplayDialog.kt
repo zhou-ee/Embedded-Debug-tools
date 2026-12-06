@@ -5,6 +5,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.DialogWrapper
+import com.intellij.ui.JBSplitter
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
@@ -18,6 +19,7 @@ import org.embedded.monitor.mcp.ScopeMcpBounds
 import org.embedded.monitor.mcp.ScopeMcpChannel
 import org.embedded.monitor.mcp.ScopeMcpReadChannel
 import org.embedded.monitor.mcp.ScopeMcpIncident
+import org.embedded.monitor.ui.MonitorUiTokens
 import java.awt.BorderLayout
 import java.awt.Dimension
 import java.util.Locale
@@ -63,9 +65,10 @@ internal class ScopeReplayDialog(
         }
         table.selectionModel.addListSelectionListener { event ->
             if (!event.valueIsAdjusting) {
-                lagButton.isEnabled = table.selectedRowCount == 2
-                lagLabel.text = "选择两个通道可估算延迟"
-                if (table.selectedRow >= 0) draw(rows[table.selectedRow])
+                val selectedRows = table.selectedRows
+                lagButton.isEnabled = selectedRows.size == 2
+                lagLabel.text = if (selectedRows.size == 2) "已选 2 通道：可点击左侧按钮估算延迟（画布叠加对比）" else "选择两个通道可叠加对比并估算延迟"
+                if (selectedRows.isNotEmpty()) draw(selectedRows.map { rows[it] })
             }
         }
         lagButton.addActionListener { estimateLag() }
@@ -81,16 +84,32 @@ internal class ScopeReplayDialog(
     }
 
     private fun waveformPanel(): JComponent = JPanel(BorderLayout(0, JBUI.scale(8))).apply {
-        preferredSize = Dimension(JBUI.scale(700), JBUI.scale(470))
+        preferredSize = Dimension(JBUI.scale(760), JBUI.scale(520))
         val span = (sampleBounds.toNs - sampleBounds.fromNs) / 1e9
-        add(JPanel(BorderLayout(0, JBUI.scale(4))).apply {
-            add(JBLabel(String.format(Locale.ROOT, "录制时长 %.3f 秒 · 选择通道回看采样", span)), BorderLayout.NORTH)
-            add(JBScrollPane(table).apply { preferredSize = Dimension(0, JBUI.scale(135)) }, BorderLayout.CENTER)
-        }, BorderLayout.NORTH)
-        add(plot, BorderLayout.CENTER)
+        val tableSection = JPanel(BorderLayout(0, JBUI.scale(4))).apply {
+            add(JBLabel(String.format(Locale.ROOT, "录制时长 %.3f 秒 · 选择 1 个或多个通道回看对比（Shift/Ctrl 多选）", span)), BorderLayout.NORTH)
+            add(JBScrollPane(table).apply { minimumSize = Dimension(0, JBUI.scale(84)) }, BorderLayout.CENTER)
+        }
+        val plotOrEvents: JComponent = if (events.isNotEmpty()) {
+            JBSplitter(true, 0.72f, 0.35f, 0.88f).apply {
+                firstComponent = plot
+                secondComponent = ScopeTimelinePanel(
+                    project,
+                    plot::revealTimelineEvent,
+                    evidence = { event -> timelineEvidence(event, incident) },
+                ).apply { setEvents(events) }
+            }
+        } else {
+            plot
+        }
+        val mainSplitter = JBSplitter(true, 0.28f, 0.16f, 0.55f).apply {
+            firstComponent = tableSection
+            secondComponent = plotOrEvents
+        }
+        add(mainSplitter, BorderLayout.CENTER)
         val actions = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
             add(lagButton, BorderLayout.WEST)
-            add(lagLabel, BorderLayout.CENTER)
+            add(lagLabel.apply { foreground = MonitorUiTokens.secondaryText }, BorderLayout.CENTER)
             add(JButton().withScopeIcon(ScopeSpectrumIcon, "FFT 频谱分析", "FFT 频谱分析 · 诊断记录").apply {
                 val available = rows.map { channels.getValue(it.id) }.filter { !it.xAxis && it.samples.isNotEmpty() }
                 isEnabled = available.isNotEmpty()
@@ -100,13 +119,7 @@ internal class ScopeReplayDialog(
                 }
             }, BorderLayout.EAST)
         }
-        add(JPanel(BorderLayout(0, JBUI.scale(4))).apply {
-            if (events.isNotEmpty()) {
-                add(ScopeTimelinePanel(project, plot::revealTimelineEvent,
-                    evidence = { event -> timelineEvidence(event, incident) }).apply { setEvents(events) }, BorderLayout.CENTER)
-            }
-            add(actions, BorderLayout.SOUTH)
-        }, BorderLayout.SOUTH)
+        add(actions, BorderLayout.SOUTH)
     }
 
     override fun getPreferredFocusedComponent(): JComponent = table
@@ -133,15 +146,21 @@ internal class ScopeReplayDialog(
         }
     }
 
-    private fun draw(row: ScopeMcpReadChannel) {
-        val variable = variables.getValue(row.id)
-        val points = channels.getValue(row.id).samples.map {
-            it.copy(timestampNanos = it.timestampNanos - sampleBounds.fromNs)
+    private fun draw(selectedRows: List<ScopeMcpReadChannel>) {
+        val vars = mutableListOf<ScopeVariable>()
+        val sampleMap = mutableMapOf<Long, List<org.embedded.monitor.core.ScopeSample>>()
+        for (row in selectedRows) {
+            val variable = variables.getValue(row.id)
+            val points = channels.getValue(row.id).samples.map {
+                it.copy(timestampNanos = it.timestampNanos - sampleBounds.fromNs)
+            }
+            vars.add(variable)
+            sampleMap[variable.channelId] = points
         }
         val span = (sampleBounds.toNs - sampleBounds.fromNs) / 1e9
         plot.clear()
         plot.setTimePerDivision((span / plot.V_DIVS).coerceAtLeast(0.001))
-        plot.setFrame(mapOf(variable.channelId to points), listOf(variable),
+        plot.setFrame(sampleMap, vars,
             xAxis = null, sharedTimeBounds = 0L to (sampleBounds.toNs - sampleBounds.fromNs))
         plot.repaint()
     }
@@ -155,6 +174,8 @@ internal class ScopeReplayDialog(
 
 internal fun diagnosticText(value: String): JComponent = JBScrollPane(JBTextArea(value).apply {
     isEditable = false
+    font = MonitorUiTokens.monoFont(java.awt.Font.PLAIN, 11.5f)
+    border = JBUI.Borders.empty(6)
     rows = 20
     columns = 72
     caretPosition = 0

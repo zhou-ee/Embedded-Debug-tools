@@ -26,12 +26,14 @@ import kotlin.math.ceil
 
 /** A single overlaid chart or stacked charts with one horizontal viewport and separate Y axes. */
 internal class ScopePlotDeck : JPanel(BorderLayout()) {
-    private data class Pane(val plot: ScopeWaveformPanel, val row: JPanel)
+    private data class Pane(val plot: ScopeWaveformPanel, val row: JPanel, val header: JPanel?)
     data class SpectrumSnapshot(val channels: List<ScopeMcpChannel>, val withinTimeWindow: Boolean)
 
     private val panes = mutableMapOf<Int, Pane>()
     private val rows = StackedPlots()
-    private val scroll = JBScrollPane(rows, JBScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JBScrollPane.HORIZONTAL_SCROLLBAR_NEVER)
+    private val scroll = JBScrollPane(rows, JBScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JBScrollPane.HORIZONTAL_SCROLLBAR_NEVER).apply {
+        border = JBUI.Borders.empty()
+    }
     private var visible = listOf(0)
     private var active = 0
     private var hovered: Int? = null
@@ -55,6 +57,9 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
     var onRequestClearData: (() -> Unit)? = null
     var onRequestExportCsv: (() -> Unit)? = null
     var onTimeSelection: ((ScopeMcpBounds) -> Unit)? = null
+    var onTogglePauseRequest: (() -> Unit)? = null
+    var onGridChange: ((Boolean) -> Unit)? = null
+    var onClearTimeSelectionRequest: (() -> Unit)? = null
 
     init {
         add(pane(0).plot, BorderLayout.CENTER)
@@ -62,19 +67,23 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
 
     private fun pane(lane: Int): Pane = panes.getOrPut(lane) {
         val plot = ScopeWaveformPanel()
-        val auto = JToggleButton("", true).withScopeIcon(AllIcons.Actions.MoveTo2, "分区 $lane 的 Y 轴自动量程").apply {
+        val auto = JToggleButton("", true).withScopeIcon(AllIcons.General.FitContent, "分区 $lane 的 Y 轴自动量程").apply {
             addActionListener {
                 activate(lane)
                 plot.setAutoRange(isSelected)
             }
         }
+        val header = if (lane > 0) {
+            JPanel(BorderLayout()).apply {
+                border = JBUI.Borders.empty(1, 6, 1, 4)
+                add(JBLabel("分区 $lane").apply { font = com.intellij.util.ui.JBFont.small().asBold() }, BorderLayout.WEST)
+                add(auto, BorderLayout.EAST)
+            }
+        } else null
         val row = JPanel(BorderLayout()).apply {
             if (lane > 0) {
-                add(JPanel(BorderLayout()).apply {
-                    border = JBUI.Borders.empty(0, 6)
-                    add(JBLabel("分区 $lane"), BorderLayout.WEST)
-                    add(auto, BorderLayout.EAST)
-                }, BorderLayout.NORTH)
+                plot.border = JBUI.Borders.customLine(com.intellij.ui.JBColor.border(), 1, 0, 1, 0)
+                add(header!!, BorderLayout.NORTH)
                 add(plot, BorderLayout.CENTER)
             }
         }
@@ -107,12 +116,33 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
         plot.onRequestSetValuePerDiv = { activate(lane); onRequestSetValuePerDiv?.invoke() }
         plot.onRequestClearData = { onRequestClearData?.invoke() }
         plot.onRequestExportCsv = { onRequestExportCsv?.invoke() }
-        Pane(plot, row)
+        plot.onTogglePauseRequest = { onTogglePauseRequest?.invoke() }
+        plot.onGridChange = { visibleGrid ->
+            setGrid(visibleGrid)
+            onGridChange?.invoke(visibleGrid)
+        }
+        plot.onClearTimeSelectionRequest = { onClearTimeSelectionRequest?.invoke() }
+        Pane(plot, row, header)
+    }
+
+    private fun updateActiveLaneVisuals() {
+        val multi = visible.size > 1
+        val focusColor = JBUI.CurrentTheme.Focus.focusColor()
+        for (lane in visible) {
+            if (lane <= 0) continue
+            val row = panes[lane]?.row ?: continue
+            row.border = if (multi && lane == active) {
+                JBUI.Borders.customLine(focusColor, 0, JBUI.scale(2), 0, 0)
+            } else {
+                JBUI.Borders.emptyLeft(if (multi) JBUI.scale(2) else 0)
+            }
+        }
     }
 
     private fun activate(lane: Int) {
         if (lane !in visible || active == lane) return
         active = lane
+        updateActiveLaneVisuals()
         onAutoRangeChange?.invoke(pane(lane).plot.isAutoRange())
     }
 
@@ -160,13 +190,16 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
             val horizontal = anchor.horizontalView()
             if (visible != layout) rebuild(layout)
             for (lane in visible) {
-                val plot = pane(lane).plot
+                val p = pane(lane)
+                val plot = p.plot
                 if (lane != anchorLane) {
                     install(lane)
                     plot.applyHorizontalView(horizontal)
                 }
+                p.header?.isVisible = channels.isNotEmpty()
                 plot.showPlotStatus = lane == visible.first()
             }
+            updateActiveLaneVisuals()
         } finally {
             installing = false
         }
@@ -207,6 +240,7 @@ internal class ScopePlotDeck : JPanel(BorderLayout()) {
             rows.layout = GridLayout(layout.size, 1, 0, JBUI.scale(2))
             rows.preferredSize = Dimension(JBUI.scale(320), JBUI.scale(156) * layout.size)
             for (lane in layout) rows.add(pane(lane).row)
+            updateActiveLaneVisuals()
             add(scroll, BorderLayout.CENTER)
         }
         onCursorChange?.invoke(null)
