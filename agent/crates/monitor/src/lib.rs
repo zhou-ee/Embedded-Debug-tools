@@ -1307,6 +1307,12 @@ impl Engine {
                 self.poll_suppressed = enabled;
             }
             Command::ScopePerf { reply } => {
+                let rtt_ring = self.rtt_poller.as_ref().map(|p| serde_json::json!({
+                    "backlogBytes": p.scope.backlog_bytes,
+                    "peakBacklogBytes": p.scope.peak_backlog_bytes,
+                    "capacityBytes": p.scope.buf_size,
+                    "maxDrainUs": p.scope.max_drain_us,
+                }));
                 let v = serde_json::json!({
                     "bursts": self.perf_bursts,
                     "frames": self.perf_frames,
@@ -1322,6 +1328,7 @@ impl Engine {
                     "edtBadFrames": self.rtt_poller.as_ref().map(|p| p.bad_frames()).unwrap_or(0),
                     "edtScopeBadFrames": self.rtt_poller.as_ref().map(|p| p.scope.bad_frames()),
                     "edtScopeSlowDrains": self.rtt_poller.as_ref().map(|p| p.scope.slow_drains),
+                    "edtScopeRttRing": rtt_ring,
                     "edtSlowDrains": self.rtt_poller.as_ref().map(|p| {
                         p.scope.slow_drains
                             + p.log.as_ref().map(|c| c.slow_drains).unwrap_or(0)

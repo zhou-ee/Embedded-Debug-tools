@@ -302,7 +302,14 @@ pub fn find_control_block(backend: &mut dyn DebugBackend, base: u64, size: u64) 
     None
 }
 
-/// One physical RTT up channel. Each bounded read is ACKed before the next.
+#[derive(Clone)]
+struct PendingRttAck {
+    next_rd: u32,
+    data: Vec<u8>,
+    attempted: bool,
+}
+
+/// One physical RTT up channel.
 #[derive(Default, Clone)]
 pub struct RttChannel {
     pub buf_addr: u32,
@@ -314,10 +321,15 @@ pub struct RttChannel {
     pub read_error: Option<String>,
     /// 单次排空超过 25ms 的次数（观测背压；不写 stderr——管道关闭会 panic）。
     pub slow_drains: u32,
+    pub backlog_bytes: u32,
+    pub peak_backlog_bytes: u32,
+    pub max_drain_us: u64,
     /// RdOff 归零待裁决（poller 用下行会话证据判定后清除或判重启）。
     pub rd_zero: bool,
     /// 本轮快照的 WrOff（drain 使用）。
     cur_wr: u32,
+    prefetched: Vec<u8>,
+    pending_ack: Option<PendingRttAck>,
     descriptor: u64,
     decoder: FrameDecoder,
 }
@@ -383,19 +395,57 @@ impl RttChannel {
     /// 目标重启（下行 WrOff 同时被清零）或外部消费者恰好消费到环尾回绕
     /// （下行 WrOff 不受影响）——归零本身不足以裁决，置 rd_zero 交由
     /// poller 用下行通道会话证据判定；期间不读环、不 ACK。
-    fn snapshot(&mut self, backend: &mut dyn DebugBackend) -> Result<(), String> {
+    fn snapshot(
+        &mut self,
+        backend: &mut dyn DebugBackend,
+        prefetch_limit: Option<usize>,
+    ) -> Result<(), String> {
         self.read_error = None;
         self.rd_zero = false;
-        let offsets = match read_exact(backend, self.descriptor + 12, 8) {
-            Ok(o) => o,
+        self.prefetched.clear();
+        let offsets_addr = self.descriptor + 12;
+        let ack = self.pending_ack.as_mut().and_then(|pending| {
+            // After an ambiguous reply, observe the real RdOff before deciding
+            // whether the previous acknowledgement reached the target.
+            if pending.attempted {
+                None
+            } else {
+                pending.attempted = true;
+                Some(pending.next_rd)
+            }
+        });
+        let prefetched = prefetch_limit.map_or(Ok(None), |limit| {
+            backend.read_rtt_snapshot(
+                offsets_addr,
+                u64::from(self.buf_addr),
+                self.buf_size,
+                self.rd_off,
+                limit,
+                ack,
+            )
+        });
+        let offsets = match prefetched {
+            Ok(Some(snapshot)) => {
+                self.prefetched = snapshot.data;
+                Ok((snapshot.wr_off, snapshot.rd_off, snapshot.acknowledged))
+            }
+            Ok(None) => read_exact(backend, offsets_addr, 8).map(|data| {
+                (
+                    u32::from_le_bytes(data[..4].try_into().unwrap()),
+                    u32::from_le_bytes(data[4..].try_into().unwrap()),
+                    false,
+                )
+            }),
+            Err(error) => Err(error.to_string()),
+        };
+        let (wr, rd, acknowledged) = match offsets {
+            Ok(offsets) => offsets,
             Err(error) => {
                 // 读不到快照就无法判定会话状态，与块读取同级软失败，下轮重试
                 self.read_error = Some(error);
                 return Ok(());
             }
         };
-        let wr = u32::from_le_bytes(offsets[..4].try_into().unwrap());
-        let rd = u32::from_le_bytes(offsets[4..].try_into().unwrap());
         let size = self.buf_size;
         // WrOff/RdOff are bounded offsets, not unbounded counters. Never recover
         // a corrupt offset by modulo: it could turn into a multi-gigabyte read.
@@ -404,9 +454,12 @@ impl RttChannel {
         }
         self.cur_wr = wr;
         if rd != self.rd_off {
-            if rd == 0 && self.rd_off != 0 {
-                self.rd_zero = true;
-                return Ok(());
+            if !acknowledged {
+                self.prefetched.clear();
+                if rd == 0 {
+                    self.rd_zero = true;
+                    return Ok(());
+                }
             }
             // 前移或外部消费者跨环尾回绕（数值变小但非零）：跟随其游标，
             // 交叠部分交由 CRC 过滤，不做重建。
@@ -417,29 +470,60 @@ impl RttChannel {
 
     /// 按快照分块排空环形缓冲，逐块确认并解码。
     /// 硬错误已在 snapshot 报出；这里的读/ACK 失败均为软错误（read_error）。
-    fn drain(&mut self, backend: &mut dyn DebugBackend, read_limit: usize) -> Vec<Frame> {
-        let started = Instant::now();
+    fn drain(
+        &mut self,
+        backend: &mut dyn DebugBackend,
+        read_limit: usize,
+        started: Instant,
+        pipeline_ack: bool,
+    ) -> Vec<Frame> {
+        if self.read_error.is_some() {
+            // Without a fresh cursor snapshot, earlier offsets may refer to a
+            // previous target state. Leave RdOff alone and retry next poll.
+            return Vec::new();
+        }
         let wr = self.cur_wr;
         let size = self.buf_size;
         let mut avail = (wr + size - self.rd_off) % size;
-        if avail == 0 {
-            return Vec::new();
-        }
+        self.backlog_bytes = avail;
+        self.peak_backlog_bytes = self.peak_backlog_bytes.max(avail);
         let mut frames = Vec::new();
+        let confirmed = self.pending_ack.take().filter(|pending| pending.next_rd == self.rd_off);
+        let active = avail != 0 || confirmed.is_some();
+        if let Some(pending) = confirmed {
+            frames.extend(self.decoder.feed(&pending.data));
+        }
+        let mut prefetched = std::mem::take(&mut self.prefetched);
         while avail > 0 {
-            let data = match backend.read_rtt_block(
-                u64::from(self.buf_addr) + u64::from(self.rd_off),
-                avail.min(size - self.rd_off) as usize,
-                read_limit,
-            ) {
+            let contiguous = avail.min(size - self.rd_off) as usize;
+            let block = if prefetched.is_empty() {
+                backend.read_rtt_block(
+                    u64::from(self.buf_addr) + u64::from(self.rd_off),
+                    contiguous,
+                    read_limit,
+                )
+            } else {
+                Ok(std::mem::take(&mut prefetched))
+            };
+            let data = match block {
                 Ok(data) => data,
                 Err(error) => {
                     self.read_error = Some(error.to_string());
                     break;
                 }
             };
+            if data.is_empty() || data.len() > contiguous {
+                self.read_error = Some("RTT read crossed the available ring block".into());
+                break;
+            }
             let seg = data.len() as u32;
             let rd = (self.rd_off + seg) % size;
+            // Keep at most the last group pending. Under pressure, release
+            // even the final group immediately to maximize free ring space.
+            if pipeline_ack && avail == seg && self.backlog_bytes < size / 2 {
+                self.pending_ack = Some(PendingRttAck { next_rd: rd, data, attempted: false });
+                break;
+            }
             // Release space after each delivered block, including when the
             // backend groups several reads into one delivery.
             if let Err(error) = backend.write_u32(self.descriptor + 16, rd) {
@@ -452,8 +536,12 @@ impl RttChannel {
         }
         // On a later error, previously ACKed frames still reach the engine and
         // a partial frame remains in the decoder for the next successful read.
-        if started.elapsed() >= Duration::from_millis(25) {
-            self.slow_drains += 1;
+        if active {
+            let elapsed = started.elapsed();
+            self.max_drain_us = self.max_drain_us.max(elapsed.as_micros() as u64);
+            if elapsed >= Duration::from_millis(25) {
+                self.slow_drains = self.slow_drains.saturating_add(1);
+            }
         }
         for frame in &frames {
             // CONFIG 与示波数据共用帧序号，只有 LOG 使用独立序号。
@@ -638,7 +726,8 @@ impl RttPoller {
         &mut self,
         backend: &mut dyn DebugBackend,
     ) -> Result<(Vec<Frame>, Vec<String>), String> {
-        self.scope.snapshot(backend)?;
+        let scope_started = Instant::now();
+        self.scope.snapshot(backend, Some(self.read_limit))?;
         if self.scope.rd_zero {
             let session_ok = match self.control.as_ref() {
                 Some(ctrl) => down_session_matches(ctrl, self.control_last_wr, backend)?,
@@ -655,20 +744,22 @@ impl RttPoller {
             self.scope.rd_off = 0;
             self.scope.rd_zero = false;
         }
-        let mut frames = self.scope.drain(backend, self.read_limit);
+        let pipeline_ack = backend.can_pipeline_rtt_ack();
+        let mut frames = self.scope.drain(backend, self.read_limit, scope_started, pipeline_ack);
         if Instant::now() >= self.next_log_poll {
             self.next_log_poll = Instant::now() + Duration::from_millis(50);
             let mut log_frames = Vec::new();
             let mut log_failed = None;
             if let Some(log) = self.log.as_mut() {
-                match log.snapshot(backend) {
+                let log_started = Instant::now();
+                match log.snapshot(backend, None) {
                     Err(error) => log_failed = Some(error),
                     Ok(()) if log.rd_zero => {
                         // 归零待裁决：本轮不排空（避免读到陈旧区），裁决后
                         // 下一轮日志节拍再取
                     }
                     Ok(()) => {
-                        log_frames = log.drain(backend, self.read_limit);
+                        log_frames = log.drain(backend, self.read_limit, log_started, false);
                         if let Some(error) = log.read_error.take() {
                             self.log_error = Some(error);
                             self.next_log_poll = Instant::now() + Duration::from_secs(1);

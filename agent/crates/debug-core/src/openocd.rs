@@ -10,11 +10,36 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::{
-    BackendError, BurstFrames, DebugBackend, ScopeStreamPlan, ScopeStreamPump, WatchFrames,
+    BackendError, BurstFrames, DebugBackend, RttReadSnapshot, ScopeStreamPlan, ScopeStreamPump,
+    WatchFrames,
 };
 
 const TCL_PORT: u16 = 6666;
 const FRAME: u8 = 0x1a; // Ctrl+Z
+const RTT_BACKLOG_BYTES: usize = 2048;
+const RTT_MAX_GROUP_BYTES: usize = 1024;
+const RTT_READ_SNAPSHOT: &str = concat!(
+    "apply {{offsets buffer size expected block normal burst threshold ack} {",
+    "lassign [read_memory $offsets 32 2] wr rd; ",
+    "if {$rd != $expected || $rd < 0 || $rd >= $size || $wr < 0 || $wr >= $size} {return [list $wr $rd 0]}; ",
+    "set bytes [expr {($wr + $size - $rd) % $size}]; ",
+    "set acknowledged 0; if {$ack >= 0} {",
+    "set advance [expr {($ack + $size - $rd) % $size}]; ",
+    "if {$ack >= $size || $advance == 0 || $advance > $bytes} {return [list $wr $rd 0]}; ",
+    "set reply [write_memory [expr {$offsets + 4}] 32 [list $ack]]; ",
+    "if {$reply ne {}} {error $reply}; ",
+    "set rd $ack; incr bytes [expr {-$advance}]; set acknowledged 1}; ",
+    "set result [list $wr $rd $acknowledged]; ",
+    "set addr [expr {$buffer + $rd}]; if {$addr & 3} {return $result}; ",
+    "if {$bytes > $size - $rd} {set bytes [expr {$size - $rd}]}; ",
+    "set cap $normal; if {$bytes >= $threshold} {set cap $burst}; ",
+    "if {$bytes > $cap} {set bytes $cap}; set words [expr {$bytes / 4}]; ",
+    "while {$words > 0} {set count $block; if {$words < $count} {set count $words}; ",
+    "set data [read_memory $addr 32 $count]; ",
+    "if {[llength $data] != $count} {error {short RTT prefetch}}; ",
+    "lappend result {*}$data; incr addr [expr {$count * 4}]; incr words [expr {-$count}]}; ",
+    "return $result}}"
+);
 
 pub struct OpenOcdBackend {
     openocd_path: String,
@@ -44,6 +69,7 @@ pub struct OpenOcdBackend {
     /// Original global CMSIS-DAP setting, preserved for shared OpenOCD users.
     rtt_quirk_original: Option<bool>,
     rtt_quirk_checked: bool,
+    rtt_snapshot_supported: bool,
 }
 
 impl OpenOcdBackend {
@@ -72,6 +98,7 @@ impl OpenOcdBackend {
             owner_token: None,
             rtt_quirk_original: None,
             rtt_quirk_checked: false,
+            rtt_snapshot_supported: true,
         }
     }
 
@@ -521,6 +548,73 @@ impl DebugBackend for OpenOcdBackend {
         Ok(bytes)
     }
 
+    fn read_rtt_snapshot(
+        &mut self,
+        offsets: u64,
+        buffer: u64,
+        capacity: u32,
+        expected_rd: u32,
+        read_limit: usize,
+        ack: Option<u32>,
+    ) -> Result<Option<RttReadSnapshot>, BackendError> {
+        if !self.rtt_snapshot_supported {
+            return Ok(None);
+        }
+        let word_limit = read_limit & !3;
+        let normal = 4 * word_limit;
+        let burst = (8 * word_limit).min(RTT_MAX_GROUP_BYTES);
+        let block = word_limit / 4;
+        let requested_ack = ack.map_or(-1, i64::from);
+        let response = self.tcl(&format!(
+            "{RTT_READ_SNAPSHOT} 0x{offsets:x} 0x{buffer:x} {capacity} {expected_rd} {block} {normal} {burst} {RTT_BACKLOG_BYTES} {requested_ack}"
+        ))?;
+        if response.contains("invalid command name")
+            && (response.contains("apply") || response.contains("lassign"))
+        {
+            self.rtt_snapshot_supported = false;
+            return Ok(None);
+        }
+        check_inband_error(&response)?;
+        let words = parse_u32_tokens(&response);
+        let [wr_off, rd_off, ack_status, data @ ..] = words.as_slice() else {
+            return Err(BackendError::Transfer(format!("RTT snapshot: {response}")));
+        };
+        if words.len() != response.split_whitespace().count() {
+            return Err(BackendError::Transfer("Invalid RTT snapshot data".into()));
+        }
+        let acknowledged = match ack_status {
+            0 => false,
+            1 if ack == Some(*rd_off) => true,
+            _ => return Err(BackendError::Transfer("Invalid RTT ACK status".into())),
+        };
+        let mut expected_words = 0;
+        if (acknowledged || (ack.is_none() && *rd_off == expected_rd))
+            && *rd_off < capacity && *wr_off < capacity
+            && (buffer + u64::from(*rd_off)).is_multiple_of(4)
+        {
+            let available = ((*wr_off + capacity - *rd_off) % capacity).min(capacity - *rd_off) as usize;
+            let cap = if available >= RTT_BACKLOG_BYTES { burst } else { normal };
+            expected_words = available.min(cap) / 4;
+        }
+        if data.len() != expected_words {
+            return Err(BackendError::Transfer(format!(
+                "RTT short prefetch: expected {} bytes, got {}",
+                expected_words * 4,
+                data.len() * 4
+            )));
+        }
+        Ok(Some(RttReadSnapshot {
+            wr_off: *wr_off,
+            rd_off: *rd_off,
+            acknowledged,
+            data: data.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        }))
+    }
+
+    fn can_pipeline_rtt_ack(&self) -> bool {
+        self.rtt_snapshot_supported
+    }
+
     fn read_rtt_block(
         &mut self,
         addr: u64,
@@ -534,7 +628,10 @@ impl DebugBackend for OpenOcdBackend {
             return self.read_mmio(addr, 1, available.min(read_limit).min(prefix));
         }
         let word_limit = read_limit & !3;
-        let word_bytes = (available & !3).min(4 * word_limit);
+        // When the target has a backlog, amortize the Tcl round trip over more
+        // reads. Keep requests bounded to 1 KiB, even at the largest setting.
+        let group_limit = if available >= RTT_BACKLOG_BYTES { 8 } else { 4 };
+        let word_bytes = (available & !3).min((group_limit * word_limit).min(RTT_MAX_GROUP_BYTES));
         if word_bytes == 0 {
             return self.read_mmio(addr, 1, available.min(read_limit));
         }
@@ -1443,6 +1540,52 @@ mod tests {
     }
 
     #[test]
+    fn rtt_snapshot_accepts_only_the_complete_prefix_for_the_expected_cursor() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for (ack, response) in [
+                (-1, "0x8 0x0 0 0x04030201 0x08070605\x1a"),
+                (-1, "0xc 0x4 0\x1a"),
+                (-1, "0x8 0x0 0 0x04030201\x1a"),
+                (4, "0x8 0x4 1 0x08070605\x1a"),
+                (12, "0x8 0x0 0\x1a"),
+            ] {
+                let mut request = Vec::new();
+                reader.read_until(super::FRAME, &mut request).unwrap();
+                let command = String::from_utf8(request).unwrap();
+                assert!(command.starts_with("apply "));
+                assert!(command.ends_with(&format!(" 0x2000000c 0x20001000 8192 0 32 512 1024 2048 {ack}\x1a")));
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let mut backend = super::OpenOcdBackend::new("unused".into(), String::new(), None, 4_000_000)
+            .with_tcl_port(address.port());
+        backend.try_connect_tcl().unwrap();
+        let mut snapshot = |ack| backend.read_rtt_snapshot(0x2000000c, 0x20001000, 8192, 0, 128, ack);
+        let first = snapshot(None).unwrap().unwrap();
+        assert_eq!((first.wr_off, first.rd_off), (8, 0));
+        assert!(!first.acknowledged);
+        assert_eq!(first.data, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let moved = snapshot(None).unwrap().unwrap();
+        assert_eq!((moved.wr_off, moved.rd_off), (12, 4));
+        assert!(moved.data.is_empty());
+        assert!(snapshot(None).err().unwrap().to_string().contains("short prefetch"));
+        let confirmed = snapshot(Some(4)).unwrap().unwrap();
+        assert!(confirmed.acknowledged);
+        assert_eq!(confirmed.rd_off, 4);
+        assert_eq!(confirmed.data, [5, 6, 7, 8]);
+        let rejected = snapshot(Some(12)).unwrap().unwrap();
+        assert!(!rejected.acknowledged);
+        assert_eq!(rejected.rd_off, 0);
+        assert!(rejected.data.is_empty());
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn rtt_group_keeps_the_per_read_limit_and_aligns_the_ring_prefix() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -1455,9 +1598,16 @@ mod tests {
                 "list {*}[read_memory 0x20000004 32 32] {*}[read_memory 0x20000084 32 32] ",
                 "{*}[read_memory 0x20000104 32 32] {*}[read_memory 0x20000184 32 32]\x1a"
             );
+            let backlogged = concat!(
+                "list {*}[read_memory 0x20000004 32 32] {*}[read_memory 0x20000084 32 32] ",
+                "{*}[read_memory 0x20000104 32 32] {*}[read_memory 0x20000184 32 32] ",
+                "{*}[read_memory 0x20000204 32 32] {*}[read_memory 0x20000284 32 32] ",
+                "{*}[read_memory 0x20000304 32 32] {*}[read_memory 0x20000384 32 32]\x1a"
+            );
             for (command, reply) in [
                 ("read_memory 0x20000001 8 3\x1a", "0x10 0x20 0x30\x1a".to_string()),
                 (grouped, format!("{words}\x1a")),
+                (backlogged, format!("{words} {words}\x1a")),
                 (grouped, "0x04030201\x1a".to_string()),
             ] {
                 let mut request = Vec::new();
@@ -1471,6 +1621,7 @@ mod tests {
         backend.try_connect_tcl().unwrap();
         assert_eq!(backend.read_rtt_block(0x20000001, 999, 128).unwrap(), [0x10, 0x20, 0x30]);
         assert_eq!(backend.read_rtt_block(0x20000004, 999, 128).unwrap(), [1, 2, 3, 4].repeat(128));
+        assert_eq!(backend.read_rtt_block(0x20000004, 2048, 128).unwrap(), [1, 2, 3, 4].repeat(256));
         let short = backend.read_rtt_block(0x20000004, 999, 128).unwrap_err();
         assert!(short.to_string().contains("expected 512, got 4"));
         assert!(backend.is_connected());

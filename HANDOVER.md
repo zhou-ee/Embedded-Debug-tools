@@ -22,8 +22,8 @@
 
 ```
 Embedded Debug tools/
-├── plugin/               # 前端 CLion 插件工程 (Kotlin / IntelliJ Platform SDK, V1.2.113)
-├── agent/                # 后端 Rust Agent 工作空间 (Rust 2021, v1.2.113)
+├── plugin/               # 前端 CLion 插件工程 (Kotlin / IntelliJ Platform SDK, V1.2.114)
+├── agent/                # 后端 Rust Agent 工作空间 (Rust 2021, v1.2.114)
 │   └── crates/
 │       ├── embedded-clion-agent/ # Sidecar TCP JSON-RPC 守护进程
 │       ├── monitor/              # 高速采样引擎 (环形缓冲区, 1kHz 示波, 2~15Hz 监视)
@@ -51,9 +51,9 @@ Embedded Debug tools/
 
 ---
 
-## 3. 当前版本基线与状态（V1.2.113，统一版本联动）
+## 3. 当前版本基线与状态（V1.2.114，统一版本联动）
 
-> 注：本仓库插件与 Agent 已统一使用单一版本号（见 `plugin/gradle.properties` 与 `agent/Cargo.toml` 的 `[workspace.package].version`），当前基线为 **V1.2.113**；完整版本演进请见 [CHANGELOG.md](CHANGELOG.md)。以下保留早期核心基线摘要：
+> 注：本仓库插件与 Agent 已统一使用单一版本号（见 `plugin/gradle.properties` 与 `agent/Cargo.toml` 的 `[workspace.package].version`），当前基线为 **V1.2.114**；完整版本演进请见 [CHANGELOG.md](CHANGELOG.md)。以下保留早期核心基线摘要：
 
 1. **`plugin`（前端插件）**：
    - 支持实时变量监视（2/5/10/15Hz）、多源数字示波器（SWD / RTT / UART，支持变量横轴、分区显示、FFT 频谱与诊断记录）、CMSIS-SVD 寄存器监视、CLion 原生求值混合升级以及 MCP 只读/受控调试接口；

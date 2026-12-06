@@ -1,5 +1,5 @@
 use super::*;
-use debug_core::{BurstFrames, WatchFrames};
+use debug_core::{BurstFrames, RttReadSnapshot, WatchFrames};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -17,6 +17,10 @@ struct RecordedState {
     reads: Vec<(u64, usize)>,
     short_read_at: Option<u64>,
     fail_write_at: Option<u64>,
+    rtt_snapshot: Option<RttReadSnapshot>,
+    rtt_ack_pipeline: bool,
+    rtt_ack_requests: Vec<Option<u32>>,
+    lose_rtt_ack_reply: Option<bool>,
     scope_stops: usize,
 }
 
@@ -62,6 +66,40 @@ impl DebugBackend for RecordingBackend {
                 (word >> ((address & 3) * 8)) as u8
             })
             .collect())
+    }
+    fn read_rtt_snapshot(
+        &mut self,
+        offsets: u64,
+        _buffer: u64,
+        _capacity: u32,
+        expected_rd: u32,
+        _read_limit: usize,
+        ack: Option<u32>,
+    ) -> Result<Option<RttReadSnapshot>, BackendError> {
+        let mut state = self.state.lock().unwrap();
+        if !state.rtt_ack_pipeline {
+            return Ok(state.rtt_snapshot.take());
+        }
+        state.rtt_ack_requests.push(ack);
+        let wr_off = state.words[&offsets];
+        let mut rd_off = state.words[&(offsets + 4)];
+        let mut acknowledged = false;
+        if let Some(ack) = ack.filter(|_| rd_off == expected_rd) {
+            let lost_reply = state.lose_rtt_ack_reply.take();
+            if lost_reply != Some(false) {
+                rd_off = ack;
+                state.words.insert(offsets + 4, rd_off);
+                state.writes.push((offsets + 4, rd_off));
+                acknowledged = true;
+            }
+            if lost_reply.is_some() {
+                return Err(BackendError::ConnectionLost("fake Tcl timeout".into()));
+            }
+        }
+        Ok(Some(RttReadSnapshot { wr_off, rd_off, acknowledged, data: Vec::new() }))
+    }
+    fn can_pipeline_rtt_ack(&self) -> bool {
+        self.state.lock().unwrap().rtt_ack_pipeline
     }
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), BackendError> {
         let mut state = self.state.lock().unwrap();
@@ -536,6 +574,14 @@ fn edt_frame(kind: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
     f
 }
 fn rtt_fixture(rd: u32, data: &[u8]) -> (RecordingBackend, Arc<Mutex<RecordedState>>) {
+    rtt_fixture_with_capacity(rd, data, 1024)
+}
+
+fn rtt_fixture_with_capacity(
+    rd: u32,
+    data: &[u8],
+    capacity: u32,
+) -> (RecordingBackend, Arc<Mutex<RecordedState>>) {
     let state = Arc::new(Mutex::new(RecordedState::default()));
     {
         let mut s = state.lock().unwrap();
@@ -543,13 +589,13 @@ fn rtt_fixture(rd: u32, data: &[u8]) -> (RecordingBackend, Arc<Mutex<RecordedSta
         s.words.insert(0x20000010, 3);
         s.words.insert(0x20000014, 2);
         s.words.insert(0x2000001c, 0x20001000);
-        s.words.insert(0x20000020, 1024);
-        s.words.insert(0x20000024, (rd + data.len() as u32) % 1024);
+        s.words.insert(0x20000020, capacity);
+        s.words.insert(0x20000024, (rd + data.len() as u32) % capacity);
         s.words.insert(0x20000028, rd);
         for (i, b) in data.iter().enumerate() {
             put_bytes(
                 &mut s,
-                0x20001000 + (u64::from(rd) + i as u64) % 1024,
+                0x20001000 + (u64::from(rd) + i as u64) % u64::from(capacity),
                 &[*b],
             );
         }
@@ -623,6 +669,34 @@ fn rtt_multi_chunk_wrap_does_not_skip_bytes() {
         assert_eq!(chunks.clone().max(), Some(expected));
         assert_eq!(chunks.sum::<usize>(), data.len());
     }
+}
+
+#[test]
+fn rtt_drains_one_second_of_seven_channel_samples_across_ring_wrap() {
+    let mut data = Vec::new();
+    for batch in 0..250u16 {
+        let mut payload = [0; 4 + 4 * 7 * 4];
+        payload[..2].copy_from_slice(&batch.to_le_bytes());
+        payload[2..4].copy_from_slice(&[1, 0x0f]);
+        data.extend(edt_frame(edt_source::TYPE_SCOPE_BATCH, 150u8.wrapping_add(batch as u8), &payload));
+    }
+    assert_eq!(data.len(), 31_000);
+    let (mut b, state) = rtt_fixture_with_capacity(32_720, &data, 32 * 1024);
+    let mut poller = edt_source::RttPoller::attach(&mut b, 0x20000000).unwrap();
+    state.lock().unwrap().rtt_ack_pipeline = true;
+    let (frames, _) = poller.poll(&mut b).unwrap();
+    assert_eq!(frames.len(), 250);
+    for (batch, frame) in frames.iter().enumerate() {
+        assert_eq!(frame.payload[..2], (batch as u16).to_le_bytes());
+        assert_eq!(frame.payload[3], 0x0f);
+    }
+    assert_eq!(poller.scope.frames_lost, 0);
+    assert_eq!(poller.bad_frames(), 0);
+    assert_eq!(poller.scope.peak_backlog_bytes, 31_000);
+    assert!(poller.poll(&mut b).unwrap().0.is_empty());
+    assert_eq!(poller.scope.backlog_bytes, 0);
+    assert_eq!(poller.scope.peak_backlog_bytes, 31_000);
+    assert_eq!(state.lock().unwrap().rtt_ack_requests, [None, None]);
 }
 #[test]
 fn named_scope_survives_log_failure_and_does_not_consume_terminal() {
@@ -701,6 +775,89 @@ fn rtt_short_read_and_failed_ack_leave_cursor_uncommitted() {
     assert_eq!(p.poll(&mut b).unwrap().0.len(), 1);
     assert_eq!(p.bad_frames(), 0);
 }
+
+#[test]
+fn rtt_prefetch_uses_the_delivered_bytes_and_confirms_only_on_success() {
+    let bytes = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
+    let (mut backend, state) = rtt_fixture(0, &bytes);
+    let mut poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+    let snapshot = || RttReadSnapshot {
+        wr_off: bytes.len() as u32,
+        rd_off: 0,
+        acknowledged: false,
+        data: bytes.clone(),
+    };
+    {
+        let mut state = state.lock().unwrap();
+        state.reads.clear();
+        state.rtt_snapshot = Some(snapshot());
+        state.fail_write_at = Some(0x20000028);
+    }
+    assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+    assert_eq!(poller.scope.rd_off, 0);
+    {
+        let mut state = state.lock().unwrap();
+        assert!(state.reads.is_empty());
+        assert!(state.writes.is_empty());
+        state.fail_write_at = None;
+        state.rtt_snapshot = Some(snapshot());
+    }
+    let (frames, _) = poller.poll(&mut backend).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(poller.scope.rd_off, bytes.len() as u32);
+    let state = state.lock().unwrap();
+    assert!(state.reads.is_empty());
+    assert_eq!(state.writes, [(0x20000028, bytes.len() as u32)]);
+}
+
+#[test]
+fn rtt_pipelined_ack_can_confirm_at_ring_wrap() {
+    let bytes = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
+    let rd = 1024 - bytes.len() as u32;
+    let (mut backend, state) = rtt_fixture(rd, &bytes);
+    let mut poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+    state.lock().unwrap().rtt_ack_pipeline = true;
+
+    assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+    assert_eq!(poller.scope.rd_off, rd);
+    assert!(state.lock().unwrap().writes.is_empty());
+    let (frames, _) = poller.poll(&mut backend).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(poller.scope.rd_off, 0);
+    assert!(!poller.restart);
+    let state = state.lock().unwrap();
+    assert_eq!(state.rtt_ack_requests, [None, Some(0)]);
+    assert_eq!(state.writes, [(0x20000028, 0)]);
+}
+
+#[test]
+fn rtt_rechecks_target_cursor_after_lost_ack_reply() {
+    let bytes = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
+    let next_rd = bytes.len() as u32;
+    for ack_reached_target in [true, false] {
+        let (mut backend, state) = rtt_fixture(0, &bytes);
+        let mut poller = edt_source::RttPoller::attach(&mut backend, 0x20000000).unwrap();
+        {
+            let mut state = state.lock().unwrap();
+            state.rtt_ack_pipeline = true;
+            state.lose_rtt_ack_reply = Some(ack_reached_target);
+        }
+        assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+        assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+        assert!(poller.scope.read_error.as_deref().unwrap().contains("Tcl timeout"));
+        let (mut frames, _) = poller.poll(&mut backend).unwrap();
+        assert_eq!(state.lock().unwrap().rtt_ack_requests, [None, Some(next_rd), None]);
+        if !ack_reached_target {
+            assert!(frames.is_empty());
+            frames = poller.poll(&mut backend).unwrap().0;
+        }
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].seq, 1);
+        assert_eq!(poller.scope.rd_off, next_rd);
+        assert!(poller.poll(&mut backend).unwrap().0.is_empty());
+        assert_eq!(state.lock().unwrap().writes, [(0x20000028, next_rd)]);
+    }
+}
 #[test]
 fn wrapped_partial_frame_survives_a_later_read_failure() {
     let data = edt_frame(edt_source::TYPE_SCOPE_BATCH, 1, &[0; 12]);
@@ -714,6 +871,11 @@ fn wrapped_partial_frame_survives_a_later_read_failure() {
     );
     assert!(p.scope.read_error.take().unwrap().contains("short read"));
     assert_eq!(state.lock().unwrap().writes, vec![(0x20000028, 0)]);
+    // A failed next snapshot must not use the previous WrOff or release bytes.
+    state.lock().unwrap().short_read_at = Some(0x20000024);
+    assert!(p.poll(&mut b).unwrap().0.is_empty());
+    assert_eq!(state.lock().unwrap().writes, vec![(0x20000028, 0)]);
+
     state.lock().unwrap().short_read_at = None;
     assert_eq!(
         p.poll(&mut b).unwrap().0.len(),

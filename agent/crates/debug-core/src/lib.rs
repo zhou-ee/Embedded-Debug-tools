@@ -52,6 +52,13 @@ pub struct ScopeStreamPump {
     pub degraded: u64,
 }
 
+pub struct RttReadSnapshot {
+    pub wr_off: u32,
+    pub rd_off: u32,
+    pub acknowledged: bool,
+    pub data: Vec<u8>,
+}
+
 pub trait DebugBackend: Send {
     fn connect(&mut self) -> Result<(), BackendError>;
     fn disconnect(&mut self);
@@ -69,6 +76,25 @@ pub trait DebugBackend: Send {
 
     fn read_bytes(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, BackendError>;
     fn write_bytes(&mut self, addr: u64, data: &[u8]) -> Result<(), BackendError>;
+
+    /// Optionally read the cursor pair and a contiguous data prefix together.
+    /// When requested, advance the matching RdOff after the caller has already
+    /// received the previous block, then prefetch the next contiguous prefix.
+    fn read_rtt_snapshot(
+        &mut self,
+        _offsets: u64,
+        _buffer: u64,
+        _capacity: u32,
+        _expected_rd: u32,
+        _read_limit: usize,
+        _ack: Option<u32>,
+    ) -> Result<Option<RttReadSnapshot>, BackendError> {
+        Ok(None)
+    }
+
+    fn can_pipeline_rtt_ack(&self) -> bool {
+        false
+    }
 
     /// Read a non-empty contiguous prefix of RTT ring data. Each hardware
     /// read stays within read_limit. The caller publishes RdOff after delivery.
