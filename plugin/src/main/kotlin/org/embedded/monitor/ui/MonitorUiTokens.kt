@@ -144,18 +144,38 @@ object MonitorUiTokens {
 
     // --- 跨平台字体与缩放工具 ---
 
-    private fun resolveMonoFamily(): String {
-        val app = runCatching { ApplicationManager.getApplication() }.getOrNull()
-        if (app != null) {
-            val editorFont = runCatching { EditorColorsManager.getInstance().globalScheme.editorFontName }.getOrNull()
-            if (!editorFont.isNullOrBlank()) return editorFont
-        }
-        return Font.MONOSPACED
+    private fun resolveEditorMonoFamily(): String? {
+        val app = runCatching { ApplicationManager.getApplication() }.getOrNull() ?: return null
+        return runCatching { EditorColorsManager.getInstance().globalScheme.editorFontName }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
     }
 
-    /** 返回自动适配平台字体与 HiDPI 的等宽字体。 */
-    fun monoFont(style: Int = Font.PLAIN, sizePt: Float = 12f): Font =
-        Font(resolveMonoFamily(), style, JBUIScale.scale(sizePt).toInt().coerceAtLeast(8))
+    /**
+     * 返回自动适配平台字体、HiDPI 与 CJK 回退的等宽字体。
+     * 注意：原生 Swing 组件（JBList/JBTextArea/Graphics2D）不会走 IntelliJ Editor 的字体回退链，
+     * 直接构造物理字体（如 JetBrains Mono）会导致中文渲染为方框（□），因此必须经过复合字体回退并校验 CJK 字形。
+     */
+    fun monoFont(style: Int = Font.PLAIN, sizePt: Float = 12f): Font {
+        val px = JBUIScale.scale(sizePt).toInt().coerceAtLeast(8)
+        val editorFamily = resolveEditorMonoFamily()
+        if (editorFamily != null) {
+            val withFallback = runCatching {
+                UIUtil.getFontWithFallback(Font(editorFamily, style, px))
+            }.getOrNull()
+            if (withFallback != null && supportsMixedCjkAndAscii(withFallback)) {
+                return withFallback
+            }
+        }
+        val logicalMono = Font(Font.MONOSPACED, style, px)
+        if (supportsMixedCjkAndAscii(logicalMono)) {
+            return logicalMono
+        }
+        return JBFont.label().deriveFont(style, px.toFloat())
+    }
+
+    private fun supportsMixedCjkAndAscii(font: Font): Boolean =
+        font.canDisplay('0') && font.canDisplay('A') && font.canDisplay('中') && font.canDisplay('测')
 
     /** 返回自动适配 HiDPI 的标签字体。 */
     fun labelFont(style: Int = Font.PLAIN, sizePt: Float = 11f): Font =

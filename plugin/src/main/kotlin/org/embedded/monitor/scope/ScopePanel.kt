@@ -100,6 +100,10 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     // 顶部控制条（极简紧凑图标化，适配 1/4 屏幕空间；次级工具收拢到「更多」菜单防拥挤）
     private val scopeFrequency = ScopeFrequencyField()
+    private val scopeFreqUnitLabel = JBLabel("Hz").apply {
+        font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f)
+        foreground = MonitorUiTokens.secondaryText
+    }
     private val followButton = JToggleButton("", true).withScopeIcon(AllIcons.General.ArrowRight, "X 轴跟随最新数据", "X 轴跟随最新数据 (R / Home 复位)")
     private val autoRangeButton = JToggleButton("", true).withScopeIcon(AllIcons.General.FitContent, "当前分区的 Y 轴自动量程")
     private val gridButton = JToggleButton("", true).withScopeIcon(GridIcon(14), "显示或隐藏网格", "显示或隐藏网格 (G)")
@@ -339,6 +343,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             waveform.clear()
             actualRateLabel.text = "0 Hz"
             droppedLabel.text = ""
+            droppedLabel.isVisible = false
         }
         waveform.onRequestExportCsv = { exportCsv() }
         waveform.onTimeSelection = { bounds ->
@@ -380,6 +385,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             waveform.clear()
             actualRateLabel.text = "0 Hz"
             droppedLabel.text = ""
+            droppedLabel.isVisible = false
         }
         followButton.addActionListener { waveform.setFollowLatest(followButton.isSelected) }
         autoRangeButton.addActionListener { waveform.setAutoRange(autoRangeButton.isSelected) }
@@ -430,6 +436,8 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
     private fun syncScopeFrequency(kind: String) {
         scopeFrequency.showRate(kind, settings.scopeFrequency(kind))
+        // RTT 预设下拉框自身已渲染 "1000 Hz"，隐藏外部 "Hz" 标签避免出现 "1000 Hz Hz" 重复
+        scopeFreqUnitLabel.isVisible = kind != "rtt"
     }
 
     private fun buildControls(): JBPanel<JBPanel<*>> {
@@ -451,6 +459,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
 
         actualRateLabel.font = MonitorUiTokens.monoFont(Font.PLAIN, 10.5f)
         droppedLabel.font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f)
+        droppedLabel.isVisible = false
 
         bar.add(startButton)
         bar.add(stopButton)
@@ -467,10 +476,9 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         bar.add(moreButton)
         bar.add(separator())
         bar.add(scopeFrequency)
-        bar.add(JBLabel("Hz").apply { font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f); foreground = MonitorUiTokens.secondaryText })
+        bar.add(scopeFreqUnitLabel)
         bar.add(separator())
         bar.add(actualRateLabel)
-        bar.add(droppedLabel)
 
         bar2.add(JBLabel("数据源").apply { font = MonitorUiTokens.labelFont(Font.PLAIN, 10.5f); foreground = MonitorUiTokens.secondaryText })
         bar2.add(scopeSourceCombo)
@@ -493,11 +501,17 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
         }
 
     private fun buildBottomBar(): JComponent {
+        // 缺样/RTT 慢排空与引擎错误统一在底部状态栏右侧显示，不再占用右上角工具栏
+        val bottomAlerts = JPanel(FlowLayout(FlowLayout.RIGHT, JBUI.scale(8), 0)).apply {
+            isOpaque = false
+            add(droppedLabel)
+            add(errorLabel)
+        }
         val statusRow = JPanel(BorderLayout(JBUI.scale(8), 0)).apply {
             isOpaque = false
             border = JBUI.Borders.emptyTop(1)
             add(statusLabel, BorderLayout.CENTER)
-            add(errorLabel, BorderLayout.EAST)
+            add(bottomAlerts, BorderLayout.EAST)
         }
         val bar = JPanel(BorderLayout()).apply {
             border = BorderFactory.createCompoundBorder(
@@ -674,6 +688,31 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             return "$lane${variable.name}"
         }
 
+        private fun truncateChannelName(text: String, fm: java.awt.FontMetrics, maxW: Int): String {
+            if (maxW <= 0 || fm.stringWidth(text) <= maxW) return text
+            val ellipsis = "..."
+            val ellipsisW = fm.stringWidth(ellipsis)
+            if (ellipsisW >= maxW) return ""
+            // 长成员路径（如 ins_drv._snapshot.attitude.pitch）优先保留尾部叶成员名，便于区分同前缀多通道
+            val lastDot = text.lastIndexOf('.')
+            if (lastDot > 0 && lastDot < text.length - 1) {
+                var start = lastDot
+                while (start > 0) {
+                    val prevDot = text.lastIndexOf('.', start - 1)
+                    if (prevDot < 0) break
+                    val candidate = ellipsis + text.substring(prevDot)
+                    if (fm.stringWidth(candidate) <= maxW) {
+                        start = prevDot
+                    } else {
+                        break
+                    }
+                }
+                val suffixCandidate = ellipsis + text.substring(start)
+                if (fm.stringWidth(suffixCandidate) <= maxW) return suffixCandidate
+            }
+            return truncateText(text, fm, maxW)
+        }
+
         private fun truncateText(text: String, fm: java.awt.FontMetrics, maxW: Int): String {
             if (maxW <= 0 || fm.stringWidth(text) <= maxW) return text
             val ellipsis = "..."
@@ -694,7 +733,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             val nameFm = getFontMetrics(nameFont)
             val valFm = getFontMetrics(valFont)
             val isX = variable.channelId == service.scopeXAxisChannelId
-            val nameW = nameFm.stringWidth(namePrefixText()).coerceAtMost(JBUI.scale(128))
+            val nameW = nameFm.stringWidth(namePrefixText()).coerceAtMost(JBUI.scale(120))
             // 数值区采用固定等宽列宽，250ms 数值刷新只 repaint() 不触发 revalidate()，杜绝胶囊左右抖动
             val valueColW = if (isX) 0 else valFm.stringWidth(": -1234.56") + JBUI.scale(2)
             val w = JBUI.scale(7 + 8 + 6 + 18 + 4) + nameW + valueColW
@@ -772,7 +811,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                         g2.font = nameFont
                         g2.color = fgColor
                         val textY = (h - nameFm.height) / 2 + nameFm.ascent
-                        g2.drawString(truncateText(namePrefixText(), nameFm, availW), textX, textY)
+                        g2.drawString(truncateChannelName(namePrefixText(), nameFm, availW), textX, textY)
                     } else {
                         val valText = lastValue?.let { formatValue(it) } ?: "-"
                         val valueColW = minOf(availW / 2 + JBUI.scale(16), valFm.stringWidth(": -1234.56") + JBUI.scale(2))
@@ -780,7 +819,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
                         g2.font = nameFont
                         g2.color = fgColor
                         val nameY = (h - nameFm.height) / 2 + nameFm.ascent
-                        g2.drawString(truncateText(namePrefixText(), nameFm, nameMaxW), textX, nameY)
+                        g2.drawString(truncateChannelName(namePrefixText(), nameFm, nameMaxW), textX, nameY)
 
                         g2.font = valFont
                         g2.color = if (variable.visible) color else MonitorUiTokens.secondaryText
@@ -1558,6 +1597,7 @@ class ScopePanel(private val project: Project) : JBPanel<ScopePanel>(BorderLayou
             droppedLabel.text = ""
         }
         if (!isRtt) droppedLabel.toolTipText = null
+        droppedLabel.isVisible = droppedLabel.text.isNotEmpty()
 
         val bufText = if (bufSpan > 0) String.format(Locale.ROOT, " (缓冲 %.0fHz/%.1fs)", bufHz, bufSpan) else ""
         val rateText = if (isRtt) {

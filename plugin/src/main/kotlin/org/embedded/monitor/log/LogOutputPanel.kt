@@ -51,8 +51,8 @@ class LogOutputPanel(private val project: Project) : SimpleToolWindowPanel(true,
         emptyText.text = "暂无实时日志（连接后显示固件 RTT / UART / 引擎日志）"
     }
     private val filterField = SearchTextField(false).apply {
-        textEditor.emptyText.text = "过滤日志 (如 [RTT] / [UART] / 关键词)…"
-        preferredSize = java.awt.Dimension(JBUI.scale(220), preferredSize.height)
+        textEditor.emptyText.text = "过滤日志 ([RTT] / [UART] / 关键词)…"
+        preferredSize = java.awt.Dimension(JBUI.scale(248), preferredSize.height)
     }
     private val autoScroll = JToggleButton("自动滚动", AllIcons.RunConfigurations.Scroll_down, true)
     private val countLabel = JBLabel("0 行").apply {

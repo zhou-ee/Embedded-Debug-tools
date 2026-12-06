@@ -8,7 +8,13 @@ import org.embedded.monitor.core.ScopeVariable
 import org.embedded.monitor.core.ScopeWaveformPanel
 import org.embedded.monitor.core.ValueFormat
 import org.embedded.monitor.mcp.ScopeMcpBounds
+import org.embedded.monitor.scope.ScopePanel
 import org.embedded.monitor.settings.EmbeddedMonitorConfigurable
+import com.intellij.openapi.util.Disposer
+import java.awt.BorderLayout
+import java.awt.Component
+import java.awt.Container
+import javax.swing.JLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -187,6 +193,52 @@ class UiUxOptimizationRegressionTest {
             panel.paint(g2)
         } finally {
             g2.dispose()
+        }
+    }
+
+    @Test
+    fun monoFontDisplaysBothCjkChineseAndAsciiHexGlyphs() {
+        val sampleText = "[agent] 实时日志 MCP 自检：已连接 0x2000e11c RTT 慢排空=285"
+        for (size in listOf(10.5f, 11.5f, 12f)) {
+            val font = MonitorUiTokens.monoFont(java.awt.Font.PLAIN, size)
+            val missing = font.canDisplayUpTo(sampleText)
+            assertEquals("monoFont($font) failed to display char index $missing ('${sampleText.getOrNull(missing)}')", -1, missing)
+        }
+    }
+
+    @Test
+    fun scopePanelShowsDropDiagnosticsOnlyInBottomBarNotTopToolbar() {
+        runInEdtAndWait {
+            val panel = ScopePanel(projectRule.project)
+            try {
+                val layout = panel.layout as BorderLayout
+                val topControls = layout.getLayoutComponent(BorderLayout.NORTH) as Container
+                val bottomBar = layout.getLayoutComponent(BorderLayout.SOUTH) as Container
+                val droppedLabel = ScopePanel::class.java.getDeclaredField("droppedLabel").apply { isAccessible = true }
+                    .get(panel) as JLabel
+
+                fun containsComponent(root: Container, target: Component): Boolean {
+                    for (c in root.components) {
+                        if (c === target) return true
+                        if (c is Container && containsComponent(c, target)) return true
+                    }
+                    return false
+                }
+
+                assertFalse("droppedLabel must NOT be in top toolbar", containsComponent(topControls, droppedLabel))
+                assertTrue("droppedLabel MUST be in bottom status bar", containsComponent(bottomBar, droppedLabel))
+
+                // Verify RTT mode hides external "Hz" label to avoid "1000 Hz Hz" duplication
+                val unitLabel = ScopePanel::class.java.getDeclaredField("scopeFreqUnitLabel").apply { isAccessible = true }
+                    .get(panel) as JLabel
+                val syncMethod = ScopePanel::class.java.getDeclaredMethod("syncScopeFrequency", String::class.java).apply { isAccessible = true }
+                syncMethod.invoke(panel, "rtt")
+                assertFalse("External Hz unit label must hide in RTT mode", unitLabel.isVisible)
+                syncMethod.invoke(panel, "swd")
+                assertTrue("External Hz unit label must show in SWD numeric spinner mode", unitLabel.isVisible)
+            } finally {
+                Disposer.dispose(panel)
+            }
         }
     }
 
