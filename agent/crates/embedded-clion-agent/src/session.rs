@@ -989,6 +989,7 @@ impl Session {
                                 "functionCount": index.functions.len(),
                                 // 变量树全量下发（含成员），供插件建选择树
                                 "variables": index.variables,
+                                "staticMembers": index.static_members,
                             }),
                         )
                     }

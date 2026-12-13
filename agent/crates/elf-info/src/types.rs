@@ -16,7 +16,7 @@ pub enum ValueEncoding {
 }
 
 /// 变量 / 成员类型树节点（对照原版 SymbolInfo）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolNode {
     pub name: String,

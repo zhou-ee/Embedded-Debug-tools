@@ -2472,9 +2472,14 @@ class AgentService(private val project: Project) : Disposable {
                 })
                 val indexedAttributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
                 check(sameElfFile(attributes, indexedAttributes)) { "加载期间 ELF 已被重新构建，请重新加载或调试" }
-                val variables = resp.getAsJsonObject("result")?.getAsJsonArray("variables")
+                val result = resp.getAsJsonObject("result")
+                val variables = result?.getAsJsonArray("variables")
                     ?: throw IllegalStateException("elf_load 响应缺少 variables")
-                val raw = variables.map { gson.fromJson(it, SymbolNode::class.java) }
+                val staticNames = result.getAsJsonArray("staticMembers")?.mapTo(HashSet()) { it.asString }.orEmpty()
+                val raw = variables.map {
+                    val node = gson.fromJson(it, SymbolNode::class.java)
+                    if (node.name in staticNames) node.copy(staticOwner = node.name.substringBeforeLast("::")) else node
+                }
                 val sourceIndex = if (raw.any { SymtabSourceTypeResolver.isSymtabFallback(it) }) {
                     runCatching { SymtabSourceTypeResolver.buildIndex(ElfAutoResolver.projectRoots(project)) }.getOrNull()
                 } else null
@@ -2768,21 +2773,6 @@ class AgentService(private val project: Project) : Disposable {
             (offset + limit).takeIf { valid && it < watchItems.size })
     }
 
-    fun addWatchItemDirectly(item: WatchItem, parent: WatchItem): Boolean {
-        synchronized(watchItems) {
-            if (!hasCurrentWatchItem(parent)) return false
-            val dup = watchItems.firstOrNull { it.expr == item.expr }
-            if (dup != null) {
-                notify("变量「${dup.expr}」已在实时变量监视列表中", com.intellij.notification.NotificationType.INFORMATION)
-                return false
-            }
-            watchItems.add(item)
-            persistWatches()
-        }
-        pushWatchTargets()
-        return true
-    }
-
     private class WatchSymbolMissing(message: String) : IllegalArgumentException(message)
     private class WatchSymbolUncertain(message: String) : IllegalArgumentException(message)
 
@@ -2826,7 +2816,7 @@ class AgentService(private val project: Project) : Disposable {
                     size = if (node.size > 0) node.size else 4,
                     encoding = node.encoding,
                     typeName = node.typeName.ifEmpty { node.name },
-                    node = node,
+                    node = if (effectiveAddress != 0L) node.atAddress(effectiveAddress) else node,
                 ).apply {
                     this.declarationFile = declarationFile?.let { found?.declarationFile ?: it }
                 }

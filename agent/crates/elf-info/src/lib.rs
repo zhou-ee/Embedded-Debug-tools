@@ -27,6 +27,8 @@ pub struct ElfIndex {
     pub functions: Vec<FunctionInfo>,
     /// 顶层全局变量类型树
     pub variables: Vec<SymbolNode>,
+    /// 已由 DWARF 确认为类静态数据成员的完整符号名，仅用于界面分组。
+    pub static_members: Vec<String>,
     /// 代码段范围：[(start, end)]，供回溯与跳转判别
     pub code_ranges: Vec<(u64, u64)>,
     /// 有序 (addr, line_ref)，按地址二分
@@ -64,7 +66,8 @@ impl ElfIndex {
         // Release（-Os -g0 / -O3 -DNDEBUG）或部分未带 -g 的编译单元缺少 DWARF 变量树，
         // 预先收集 .symtab 中 STT_OBJECT（SymbolKind::Data）作为兜底变量源。
         let mut functions = Vec::new();
-        let mut symtab_vars: Vec<SymbolNode> = Vec::new();
+        let mut symtab_vars = Vec::new();
+        let mut read_only = dwarf::ReadOnlySymbols::new();
         for sym in file.symbols() {
             let raw_name = sym.name().unwrap_or("");
             if raw_name.is_empty() || raw_name.starts_with('$') {
@@ -84,49 +87,30 @@ impl ElfIndex {
                     file: None,
                     line: None,
                 });
-            } else if sym.kind() == object::SymbolKind::Data
+            } else if (sym.kind() == object::SymbolKind::Data
+                || (sym.kind() == object::SymbolKind::Unknown && raw_name.starts_with("_Z")))
                 && sym.size() > 0
                 && sym.address() >= 0x1000
             {
                 if raw_name.starts_with('.') {
                     continue;
                 }
-                if let Some(sec_idx) = sym.section_index() {
-                    if let Ok(sec) = file.section_by_index(sec_idx) {
-                        if let Ok(sec_name) = sec.name() {
-                            if is_non_variable_data_section(sec_name) {
-                                continue;
-                            }
-                        }
-                    }
-                }
                 let name = demangle(raw_name);
                 if name.is_empty() || is_internal_cpp_metadata(raw_name, &name) {
                     continue;
                 }
+                if let Some(sec) = sym.section_index().and_then(|i| file.section_by_index(i).ok()) {
+                    if sec.name().is_ok_and(is_non_variable_data_section) {
+                        continue;
+                    }
+                    if sec.kind() == object::SectionKind::ReadOnlyData {
+                        if let Ok(Some(bytes)) = sec.data_range(sym.address(), sym.size()) {
+                            read_only.entry(name.clone()).or_default().push((sym.address(), bytes));
+                        }
+                    }
+                }
                 let size = sym.size().min(u32::MAX as u64) as u32;
-                let (type_name, encoding) = match size {
-                    1 => ("uint8_t (sym)".to_string(), ValueEncoding::Unsigned),
-                    2 => ("uint16_t (sym)".to_string(), ValueEncoding::Unsigned),
-                    4 => ("uint32_t (sym)".to_string(), ValueEncoding::Unsigned),
-                    8 => ("uint64_t (sym)".to_string(), ValueEncoding::Unsigned),
-                    _ => (format!("sym ({size}B)"), ValueEncoding::Composite),
-                };
-                symtab_vars.push(SymbolNode {
-                    name,
-                    type_name,
-                    address: sym.address(),
-                    size,
-                    encoding,
-                    is_pointer: false,
-                    pointee_size: 0,
-                    pointee_type: String::new(),
-                    pointee_encoding: ValueEncoding::Unsigned,
-                    enum_values: Vec::new(),
-                    members: Vec::new(),
-                    decl_file: None,
-                    decl_line: None,
-                });
+                symtab_vars.push((name, sym.address(), size, sym.kind()));
             }
         }
         functions.sort_by_key(|f| f.start);
@@ -152,8 +136,9 @@ impl ElfIndex {
         let mut file_key_cache: HashMap<String, u32> = HashMap::new();
         let mut func_decls: HashMap<u64, (String, u32)> = HashMap::new();
 
-        dwarf::index_dwarf(
+        let static_names = dwarf::index_dwarf(
             &dwarf,
+            &read_only,
             &mut variables,
             &mut func_decls,
             &mut line_rows,
@@ -208,12 +193,53 @@ impl ElfIndex {
             .iter()
             .map(|v| (v.address, v.name.clone()))
             .collect();
-        for sv in symtab_vars {
-            if seen.insert((sv.address, sv.name.clone())) {
-                variables.push(sv);
+        // GCC 的 DW_AT_name 常为短名，而 .symtab 含命名空间、模板和函数作用域。
+        // 保留两种可用路径。只给同址、同大小、同末级标识符的别名复用 DWARF 布局。
+        let layouts: HashMap<_, _> = variables
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.type_name != "unknown" && v.size > 0)
+            .map(|(i, v)| ((v.address, v.size, v.name.clone()), i))
+            .collect();
+        for (name, address, size, kind) in symtab_vars {
+            let layout = layouts.get(&(address, size, symbol_short_name(&name).to_owned()));
+            // 部分 Arm GCC 的函数内静态对象标为 STT_NOTYPE，只有 DWARF 确认后才能加入。
+            if layout.is_none() && kind != object::SymbolKind::Data {
+                continue;
             }
+            if !seen.insert((address, name.clone())) {
+                continue;
+            }
+            if let Some(&i) = layout {
+                let mut alias = variables[i].clone();
+                alias.name = name;
+                variables.push(alias);
+                continue;
+            }
+            let (type_name, encoding) = match size {
+                1 | 2 | 4 | 8 => (format!("uint{}_t (sym)", size * 8), ValueEncoding::Unsigned),
+                _ => (format!("sym ({size}B)"), ValueEncoding::Composite),
+            };
+            variables.push(SymbolNode {
+                name,
+                type_name,
+                address,
+                size,
+                encoding,
+                is_pointer: false,
+                pointee_size: 0,
+                pointee_type: String::new(),
+                pointee_encoding: ValueEncoding::Unsigned,
+                enum_values: Vec::new(),
+                members: Vec::new(),
+                decl_file: None,
+                decl_line: None,
+            });
         }
         variables.sort_by_key(|a| a.name.to_lowercase());
+        let static_members = variables.iter()
+            .filter_map(|v| static_names.get(&v.name).cloned())
+            .collect();
 
         // 展平地址索引
         let mut flat_addr_index = Vec::new();
@@ -248,6 +274,7 @@ impl ElfIndex {
         Ok(Self {
             functions,
             variables,
+            static_members,
             code_ranges,
             line_rows,
             file_line_index,
@@ -476,6 +503,15 @@ impl ElfIndex {
     }
 }
 
+fn symbol_short_name(name: &str) -> &str {
+    let leaf = name.rsplit("::").next().unwrap_or(name);
+    // GCC 给 C 函数内的静态变量附加 .0、.1 等后缀。
+    match leaf.rsplit_once('.') {
+        Some((stem, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => stem,
+        _ => leaf,
+    }
+}
+
 fn is_internal_cpp_metadata(raw_name: &str, demangled: &str) -> bool {
     raw_name.starts_with("_ZTV")
         || raw_name.starts_with("_ZTT")
@@ -506,6 +542,11 @@ fn is_non_variable_data_section(sec_name: &str) -> bool {
 }
 
 fn find_child_member<'a>(node: &'a SymbolNode, name: &str) -> Option<&'a SymbolNode> {
+    lookup_member(node, name).ok().flatten()
+}
+
+// 直接成员优先。旧的平铺表达式仍可穿透基类，但多个基类的同名成员不能任选其一。
+fn lookup_member<'a>(node: &'a SymbolNode, name: &str) -> Result<Option<&'a SymbolNode>, ()> {
     let bracketed = if !name.starts_with('[') && name.chars().all(|c| c.is_ascii_digit()) {
         Some(format!("[{name}]"))
     } else {
@@ -522,17 +563,21 @@ fn find_child_member<'a>(node: &'a SymbolNode, name: &str) -> Option<&'a SymbolN
             || bracketed.as_deref() == Some(m.name.as_str())
             || unbracketed == Some(m.name.as_str())
     }) {
-        return Some(m);
+        return Ok(Some(m));
     }
-    // 透明穿透匿名 union / struct
+    let mut result = None;
     for m in &node.members {
-        if m.name.is_empty() || m.name == "<anon>" || m.name == "anon" {
-            if let Some(found) = find_child_member(m, name) {
-                return Some(found);
+        if !m.is_pointer
+            && (matches!(m.name.as_str(), "" | "<anon>" | "anon") || m.name.starts_with("<base:"))
+        {
+            if let Some(found) = lookup_member(m, name)? {
+                if result.replace(found).is_some() {
+                    return Err(());
+                }
             }
         }
     }
-    None
+    Ok(result)
 }
 
 fn flatten_leaves(node: &SymbolNode, out: &mut Vec<(u64, FlatLeaf)>) {
@@ -665,6 +710,7 @@ mod path_tests {
                 line: Some(10),
             }],
             variables: vec![],
+            static_members: vec![],
             code_ranges: vec![(0x0800_0100, 0x0800_0120)],
             line_rows: vec![
                 super::LineRow { addr: 0x0800_0100, file_idx: 0, line: 10 },
@@ -687,6 +733,7 @@ mod path_tests {
         let index = super::ElfIndex {
             functions: vec![],
             variables: vec![],
+            static_members: vec![],
             code_ranges: vec![(0x0800_0000, 0x0804_0000), (0x2000_0000, 0x2000_1000)],
             line_rows: vec![],
             file_line_index: std::collections::HashMap::new(),
@@ -811,7 +858,11 @@ mod path_tests {
             pointee_type: "wl_chassis_t".to_string(),
             pointee_encoding: ValueEncoding::Composite,
             enum_values: vec![],
-            members: vec![make_leaf("_head", "uint8_t", 0x0000_0010, 1)],
+            members: vec![SymbolNode {
+                members: vec![make_leaf("_head", "uint8_t", 0x0000_0010, 1)],
+                encoding: ValueEncoding::Composite,
+                ..make_leaf("<base:app::Queue<int>>", "app::Queue<int>", 8, 12)
+            }],
             decl_file: None,
             decl_line: None,
         };
@@ -819,6 +870,7 @@ mod path_tests {
         let index = super::ElfIndex {
             functions: vec![],
             variables: vec![var, ptr_var],
+            static_members: vec![],
             code_ranges: vec![],
             line_rows: vec![],
             file_line_index: std::collections::HashMap::new(),
@@ -876,6 +928,13 @@ mod path_tests {
             .unwrap()
             .unwrap();
         assert_eq!(live.address, 0x20003010);
+        let explicit = index
+            .resolve_member_chain_runtime("wl_chassis_ptr-><base:app::Queue<int>>._head", |_| {
+                Ok(0x20003000)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(explicit, live);
         assert!(index
             .resolve_member_chain_runtime("wl_chassis_ptr->_head", |_| Ok(0))
             .unwrap()
@@ -906,7 +965,8 @@ mod path_tests {
         assert_eq!(deref.type_name, "wl_chassis_t");
         assert!(!deref.is_pointer);
         assert_eq!(deref.members.len(), 1);
-        assert_eq!(deref.members[0].address, 0x20003010);
+        assert_eq!(deref.members[0].address, 0x20003008);
+        assert_eq!(deref.members[0].members[0].address, 0x20003010);
 
         assert!(index
             .resolve_member_chain_runtime("*g_motor.run_ms", |_| {

@@ -61,6 +61,19 @@ class WatchExpressionParserTest {
     }
 
     @Test
+    fun scopedStaticsAndTemplateBasesArePathsButCallsAreNot() {
+        val root = "app::Device<app::Config, 2>::instance()::object"
+        val base = "<base:app::Base<app::Pin*, 2>>"
+        val expression = "$root.$base.values[0]"
+        assertTrue(WatchExpressionParser.isMemberChain(expression))
+        assertEquals(listOf(root, base, "values", "[0]"), WatchExpressionParser.splitMemberPath(expression))
+        assertTrue(WatchExpressionParser.isMemberChain("app::(anonymous namespace)::axes[2]"))
+        assertTrue(WatchExpressionParser.isMemberChain("app::init(unsigned int, app::Port*)::state"))
+        assertNull(WatchExpressionParser.parse("app::Device<int>::instance()"))
+        assertNull(WatchExpressionParser.parse("a * app::value"))
+    }
+
+    @Test
     fun rejectGarbage() {
         assertNull(WatchExpressionParser.parse("a + b"))
         assertNull(WatchExpressionParser.parse("foo()"))

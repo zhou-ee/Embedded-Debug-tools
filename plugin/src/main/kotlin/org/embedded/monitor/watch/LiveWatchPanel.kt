@@ -116,13 +116,22 @@ data class WatchNodeData(
  */
 class LiveWatchTreeNode(data: WatchNodeData) : DefaultMutableTreeNode(data) {
     val data: WatchNodeData get() = userObject as WatchNodeData
-    val name: String get() = if (data.isTop) data.expr else data.node.name
+    val name: String get() = if (data.isTop) data.expr else data.node.displayName
     val typeName: String get() = data.node.typeName.ifEmpty { data.node.encoding }
     val address: Long get() = data.node.address
     val size: Int get() = data.node.size
     val encoding: String get() = data.node.encoding
     val isPointer: Boolean get() = data.node.isPointer || data.node.encoding.equals("pointer", ignoreCase = true)
     val isComposite: Boolean get() = (data.node.encoding.equals("composite", ignoreCase = true) || data.node.members.isNotEmpty()) && !isPointer
+
+    // 数组是当前树节点的展示方式，不改变 ELF 类型树和顶层监视列表。
+    internal var arrayElements: List<SymbolNode> = emptyList()
+        private set
+
+    internal fun setArrayLength(count: Int) {
+        require(count in 0..data.node.arrayLimit)
+        arrayElements = List(count, data.node::pointerElement)
+    }
 
     var cachedBytes: ByteArray? = null
     var isNullPtr: Boolean = false
@@ -161,7 +170,7 @@ class LiveWatchTreeNode(data: WatchNodeData) : DefaultMutableTreeNode(data) {
         // 平台求值子节点（computeChildren 懒展开产物，无内存地址，携带平台 XValue）
         data.entry.evalOnly && isPlatformEvalChild -> !evalHasChildren
         // 混合升级的 ELF 成员节点（真实地址，走标准字节渲染）：标准语义
-        else -> data.node.members.isEmpty()
+        else -> arrayElements.isEmpty() && data.node.members.isEmpty()
     }
 }
 
@@ -241,7 +250,8 @@ object LiveWatchTreeUpdater {
                 val ptrAddr = ByteBuffer.wrap(chunk).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
                 val ptrAddrChanged = (node.pointerAddress != null && node.pointerAddress != ptrAddr)
                 node.pointerAddress = ptrAddr
-                if (ptrAddr == 0L || ptrAddr < 0x1000L) {
+                val arrayBytes = node.arrayElements.size * node.data.node.pointeeSize.coerceAtLeast(1)
+                if (ptrAddr < 0x1000L || ptrAddr + arrayBytes > 0x1_0000_0000L) {
                     // 空指针或非法低地址：子成员标记为 isNullPtr，不注册采样，防御非法低地址
                     checkNotifyChanged()
                     for (j in 0 until node.childCount) {
@@ -255,7 +265,9 @@ object LiveWatchTreeUpdater {
 
                 // ptrAddr >= 0x1000L：检查树节点是否处于展开状态
                 if (isExpanded(node)) {
-                    val pointeeSize = if (node.data.node.pointeeSize > 0) {
+                    val pointeeSize = if (arrayBytes > 0) {
+                        arrayBytes
+                    } else if (node.data.node.pointeeSize > 0) {
                         node.data.node.pointeeSize
                     } else {
                         val maxMember = node.data.node.members.maxOfOrNull { (it.address + it.size).toInt() } ?: 0
@@ -467,14 +479,14 @@ class LiveWatchTreeCellRenderer @JvmOverloads constructor(
         val fmtOverride = service?.watchFormatOverride(data.fullPath)
         val typeDisplay = WatchValueFormatter.overrideDisplayType(treeNode.typeName, fmtOverride)
         colored.append("{$typeDisplay}", grayAttr)
-
-        // 指针节点显示当前指向:g_chassis_ptr._ctx.* 与 g_chassis_ctx_ptr.* 这类同名成员子树一眼可辨
-        if (!suspended && treeNode.isPointer && (treeNode.pointerAddress ?: 0L) >= 0x1000L) {
-            colored.append("  → 0x%08X".format(Locale.ROOT, treeNode.pointerAddress), grayedAttr)
+        if (treeNode.arrayElements.isNotEmpty()) {
+            colored.append(" [${treeNode.arrayElements.size}]", grayAttr)
         }
 
         if (!suspended && treeNode.isNullPtr) {
             colored.append(" <nullptr>", grayAttr)
+        } else if (!suspended && treeNode.isPointer && fmtOverride == null && (treeNode.pointerAddress ?: 0L) >= 0x1000L) {
+            colored.append("  → 0x%08X".format(Locale.ROOT, treeNode.pointerAddress), grayedAttr)
         } else if (!treeNode.isComposite || treeNode.isPointer || treeNode.childCount == 0) {
             val bytes = treeNode.cachedBytes.takeUnless { suspended }
             val valText = if (bytes != null && bytes.isNotEmpty()) {
@@ -1381,118 +1393,29 @@ class LiveWatchPanel(
 
     private fun promptViewPointerAsArray(treeNode: LiveWatchTreeNode) {
         val binding = treeNode.data
-        if (!hasCurrentBinding(treeNode, binding)) return
-        if (!treeNode.isPointer) {
-            Messages.showInfoMessage(project, "该变量不是指针类型。", "以数组查看指针")
-            return
-        }
-        if (service.engineState != "running" && service.engineState != "halted") {
-            Messages.showInfoMessage(project, "监视未连接，请先启动监视以便读取指针值。", "以数组查看指针")
-            return
-        }
-        val countStr = Messages.showInputDialog(
+        val limit = binding.node.arrayLimit
+        if (limit == 0 || !hasCurrentBinding(treeNode, binding)) return
+        val countText = Messages.showInputDialog(
             project,
-            "请输入数组元素个数 (1-10000):",
+            "请输入数组元素个数（1–$limit，最多读取 4096 字节）",
             "以数组查看指针",
             null,
-            "16",
+            (treeNode.arrayElements.size.takeIf { it > 0 } ?: minOf(16, limit)).toString(),
             null,
         )?.trim() ?: return
         if (!hasCurrentBinding(treeNode, binding)) return
-        val count = countStr.toIntOrNull()
-        if (count == null || count <= 0 || count > 10000) {
-            Messages.showErrorDialog(project, "元素个数必须在 1..10000 之间", "以数组查看指针")
+        val count = countText.toIntOrNull()
+        if (count == null || count !in 1..limit) {
+            Messages.showErrorDialog(project, "元素个数必须在 1..$limit 之间", "以数组查看指针")
             return
         }
-        val cachedTarget = if (treeNode.pointerAddress != null && treeNode.pointerAddress!! >= 0x1000L) {
-            treeNode.pointerAddress!!
-        } else if (treeNode.cachedBytes != null && treeNode.cachedBytes!!.size >= 4) {
-            ByteBuffer.wrap(treeNode.cachedBytes!!).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
-        } else {
-            null
-        }
+        updatePointerView(treeNode, count)
+    }
 
-        val onTargetResolved: (Long) -> Unit = { targetAddr ->
-            if (targetAddr == 0L || targetAddr < 0x1000L) {
-                ApplicationManager.getApplication().invokeLater {
-                    service.notify("指针指向无效地址 (0x%08X)".format(Locale.ROOT, targetAddr))
-                }
-            } else {
-                val elemSize = if (treeNode.data.node.pointeeSize > 0) treeNode.data.node.pointeeSize else 1
-                val elemType = treeNode.data.node.pointeeType.ifEmpty { "uint8_t" }
-                val elemEncoding = when {
-                    treeNode.data.node.pointeeEncoding.isNotBlank() -> treeNode.data.node.pointeeEncoding
-                    Regex("""(float|double|f32|f64)""", RegexOption.IGNORE_CASE).containsMatchIn(elemType) -> "float"
-                    Regex("""^(u(8|16|32|64)|unsigned)""", RegexOption.IGNORE_CASE).containsMatchIn(elemType) -> "unsigned"
-                    else -> "signed"
-                }
-                val maxN = minOf(count, maxOf(1, 4096 / elemSize))
-                val members = ArrayList<SymbolNode>(maxN)
-                for (i in 0 until maxN) {
-                    members.add(
-                        SymbolNode(
-                            name = "[$i]",
-                            typeName = elemType,
-                            address = targetAddr + i.toLong() * elemSize,
-                            size = elemSize,
-                            encoding = elemEncoding,
-                        )
-                    )
-                }
-                val label = "*${treeNode.data.fullPath}[$maxN]"
-                val arrayNode = SymbolNode(
-                    name = label,
-                    typeName = "$elemType[$maxN]",
-                    address = targetAddr,
-                    size = minOf(maxN * elemSize, 4096),
-                    encoding = "composite",
-                    members = members,
-                )
-                val newItem = WatchItem(
-                    id = WatchValueFormatter.nextWatchId(),
-                    expr = label,
-                    address = targetAddr,
-                    size = arrayNode.size,
-                    encoding = "composite",
-                    typeName = "$elemType[$maxN]",
-                    autoRefresh = treeNode.data.autoRefresh,
-                    node = arrayNode,
-                )
-                ApplicationManager.getApplication().invokeLater {
-                    if (!hasCurrentBinding(treeNode, binding) ||
-                        !service.addWatchItemDirectly(newItem, binding.entry)
-                    ) return@invokeLater
-                    refreshWatchTree()
-                    service.notify("已添加指针数组视图 $label @ 0x%08X".format(Locale.ROOT, targetAddr), com.intellij.notification.NotificationType.INFORMATION)
-                }
-            }
-        }
-
-        if (cachedTarget != null) {
-            onTargetResolved(cachedTarget)
-            return
-        }
-
-        val ptrAddr = if (treeNode.physicalAddress >= 0x1000L) treeNode.physicalAddress else treeNode.address
-        if (ptrAddr < 0x1000L) {
-            Messages.showErrorDialog(project, "无效的指针变量地址 (0x%08X)".format(Locale.ROOT, ptrAddr), "以数组查看指针")
-            return
-        }
-        val ptrSize = if (treeNode.size in 4..8) treeNode.size else 4
-        service.readMem(ptrAddr, ptrSize).whenComplete { bytes, err ->
-            if (err != null || bytes.size < 4) {
-                ApplicationManager.getApplication().invokeLater {
-                    service.notify("读取指针内存失败: ${err?.message ?: "字节数不足"}")
-                }
-                return@whenComplete
-            }
-            val targetAddr = if (ptrSize == 8 && bytes.size >= 8) {
-                ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).long
-            } else {
-                ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
-            }
-            onTargetResolved(targetAddr)
-        }
+    private fun updatePointerView(node: LiveWatchTreeNode, count: Int) {
+        setPointerArrayView(tree, service.visibleWatchItems(), node, count)
+        updateNodeBytes(rootNode)
+        tree.repaint()
     }
 
     private fun buildContextMenu(treeNode: LiveWatchTreeNode): JPopupMenu {
@@ -1520,9 +1443,7 @@ class LiveWatchPanel(
                     val label = treeNode.data.fullPath
                     val formatOverride = service.watchFormatOverride(label)
                     val effectiveEnc = WatchValueFormatter.effectiveEncoding(treeNode.data.node, formatOverride)
-                    // 指针数组视图（*ptr[N][i]）或 CLion 求值升级项无法静态走符号链解析，必须以当前解析出的物理地址绑定
-                    val useFixedAddress = binding.entry.evalOnly ||
-                        (binding.entry.expr.startsWith("*") && binding.entry.expr.endsWith("]"))
+                    val useFixedAddress = binding.entry.evalOnly
                     val added = service.addScopeVariable(
                         label, physicalAddr, treeNode.size, effectiveEnc,
                         fixedAddress = useFixedAddress,
@@ -1633,11 +1554,19 @@ class LiveWatchPanel(
         }
 
         // 3. 以数组查看指针
-        if (treeNode.isPointer) {
-            menu.add(JMenuItem("以数组查看指针…").apply {
+        if (treeNode.isPointer && treeNode.evalXValue == null) {
+            val asArray = treeNode.arrayElements.isNotEmpty()
+            menu.add(JMenuItem(if (asArray) "修改数组长度…" else "以数组查看指针…").apply {
                 icon = AllIcons.Actions.ListFiles
+                isEnabled = binding.node.arrayLimit > 0
+                if (!isEnabled) toolTipText = "单个元素超过 4096 字节的读取上限"
                 addActionListener { if (hasCurrentBinding(treeNode, binding)) promptViewPointerAsArray(treeNode) }
             })
+            if (asArray) {
+                menu.add(JMenuItem("恢复指针视图").apply {
+                    addActionListener { if (hasCurrentBinding(treeNode, binding)) updatePointerView(treeNode, 0) }
+                })
+            }
         }
 
         menu.addSeparator()

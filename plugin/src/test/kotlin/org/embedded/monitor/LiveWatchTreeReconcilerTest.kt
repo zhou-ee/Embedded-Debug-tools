@@ -1,11 +1,15 @@
 package org.embedded.monitor
 
 import org.embedded.monitor.agent.SymbolNode
+import org.embedded.monitor.agent.AgentService
+import org.embedded.monitor.agent.ScopeTargetResolver
 import org.embedded.monitor.watch.LiveWatchTreeNode
+import org.embedded.monitor.watch.LiveWatchTreeUpdater
 import org.embedded.monitor.watch.WatchItem
 import org.embedded.monitor.watch.expandedWatchPaths
 import org.embedded.monitor.watch.reconcileWatchTree
 import org.embedded.monitor.watch.restoreWatchExpansions
+import org.embedded.monitor.watch.setPointerArrayView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -21,6 +25,112 @@ import javax.swing.tree.DefaultTreeModel
 import javax.swing.tree.TreePath
 
 class LiveWatchTreeReconcilerTest {
+    @Test
+    fun inlineArrayReadsFollowTheNestedPointerAndNeverCreateAnotherWatch() {
+        SwingUtilities.invokeAndWait {
+            val root = DefaultMutableTreeNode("root")
+            val tree = JTree(DefaultTreeModel(root)).apply { isRootVisible = false }
+            val addr = 0x20001000L
+            val buffer = SymbolNode("buffer", "uint8_t *", addr, 4, "pointer", isPointer = true,
+                pointeeType = "uint8_t", pointeeSize = 1)
+            val symbol = group("obj", addr, group("<base:Driver>", addr, buffer))
+            val items = listOf(watch("obj", symbol))
+            reconcileWatchTree(tree, items)
+            val ptr = child(child(child(root)))
+            setPointerArrayView(tree, items, ptr, 16)
+            assertEquals(1, root.childCount)
+            assertEquals(16, ptr.childCount)
+            assertTrue(tree.isExpanded(path(ptr)))
+            assertTrue(buffer.members.isEmpty())
+            val last = child(ptr, 15)
+            assertEquals("obj.<base:Driver>.buffer[15]", last.data.fullPath)
+            val targets = mutableListOf<AgentService.DynamicWatchTarget>()
+            fun sample(address: Int, bytes: ByteArray?) {
+                targets.clear()
+                val pointer = java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(address).array()
+                LiveWatchTreeUpdater.updateChildBytesRecursively(
+                    child(root), pointer, addr, false, null, targets, { tree.isExpanded(path(it)) }, { bytes })
+            }
+            sample(0x20002000, ByteArray(16) { it.toByte() })
+            assertEquals(16, targets.single().size)
+            assertEquals(0x2000200fL, last.physicalAddress)
+            assertEquals(15, last.cachedBytes!!.single().toInt())
+            sample(0x20003000, null)
+            assertNull(last.cachedBytes)
+            assertEquals(0x20003000L, targets.single().address)
+            assertEquals(0x2000300fL, last.physicalAddress)
+            assertEquals(last.physicalAddress,
+                ScopeTargetResolver.resolve(last.data.fullPath, listOf(symbol)) { 0x20003000L }?.address)
+            sample(0, null)
+            assertTrue(targets.isEmpty())
+            assertTrue(last.isNullPtr)
+            assertEquals(0L, last.physicalAddress)
+            sample(-4, null)
+            assertTrue(targets.isEmpty())
+            setPointerArrayView(tree, items, ptr, 8)
+            assertEquals(8, ptr.childCount)
+            tree.collapsePath(path(ptr))
+            sample(0x20002000, null)
+            assertTrue(targets.isEmpty())
+            tree.expandPath(path(ptr))
+            sample(0x20002000, ByteArray(8))
+            assertEquals(8, targets.single().size)
+            setPointerArrayView(tree, items, ptr, 0)
+            assertEquals(0, ptr.childCount)
+            assertTrue(ptr.isLeaf)
+            assertEquals(1, root.childCount)
+        }
+    }
+
+    @Test
+    fun arrayOfStructsRebasesFieldsAndRebuildsWhenFirmwareChanges() {
+        SwingUtilities.invokeAndWait {
+            val root = DefaultMutableTreeNode("root")
+            val tree = JTree(DefaultTreeModel(root)).apply { isRootVisible = false }
+            val field = scalar("value", 4)
+            val ptr = SymbolNode("ptr", "Row *", 0x20001000, 4, "pointer", isPointer = true,
+                pointeeSize = 8, pointeeType = "Row", pointeeEncoding = "composite", members = listOf(field))
+            val items = listOf(watch("first", ptr))
+            reconcileWatchTree(tree, items)
+            val node = child(root)
+            setPointerArrayView(tree, items, node, 3)
+            assertEquals(20L, child(child(node, 2)).address)
+            val next = ptr.copy(address = 0x20002000, members = listOf(field.copy(address = 0)))
+            val rebound = listOf(watch("second", next))
+            reconcileWatchTree(tree, rebound)
+            assertEquals(16L, child(child(node, 2)).address)
+            assertEquals(0x20003010L, ScopeTargetResolver.resolve("ptr[2].value", listOf(next)) { 0x20003000L }?.address)
+            setPointerArrayView(tree, rebound, node, 0)
+            assertEquals("value", child(node).name)
+            setPointerArrayView(tree, rebound, node, 3)
+            reconcileWatchTree(tree, listOf(watch("third", scalar("ptr", ptr.address))))
+            assertTrue(node.isLeaf)
+            assertEquals(0, node.childCount)
+        }
+    }
+
+    @Test
+    fun inheritedFieldsStayExpandableAndKeepTheirQualifiedPathsAfterRelocation() {
+        SwingUtilities.invokeAndWait {
+            val root = DefaultMutableTreeNode("root")
+            val tree = JTree(DefaultTreeModel(root)).apply { isRootVisible = false }
+            val base = "<base:app::Base<int>>"
+            fun item(address: Long) = watch("watch-$address",
+                group("obj", address, group(base, address + 4, scalar("value", address + 4))))
+            reconcileWatchTree(tree, listOf(item(0x20001000)))
+            val obj = child(root)
+            val inherited = child(obj)
+            assertEquals("Base", inherited.name)
+            tree.expandPath(path(obj))
+            tree.expandPath(path(inherited))
+            reconcileWatchTree(tree, listOf(item(0x20002000)))
+            assertSame(inherited, child(child(root)))
+            assertTrue(tree.isExpanded(path(inherited)))
+            assertEquals("obj.$base.value", child(inherited).data.fullPath)
+            assertEquals(0x20002004L, child(inherited).address)
+        }
+    }
+
     @Test
     fun relocatedWatchKeepsExpandedNodesAndSelectionWhileRemovingMissingWatch() {
         SwingUtilities.invokeAndWait {

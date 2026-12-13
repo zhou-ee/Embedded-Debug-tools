@@ -54,8 +54,9 @@ object ScopeTargetResolver {
     internal sealed interface Layout {
         data object Missing : Layout
         data object Unknown : Layout
-        data class Ambiguous(val name: String) : Layout {
-            val message: String get() = "符号「$name」有多个候选，请从符号树选择声明，或指定地址"
+        data class Ambiguous(val name: String, val inherited: Boolean = false) : Layout {
+            val message: String get() = if (inherited) "成员「$name」有多个候选，请从符号树选择具体的基类成员"
+                else "符号「$name」有多个候选，请从符号树选择声明，或指定地址"
         }
 
         data class Found(val symbol: SymbolNode, val pointerOffsets: List<Long>, val declarationFile: String?) : Layout {
@@ -71,6 +72,21 @@ object ScopeTargetResolver {
                 val address = base + symbol.address
                 return address.takeIf {
                     it in 0x1000L..0xFFFF_FFFFL && symbol.size > 0 && it + symbol.size <= 0x1_0000_0000L
+                }
+            }
+        }
+    }
+
+    // 与 elf-info 一致，直接成员遮蔽继承成员。保留旧版平铺的路径，多个匹配时拒绝猜测地址。
+    private fun SymbolNode.matchingMembers(member: String): Sequence<SymbolNode> = sequence {
+        val direct = members.firstOrNull { it.name.removeSurrounding("[", "]") == member }
+        if (direct != null) {
+            yield(direct)
+        } else {
+            for (child in members) {
+                if (!child.isPointer && (child.isBaseClass || child.name.isEmpty() ||
+                        child.name == "<anon>" || child.name == "anon")) {
+                    yieldAll(child.matchingMembers(member))
                 }
             }
         }
@@ -101,8 +117,16 @@ object ScopeTargetResolver {
         for (index in rootLength until tokens.size) {
             if (node.isPointer) offsets.add(node.address)
             val member = tokens[index].removeSurrounding("[", "]")
-            node = node.members.firstOrNull { it.name.removeSurrounding("[", "]") == member }
-                ?: return failure
+            // 指针数组视图沿用原指针的动态绑定，不缓存添加通道时的地址。
+            if (node.isPointer && tokens[index].startsWith("[") && node.members.none { it.name.startsWith("[") }) {
+                val element = member.toIntOrNull()?.takeIf { it in 0 until node.arrayLimit } ?: return failure
+                node = node.pointerElement(element)
+                continue
+            }
+            val matches = node.matchingMembers(member).iterator()
+            if (!matches.hasNext()) return failure
+            node = matches.next()
+            if (matches.hasNext()) return Layout.Ambiguous(member, inherited = true)
         }
         if (expression.trim().startsWith("*")) {
             if (!node.isPointer) return failure
@@ -114,7 +138,7 @@ object ScopeTargetResolver {
 
     fun resolve(expression: String, variables: List<SymbolNode>, readPointer: (Long) -> Long?): SymbolNode? {
         val layout = layout(expression, indexSymbols(variables)) as? Layout.Found ?: return null
-        return layout.address(readPointer)?.let { layout.symbol.copy(address = it) }
+        return layout.address(readPointer)?.let { layout.symbol.atAddress(it) }
     }
 
     internal fun resolvePointerPass(layouts: List<Layout.Found>, readPointer: (Long) -> Long?): List<Long?> {

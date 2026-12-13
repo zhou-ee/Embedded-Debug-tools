@@ -24,7 +24,39 @@ data class SymbolNode(
     val members: List<SymbolNode> = emptyList(),
     val declFile: String? = null,
     val declLine: Int? = null,
-)
+    val staticOwner: String? = null,
+) {
+    val isBaseClass: Boolean get() = name.startsWith("<base:") && name.endsWith('>')
+    val displayName: String get() = when {
+        isBaseClass -> "Base"
+        staticOwner != null -> name.substringAfterLast("::")
+        else -> name
+    }
+
+    // 上限与单个动态监视目标的 4096 字节一致，未知大小的指针按字节显示。
+    internal val arrayLimit: Int get() = if (isPointer || encoding == "pointer") 4096 / pointeeSize.coerceAtLeast(1) else 0
+
+    internal fun pointerElement(index: Int): SymbolNode {
+        require(index in 0 until arrayLimit)
+        val width = pointeeSize.coerceAtLeast(1)
+        val kind = if (pointeeSize > 0) pointeeEncoding else "unsigned"
+        return SymbolNode(
+            name = "[$index]",
+            typeName = pointeeType.takeIf { pointeeSize > 0 && it.isNotBlank() } ?: "uint8_t",
+            size = width,
+            encoding = kind,
+            isPointer = kind == "pointer",
+            members = if (pointeeSize > 0) members else emptyList(),
+        ).atAddress(index.toLong() * width)
+    }
+
+    // 独立监视指针下的复合成员时，同步移动整个内联布局。下一层指针的子项仍为相对偏移。
+    internal fun atAddress(target: Long): SymbolNode {
+        if (target == address) return this
+        val delta = target - address
+        return copy(address = target, members = if (isPointer) members else members.map { it.atAddress(it.address + delta) })
+    }
+}
 
 data class ProbeInfo(
     val name: String = "",

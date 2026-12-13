@@ -22,7 +22,14 @@ object WatchExpressionParser {
         val needsTypeLookup: Boolean = false,
     )
 
-    private val MEMBER_CHAIN = Regex("""^\*?[A-Za-z_][\w:]*(\[\d+\]|\.\w+|\.\[\d+\])*$""")
+    // 反修饰后的模板和函数内静态变量可含括号、逗号和空格。函数签名只允许
+    // 出现在 :: 前的作用域中，单独的 foo() 仍交给 CLion 求值。
+    private const val TYPE_CHARS = """[\w: ,<>()*&-]"""
+    private const val CPP_SCOPE = """(?:[A-Za-z_]\w*(?:[<(]$TYPE_CHARS*[>)])?|\(anonymous namespace\))::"""
+    private const val BASE = """<base:$TYPE_CHARS+>"""
+    private val MEMBER_CHAIN = Regex(
+        """^\*?(?:$CPP_SCOPE)*+[A-Za-z_]\w*(?:\.?\[\d+\]|\.(?:\w+|$BASE|<anon>))*+$"""
+    )
     private val HEX_ADDR = Regex("""^0[xX][0-9a-fA-F]+$""")
     private val TYPE_AT_ADDR = Regex("""^(\S+)\s*@\s*(0[xX][0-9a-fA-F]+|\d+)$""")
     private val ADDR_TYPE = Regex("""^(0[xX][0-9a-fA-F]+|\d+)\s*:\s*(\S+)$""")

@@ -13,6 +13,47 @@ class ScopeTargetResolverTest {
     private fun symbols(vararg nodes: SymbolNode) = ScopeTargetResolver.indexSymbols(nodes.toList())
 
     @Test
+    fun qualifiedStaticAndInheritedPointerPathsUseTheSameLayout() {
+        val type = "app::Controller<app::Machine, 2>"
+        val rootName = "$type::instance()::object"
+        val baseName = "<base:$type>"
+        val count = SymbolNode("count", address = 12, size = 4)
+        val next = SymbolNode("next", address = 16, isPointer = true, size = 4, members = listOf(count))
+        val base = SymbolNode(baseName, type, 8, 12, "composite", members = listOf(count, next))
+        val root = SymbolNode(rootName, address = 0x20001000, size = 4, isPointer = true, members = listOf(base))
+        fun resolve(path: String): SymbolNode {
+            assertEquals(path, ScopeTargetResolver.expression(path))
+            return checkNotNull(ScopeTargetResolver.resolve(path, listOf(root)) {
+                assertEquals(root.address, it)
+                0x20002000
+            })
+        }
+        assertEquals(0x2000200cL, resolve("$rootName.count").address)
+        assertEquals(0x2000200cL, resolve("$rootName->$baseName.count").address)
+        val standalone = resolve("$rootName.$baseName")
+        assertEquals(0x20002008L, standalone.address)
+        assertEquals(0x2000200cL, standalone.members.first().address)
+        assertEquals(0x20002010L, standalone.members.last().address)
+        assertEquals(12L, standalone.members.last().members.single().address)
+    }
+
+    @Test
+    fun ambiguousBasesRequireExplicitSelectionAndDirectMembersHideInheritedOnes() {
+        val first = SymbolNode("field", address = 0x20001000, size = 4)
+        val second = first.copy(address = first.address + 4)
+        val left = SymbolNode("<base:Left>", members = listOf(first))
+        val right = SymbolNode("<base:Right>", members = listOf(second))
+        val shared = SymbolNode("<base:Common>", members = listOf(left, right))
+        val root = SymbolNode("obj", members = listOf(shared))
+        assertTrue(ScopeTargetResolver.layout("obj.field", symbols(root)) is ScopeTargetResolver.Layout.Ambiguous)
+        val path = "obj.<base:Common>.<base:Right>.field"
+        assertEquals(path, ScopeTargetResolver.expression(path))
+        assertEquals(second, ScopeTargetResolver.resolve(path, listOf(root)) { null })
+        val direct = first.copy(address = first.address + 8)
+        assertEquals(direct, ScopeTargetResolver.resolve("obj.field", listOf(root.copy(members = listOf(shared, direct)))) { null })
+    }
+
+    @Test
     fun reloadUsesCurrentGlobalAndAbsoluteMemberAddresses() {
         val old = SymbolNode("state", address = 0x20000100, size = 16,
             members = listOf(SymbolNode("vx", address = 0x20000104, size = 4, encoding = "float")))

@@ -6,6 +6,15 @@ import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeModel
 import javax.swing.tree.TreePath
 
+internal fun setPointerArrayView(tree: JTree, items: List<WatchItem>, node: LiveWatchTreeNode, count: Int) {
+    val path = TreePath(node.path)
+    if (count == 0) tree.collapsePath(path)
+    node.setArrayLength(count)
+    reconcileWatchTree(tree, items)
+    (tree.model as DefaultTreeModel).nodeChanged(node)
+    if (count > 0) tree.expandPath(path)
+}
+
 /** Update the Swing model by expression and member path, independently of Agent sampling IDs. */
 internal fun reconcileWatchTree(tree: JTree, items: List<WatchItem>) {
     val model = tree.model as DefaultTreeModel
@@ -29,6 +38,14 @@ internal fun reconcileWatchTree(tree: JTree, items: List<WatchItem>) {
             val changed = bindingChanged || previousData.autoRefresh != data.autoRefresh
             if (changed) node.userObject = data
             if (bindingChanged) node.clearSample()
+            if (previousData.node !== data.node && node.arrayElements.isNotEmpty()) {
+                val old = previousData.node
+                val count = node.arrayElements.size
+                val compatible = old.pointeeType == data.node.pointeeType &&
+                    old.pointeeSize == data.node.pointeeSize && old.pointeeEncoding == data.node.pointeeEncoding &&
+                    count <= data.node.arrayLimit
+                node.setArrayLength(if (compatible) count else 0)
+            }
             if (!sameBinding) {
                 node.evalXValue = null
                 node.evalValueText = null
@@ -47,7 +64,7 @@ internal fun reconcileWatchTree(tree: JTree, items: List<WatchItem>) {
             val keepLazyChildren = sameBinding && !evalRefreshed && data.entry.evalOnly && data.node.members.isEmpty() &&
                 node.childCount > 0 && (node.getChildAt(0) as LiveWatchTreeNode).evalXValue != null
             if (!keepLazyChildren) {
-                val members = data.node.members.map { symbol ->
+                val members = node.arrayElements.ifEmpty { data.node.members }.map { symbol ->
                     val separator = if (symbol.name.startsWith("[")) "" else "."
                     val path = "${data.fullPath}$separator${symbol.name}"
                     WatchNodeData(data.entryId, path, symbol, path, false, data.autoRefresh, data.entry)

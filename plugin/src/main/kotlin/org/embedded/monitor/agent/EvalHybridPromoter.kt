@@ -46,13 +46,8 @@ object EvalHybridPromoter {
             !v.isPointer && v.members.isNotEmpty() && v.address >= 0x1000L && matchType(v.typeName, pointeeName)
         }
         if (sameType != null) {
-            val delta = addr - sameType.address
             val size = if (sameType.size > 0) sameType.size else 4
-            val node = sameType.copy(
-                name = "",
-                address = addr,
-                members = sameType.members.map { rebase(it, delta) },
-            )
+            val node = sameType.atAddress(addr).copy(name = "")
             return Result(
                 addr, size.coerceIn(1, 4096), node,
                 sameType.typeName.ifEmpty { pointeeName }, sameType.encoding, true,
@@ -67,7 +62,7 @@ object EvalHybridPromoter {
             v.isPointer && v.members.isNotEmpty() && matchType(v.pointeeType, pointeeName)
         }
         if (ptrVar != null) {
-            val rebasedMembers = ptrVar.members.map { rebase(it, addr) }
+            val rebasedMembers = ptrVar.members.map { it.atAddress(it.address + addr) }
             val maxEnd = (rebasedMembers.maxOf { it.address + it.size } - addr).toInt()
             val resolvedSize = (if (ptrVar.pointeeSize > 0) ptrVar.pointeeSize else maxEnd).coerceIn(4, 4096)
             val resolvedType = ptrVar.pointeeType.ifEmpty { pointeeName }
@@ -104,9 +99,4 @@ object EvalHybridPromoter {
         val t = typeName.removePrefix("volatile ").removePrefix("const ").trim()
         return t == pointee || t.endsWith(" $pointee") || t.substringAfterLast("::") == pointee
     }
-
-    private fun rebase(n: SymbolNode, delta: Long): SymbolNode = n.copy(
-        address = n.address + delta,
-        members = if (n.isPointer) n.members else n.members.map { rebase(it, delta) },
-    )
 }

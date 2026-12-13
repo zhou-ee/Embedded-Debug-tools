@@ -8,7 +8,7 @@ use gimli::{
     UnitOffset, UnitSectionOffset,
 };
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type R<'a> = EndianSlice<'a, RunTimeEndian>;
 type Die<'a, 'u> = DebuggingInformationEntry<'a, 'u, R<'a>>;
@@ -75,14 +75,17 @@ fn insert_global_type<'a>(
     }
 }
 
+pub(crate) type ReadOnlySymbols<'a> = HashMap<String, Vec<(u64, &'a [u8])>>;
+
 pub(crate) fn index_dwarf<'a>(
     dwarf: &Dwarf<R<'a>>,
+    read_only: &ReadOnlySymbols<'_>,
     variables: &mut Vec<SymbolNode>,
     func_decls: &mut HashMap<u64, (String, u32)>,
     line_rows: &mut Vec<LineRow>,
     files: &mut Vec<String>,
     file_key_cache: &mut HashMap<String, u32>,
-) -> Result<(), gimli::Error> {
+) -> Result<BTreeSet<String>, gimli::Error> {
     // 1. 加载所有编译单元及在 .debug_info 中的全局偏移区间
     let mut units = Vec::new();
     let mut unit_ranges = Vec::new();
@@ -172,12 +175,14 @@ pub(crate) fn index_dwarf<'a>(
     }
 
     // Pass 1b: 全局类型图纸预扫描与函数声明位置（全部 cu_local_files 已就绪）
+    let mut static_members = BTreeSet::new();
     for (unit_idx, unit) in units.iter().enumerate() {
 
         // DIE 预扫描（维护作用域栈，记录类型限定名及完整定义）
         let mut entries = unit.entries();
         let mut depth: isize = 0;
         let mut scope_stack: Vec<(isize, String)> = Vec::new();
+        let mut parents = Vec::new();
 
         while let Some((delta, entry)) = entries.next_dfs()? {
             depth += delta;
@@ -190,12 +195,35 @@ pub(crate) fn index_dwarf<'a>(
             }
 
             let tag = entry.tag();
+            parents.truncate(depth.max(0) as usize);
+            let parent = parents.last().copied();
+            parents.push(tag);
             let die_ref = DieRef {
                 unit_idx,
                 offset: entry.offset(),
             };
 
             match tag {
+                // 只按直接父 DIE 识别类静态数据，避免把命名空间变量和方法内的静态局部变量归入类。
+                gimli::DW_TAG_variable | gimli::DW_TAG_member
+                    if matches!(parent, Some(gimli::DW_TAG_class_type | gimli::DW_TAG_structure_type | gimli::DW_TAG_union_type))
+                        && (tag == gimli::DW_TAG_variable || matches!(
+                            entry.attr_value(gimli::DW_AT_external).ok().flatten(),
+                            Some(AttributeValue::Flag(true))
+                        )) =>
+                {
+                    let linkage = entry.attr_value(gimli::DW_AT_linkage_name).ok().flatten()
+                        .and_then(|a| dwarf.attr_string(unit, a).ok())
+                        .map(|s| demangle(&s.to_string_lossy()));
+                    if let Some(name) = linkage.filter(|s| s.contains("::")) {
+                        static_members.insert(name);
+                    } else if let Some(name) = die_name(dwarf, unit, entry) {
+                        let owner = scope_stack.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join("::");
+                        if !owner.is_empty() {
+                            static_members.insert(format!("{owner}::{name}"));
+                        }
+                    }
+                }
                 gimli::DW_TAG_namespace => {
                     if entry.has_children() {
                         if let Some(name) = die_name(dwarf, unit, entry) {
@@ -317,22 +345,48 @@ pub(crate) fn index_dwarf<'a>(
     // 3. Pass 2: 变量解析与跨 CU 类型展开
     let mut var_dedup: HashMap<(u64, String), usize> = HashMap::new();
     let mut global_type_cache: HashMap<DieRef, SymbolNode> = HashMap::new();
+    let mut constants: BTreeMap<(u64, String), Option<SymbolNode>> = BTreeMap::new();
 
     for (unit_idx, unit) in units.iter().enumerate() {
         let mut entries = unit.entries();
         let mut depth: isize = 0;
+        let mut namespaces = Vec::new();
         while let Some((delta, entry)) = entries.next_dfs()? {
             depth += delta;
+            namespaces.truncate((depth - 1).max(0) as usize);
+            if entry.tag() == gimli::DW_TAG_namespace && depth == namespaces.len() as isize + 1 {
+                let name = die_name(dwarf, unit, entry)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "(anonymous namespace)".into());
+                namespaces.push(name);
+            }
             if entry.tag() == gimli::DW_TAG_variable {
-                let Some(addr) = static_address(dwarf, entry, unit) else { continue };
-
-                // 纯前向声明跳过
-                if matches!(
+                let declaration = matches!(
                     entry.attr_value(gimli::DW_AT_declaration).ok().flatten(),
                     Some(AttributeValue::Flag(true))
-                ) {
+                );
+                let addr = static_address(dwarf, entry, unit);
+                // GCC 的 constexpr 常量可能只有 DW_AT_const_value，没有 DW_AT_location。
+                // 仅限直接位于全局或命名空间的声明，排除函数局部和类内同名变量。
+                let constant = if addr.is_none()
+                    && depth == namespaces.len() as isize + 1
+                    && entry.attr(gimli::DW_AT_location).ok().flatten().is_none()
+                {
+                    let Some(AttributeValue::Block(bytes)) =
+                        entry.attr_value(gimli::DW_AT_const_value).ok().flatten() else { continue };
+                    let Some(leaf) = die_name(dwarf, unit, entry) else { continue };
+                    let name = if namespaces.is_empty() {
+                        leaf
+                    } else {
+                        format!("{}::{leaf}", namespaces.join("::"))
+                    };
+                    let Some(symbols) = read_only.get(&name) else { continue };
+                    Some((name, bytes.slice(), symbols))
+                } else if declaration || addr.is_none() {
                     continue;
-                }
+                } else {
+                    None
+                };
 
                 let var_ref = DieRef {
                     unit_idx,
@@ -391,7 +445,6 @@ pub(crate) fn index_dwarf<'a>(
                 });
 
                 node.name = demangle(&name);
-                rebase_addresses(&mut node, addr);
 
                 // 声明位置（沿 specification 追溯，并在对应 CU 的文件表中查找）
                 for &dref in &chain {
@@ -423,6 +476,34 @@ pub(crate) fn index_dwarf<'a>(
                     }
                 }
 
+                if let Some((qualified, bytes, symbols)) = constant {
+                    if node.type_name == "unknown" || node.size as usize != bytes.len() {
+                        continue;
+                    }
+                    node.name = qualified;
+                    for &(address, data) in symbols {
+                        if bytes != data {
+                            continue;
+                        }
+                        // 不同编译单元的声明若存在布局冲突，宁可保留 sym。
+                        constants
+                            .entry((address, node.name.clone()))
+                            .and_modify(|prev| {
+                                if prev.as_ref().is_some_and(|p| {
+                                    p.type_name != node.type_name
+                                        || p.encoding != node.encoding
+                                        || p.members != node.members
+                                        || p.enum_values != node.enum_values
+                                }) {
+                                    *prev = None;
+                                }
+                            })
+                            .or_insert_with(|| Some(node.clone()));
+                    }
+                    continue;
+                }
+                let Some(addr) = addr else { continue };
+                rebase_addresses(&mut node, addr);
                 // 同址同名去重：优先保留已知类型
                 match var_dedup.entry((node.address, node.name.clone())) {
                     std::collections::hash_map::Entry::Occupied(occ) => {
@@ -440,7 +521,15 @@ pub(crate) fn index_dwarf<'a>(
         }
     }
 
-    Ok(())
+    for (key, candidate) in constants {
+        if let Some(mut node) = candidate {
+            if !var_dedup.contains_key(&key) {
+                rebase_addresses(&mut node, key.0);
+                variables.push(node);
+            }
+        }
+    }
+    Ok(static_members)
 }
 
 fn resolve_file_path<'a>(
@@ -1184,6 +1273,15 @@ fn collect_members<'a>(
             continue;
         }
 
+        // 虚基类通常需要读取运行时虚表才能确定偏移，不能当作位于对象起始处。
+        if tag == gimli::DW_TAG_inheritance
+            && matches!(
+                entry.attr_value(gimli::DW_AT_virtuality).ok().flatten(),
+                Some(AttributeValue::Virtuality(v)) if v != gimli::DW_VIRTUALITY_none
+            )
+        {
+            continue;
+        }
         let mem_offset = member_offset(&units[die_ref.unit_idx], entry);
         let Some(type_ref) = member_type_ref(units, unit_ranges, die_ref.unit_idx, entry) else {
             continue;
@@ -1203,20 +1301,12 @@ fn collect_members<'a>(
         };
         cycle_depth = merge_cycle(cycle_depth, cyc);
 
-        if tag == gimli::DW_TAG_inheritance {
-            shift_addresses(&mut node, mem_offset);
-            for m in node.members {
-                members.push(m);
-                if members.len() >= MAX_MEMBERS {
-                    return Some((members, cycle_depth));
-                }
-            }
-            continue;
-        }
-
-        let name = die_name(dwarf, &units[die_ref.unit_idx], entry)
-            .unwrap_or_else(|| "<anon>".into());
-        node.name = name;
+        node.name = if tag == gimli::DW_TAG_inheritance {
+            // 保留完整类型名以区分不同命名空间及不同模板实参的基类。
+            format!("<base:{}>", node.type_name)
+        } else {
+            die_name(dwarf, unit, entry).unwrap_or_else(|| "<anon>".into())
+        };
         shift_addresses(&mut node, mem_offset);
         members.push(node);
         if members.len() >= MAX_MEMBERS {
